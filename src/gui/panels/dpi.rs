@@ -19,7 +19,7 @@ use super::measured_mouse::{self, MeasuredMouse};
 use super::polling::raw_input_required_notice;
 use crate::config::{DPI_DISTANCE_RANGE, DPI_TARGET_RANGE};
 use crate::export::{DpiExport, DpiSampleExport};
-use crate::input_bridge::{RawInputEvent, RawInputKind};
+use crate::input_bridge::{RawInputEvent, RawInputKind, Renamed};
 use mouse_testkit::analysis::dpi::{
     clipping_note, deviation_pct, dpi_from_counts, judge, net_counts, parse_distance, parse_dpi,
     placement_error_pct, signed_pct, spoiled_by_clipping, summarize, DpiSummary, DpiVerdict,
@@ -345,6 +345,14 @@ impl DpiPanel {
         self.is_running = false;
         if mouse.unit.is_some() {
             self.mouse = mouse.clone();
+        }
+    }
+
+    /// A mouse got its real name: the samples taken with it use it too.
+    pub fn mouse_renamed(&mut self, renamed: &Renamed) {
+        let taken_with = self.samples.iter_mut().map(|s| &mut s.mouse);
+        for mouse in taken_with.chain([&mut self.mouse, &mut self.last_measured]) {
+            mouse.renamed(renamed);
         }
     }
 

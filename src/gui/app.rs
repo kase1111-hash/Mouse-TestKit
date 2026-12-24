@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use crate::config::{mouse_key, Config};
 use crate::export::{ExportFormat, ExportInfo, TestResultsExport, TestRun, TestWithoutResult};
-use crate::input_bridge::{DeviceChoice, InputBridge, InputDevice, RawInputEvent};
+use crate::input_bridge::{DeviceChoice, InputBridge, InputDevice, RawInputEvent, Renamed};
 use crate::panels::{
     forget_typed_text, take_cleared, AccelPanel, AutoTestPanel, ClickPanel, DoubleClickPanel,
     DpiPanel, DpiSetting, JitterPanel, MeasuredMouse, PollingPanel, ScrollPanel, StutterPanel,
@@ -171,7 +171,10 @@ impl MouseTestKitApp {
         bridge.set_selection_frozen(tests_running);
         let events = bridge.poll();
         bridge.cross_check_pointer(Instant::now(), pointer_moved, &events);
-        let active = bridge.active_device();
+        for renamed in bridge.renamed().to_vec() {
+            self.mouse_renamed(&renamed);
+        }
+        let active = self.input_bridge.as_ref().and_then(|b| b.active_device());
         if active.map(|d| d.id) != self.measured.as_ref().map(|d| d.id) {
             self.measured = active.cloned();
             let mouse = self.measured_mouse();
@@ -181,6 +184,19 @@ impl MouseTestKitApp {
             }
         }
         events
+    }
+
+    /// A mouse got its real name, which is looked up while it is in use
+    /// already. It is still the same mouse: no run ends, its DPI stays, and
+    /// the name goes wherever the plain one was noted.
+    fn mouse_renamed(&mut self, renamed: &Renamed) {
+        if let Some(device) = &mut self.measured {
+            renamed.apply(Some(&device.unit), &mut device.info);
+        }
+        self.run_log.mouse_renamed(renamed);
+        self.jitter_panel.mouse_renamed(renamed);
+        self.dpi_panel.mouse_renamed(renamed);
+        self.auto_test_panel.mouse_renamed(renamed);
     }
 
     /// `mouse` is measured now: use the DPI the user gave for it. One given
@@ -1198,6 +1214,12 @@ impl RunLog {
     fn run_is_of(&mut self, page: ActiveTest, mouse: &MeasuredMouse) {
         for (_, run) in self.runs.iter_mut().filter(|(p, _)| *p == page) {
             run.mice = vec![mouse.clone()];
+        }
+    }
+
+    fn mouse_renamed(&mut self, renamed: &Renamed) {
+        for mouse in self.runs.iter_mut().flat_map(|(_, run)| &mut run.mice) {
+            mouse.renamed(renamed);
         }
     }
 
@@ -2942,6 +2964,106 @@ mod tests {
         log.forget(Jitter);
         log.update(&[Jitter], &a);
         assert_eq!(log.run(Jitter).unwrap().mice, [a]);
+    }
+
+    /// Mouse `id`, a Bolt receiver in `port`, and its real name.
+    fn receiver_mouse(id: u64, port: &str) -> (BridgeMessage, BridgeMessage) {
+        let info = DeviceInfo::from_evdev("Logi Bolt receiver", Connection::Usb, 0x046d, 0xc548);
+        let named = BridgeMessage::Named {
+            id,
+            unit: port.to_string(),
+            info: info.with_name("MX Master 3S"),
+        };
+        let device = InputDevice {
+            id,
+            info,
+            location: port.to_string(),
+            unit: port.to_string(),
+        };
+        (BridgeMessage::Added(device), named)
+    }
+
+    const PLAIN: &str = "Logi Bolt receiver (046D:C548, USB receiver)";
+    const REAL: &str = "MX Master 3S (046D:C548, USB receiver)";
+
+    #[test]
+    fn a_name_found_during_a_run_goes_everywhere_and_ends_nothing() {
+        use ActiveTest::{AutoTest, Dashboard, Dpi, Jitter, Stutter};
+        let mut w = Window::new(Config::default());
+        let (added, named) = receiver_mouse(1, "port 1");
+        w.send(added);
+        // Another one of the same model, whose name is not known
+        w.send(receiver_mouse(2, "port 2").0);
+        w.jitter_sample(1, &[(1, 0); 60]);
+        w.use_mouse(1, Dpi);
+        w.give_dpi(1600);
+        w.app.stutter_panel.start_for_test();
+        w.frame(AutoTest, Vec::new());
+        w.app.auto_test_panel.start_for_test(true);
+        w.app.auto_test_panel.tick_for_test(3.0);
+        assert!(w.frame(Stutter, Vec::new()).contains(PLAIN));
+        w.app.config_dirty_since = None;
+
+        w.send(named);
+        // Every page, and the run finished under the new name
+        for page in [Stutter, AutoTest, Jitter, Dpi] {
+            let shown = w.frame(page, Vec::new());
+            let line = shown.lines().find(|l| l.starts_with("Mouse: ")).unwrap();
+            assert_eq!(line, format!("Mouse: {REAL}"), "{page:?}");
+            assert!(!shown.contains(PLAIN), "{page:?}: {shown}");
+        }
+        let shown = w.frame(Dashboard, Vec::new());
+        let measuring = "Measuring MX Master 3S (046D:C548, USB receiver, port 1)";
+        assert!(shown.contains(measuring), "{shown}");
+        assert!(w.app.stutter_panel.is_running());
+        assert!(w.app.auto_test_panel.is_running());
+        assert!(w.app.auto_test_panel.on_run_mouse_for_test());
+        // Still the same mouse for its DPI, also after a restart
+        assert_eq!(w.known_dpi(), Some(1600.0));
+        assert!(w.app.config_dirty_since.is_none(), "nothing to save");
+        assert_eq!(w.app.config.dpi_mouse, Some(mouse_key("port 1")));
+
+        // To its end: nobody does what the steps ask for
+        let end = (4..600).find(|&secs| {
+            w.app.auto_test_panel.tick_for_test(f64::from(secs));
+            !w.app.auto_test_panel.is_running()
+        });
+        assert!(end.is_some());
+        assert!(w.frame(AutoTest, Vec::new()).contains(REAL));
+        let results = w.app.collect_results();
+        let report = &results.auto_diagnostics.as_ref().unwrap().report;
+        assert_eq!(report.device.as_ref().unwrap().label(), REAL);
+        for text in [results.to_json().unwrap(), results.to_csv()] {
+            assert!(text.contains("MX Master 3S"), "{text}");
+            assert!(!text.contains("Logi Bolt receiver"), "{text}");
+        }
+        // The other receiver keeps its name
+        let devices = w.app.input_bridge.as_ref().unwrap().devices();
+        let other = devices.iter().find(|d| d.id == 2).unwrap();
+        assert_eq!(other.info.label(), PLAIN);
+    }
+
+    #[test]
+    fn a_name_found_after_a_run_reaches_its_results() {
+        // Also when the mouse was unplugged and is back under a new ID
+        let mut w = Window::new(Config::default());
+        w.send(receiver_mouse(1, "port 1").0);
+        w.use_mouse(1, ActiveTest::AutoTest);
+        w.app.auto_test_panel.start_for_test(true);
+        w.app.note_runs();
+        for secs in 1..=120 {
+            w.app.auto_test_panel.tick_for_test(f64::from(secs));
+        }
+        w.send(BridgeMessage::Removed(1));
+        assert!(w.frame(ActiveTest::AutoTest, Vec::new()).contains(PLAIN));
+        let (added, named) = receiver_mouse(5, "port 1");
+        w.send(added);
+        w.send(named);
+        w.use_mouse(5, ActiveTest::AutoTest);
+        let results = w.app.collect_results();
+        let report = &results.auto_diagnostics.as_ref().unwrap().report;
+        assert_eq!(report.device.as_ref().unwrap().label(), REAL);
+        assert_eq!(results.test_runs[0].devices[0].label(), REAL);
     }
 
     #[test]

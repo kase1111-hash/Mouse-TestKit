@@ -533,7 +533,7 @@ mod tests {
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(lines[0], "Verdict: INCONCLUSIVE");
         assert!(lines[1].starts_with("Not decided: every step - nothing was received"));
-        assert_eq!(lines[2], "Mouse: Spare Receiver (046D:C52B, USB)");
+        assert_eq!(lines[2], "Mouse: Spare Receiver (046D:C52B, USB receiver)");
         assert!(lines[3].starts_with("0 of 5 steps gave a result"));
         assert!(!text.contains('✓'), "{text}");
         // No single part is suspected, and an empty sum is no "-0.0 s"

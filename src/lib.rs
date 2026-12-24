@@ -6,4 +6,5 @@ pub mod analysis;
 pub mod device;
 #[cfg(target_os = "linux")]
 pub mod evdev_input;
+pub mod mouse_name;
 pub mod types;

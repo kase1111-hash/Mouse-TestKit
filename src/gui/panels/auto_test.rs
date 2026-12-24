@@ -18,7 +18,7 @@ use std::time::Instant;
 use super::accel::take_whole_points;
 use super::dpi_setting::DpiSetting;
 use crate::export::ExportFormat;
-use crate::input_bridge::{RawInputEvent, RawInputKind};
+use crate::input_bridge::{RawInputEvent, RawInputKind, Renamed};
 use crate::theme::ThemeColors;
 use mouse_testkit::analysis::diagnostics::{
     AutoTest, Config, Phase, Report, Severity, StepState, Verdict,
@@ -244,6 +244,14 @@ impl AutoTestPanel {
         self.measured = device.map(str::to_owned);
         if self.engine.is_running() && self.last_run_raw {
             self.engine.input_lost();
+        }
+    }
+
+    /// A mouse got its real name: a run on it goes on, and its report uses
+    /// the name.
+    pub fn mouse_renamed(&mut self, renamed: &Renamed) {
+        if let Some(device) = self.engine.device_mut() {
+            renamed.apply(self.run_mouse.as_deref(), device);
         }
     }
 

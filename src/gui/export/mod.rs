@@ -1351,7 +1351,7 @@ mod tests {
         let csv = export.to_csv();
         for row in [
             "Info,Architecture,",
-            "Info,Device,\"G305 (046D:C53F, USB)\"\n",
+            "Info,Device,\"G305 (046D:C53F, USB receiver)\"\n",
             "Info,Note,The tests measured 2 different devices",
             "Info,Tests Not Run,\"Jitter, DPI\"\n",
             "Stutter,Started,2026-01-02 03:04:05\n",

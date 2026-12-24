@@ -1134,6 +1134,15 @@ impl AutoTest {
         self.report.as_ref()
     }
 
+    /// The mouse as the report names it, or will: its real name can become
+    /// known while the run is under way or after it (see `mouse_name`).
+    pub fn device_mut(&mut self) -> Option<&mut DeviceInfo> {
+        match &mut self.report {
+            Some(report) => report.device.as_mut(),
+            None => self.cfg.device.as_mut(),
+        }
+    }
+
     pub fn findings_so_far(&self) -> &[Finding] {
         &self.findings
     }
@@ -3843,7 +3852,7 @@ mod tests {
         assert_eq!(r.device, Some(device));
         assert_eq!(
             r.device_line().as_deref(),
-            Some("Mouse: G305 (046D:C53F, USB)")
+            Some("Mouse: G305 (046D:C53F, USB receiver)")
         );
     }
 

@@ -22,6 +22,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use mouse_testkit::device::{windows_device, DeviceInfo, NoRawInput, WindowsDevice};
+use mouse_testkit::mouse_name::windows::look_up_now;
 use winapi::shared::hidusage::{HID_USAGE_GENERIC_MOUSE, HID_USAGE_PAGE_GENERIC};
 use winapi::shared::minwindef::UINT;
 use winapi::um::libloaderapi::GetModuleHandleW;
@@ -200,10 +201,12 @@ pub fn fetch_timed_events(device: &mut MouseDevice) -> Vec<TimedEvent> {
 pub struct MouseDeviceInfo {
     pub device: WindowsDevice,
     pub handle: usize,
+    path: String,
 }
 
-/// Find all mouse devices in the system. When there is none, what to do
-/// about it is printed.
+/// Find all mouse devices in the system, under the plain names their paths
+/// give them ([`select_mouse`] looks up the real ones). When there is none,
+/// what to do about it is printed.
 pub fn find_mouse_devices() -> Vec<MouseDeviceInfo> {
     let mice = list_mouse_devices();
     if mice.is_empty() {
@@ -272,6 +275,7 @@ fn list_mouse_devices() -> Vec<MouseDeviceInfo> {
             mice.push(MouseDeviceInfo {
                 device: windows_device(&path, handle as u64),
                 handle,
+                path,
             });
         }
     }
@@ -281,11 +285,17 @@ fn list_mouse_devices() -> Vec<MouseDeviceInfo> {
 
 /// Select a mouse device interactively
 pub fn select_mouse() -> Option<MouseDevice> {
-    let mice = find_mouse_devices();
+    let mut mice = find_mouse_devices();
 
     if mice.is_empty() {
         // The reason was printed by the search
         return None;
+    }
+
+    let plain = mice.iter().map(|m| (m.path.clone(), m.device.info.clone()));
+    let names = look_up_now(plain.collect());
+    for (mouse, info) in mice.iter_mut().zip(names) {
+        mouse.device.info = info;
     }
 
     // For simplicity, select the first mouse (or let user choose if multiple)
