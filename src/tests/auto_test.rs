@@ -389,7 +389,9 @@ fn measurements(report: &Report) -> Vec<String> {
         m.left_clicks,
         m.right_clicks,
         m.other_clicks,
-        or_not_tested(report.missing_clicks()),
+        report
+            .missing_clicks()
+            .unwrap_or_else(|| "not tested".to_string()),
         or_not_tested(report.bounce_events()),
         or_not_tested(report.micro_presses()),
         m.sticky_releases,

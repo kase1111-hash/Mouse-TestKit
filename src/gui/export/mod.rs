@@ -1189,7 +1189,7 @@ impl TestResultsExport {
             ));
             csv.push_str(&format!(
                 "Auto Diagnostics,Clicks Possibly Lost,{}\n",
-                or_not_tested(r.missing_clicks().map(|v| v.to_string()))
+                or_not_tested(r.missing_clicks())
             ));
             csv.push_str(&format!(
                 "Auto Diagnostics,Scroll Reversals,{}\n",

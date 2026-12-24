@@ -827,7 +827,7 @@ impl AutoTestPanel {
                                 ),
                                 (
                                     "Clicks: possibly lost",
-                                    or_not_tested(report.missing_clicks().map(|v| v.to_string())),
+                                    or_not_tested(report.missing_clicks()),
                                 ),
                                 ("Clicks: long holds", m.sticky_releases.to_string()),
                                 ("Clicks: stuck buttons", m.stuck_buttons.to_string()),

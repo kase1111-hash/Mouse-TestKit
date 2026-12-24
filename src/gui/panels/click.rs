@@ -462,7 +462,7 @@ impl ClickPanel {
                 ui.label("2. Click Start to begin testing");
                 ui.label("3. Click in the box above - it changes color when pressed");
                 ui.label(format!(
-                    "4. To look for lost clicks, click {} times in a steady beat, like a slow clock, without a pause: a missing beat is noticed. Count along and compare with the counter: that is the proof",
+                    "4. To look for lost clicks, click {} times in a steady beat, like a slow clock, without a pause: a missing beat is noticed. Count along: if the counter shows fewer twice in a row, clicks are being lost",
                     CLICKS_TO_FIND_LOSSES
                 ));
                 ui.label("5. Hold duration = time between press and release");
@@ -482,8 +482,10 @@ impl ClickPanel {
     fn lost_clicks_result(&self, ui: &mut egui::Ui, button: MouseButton) {
         let rhythm = self.response.log.rhythm(button);
         let color = match rhythm.verdict {
-            RhythmVerdict::NoneMissing => egui::Color32::GREEN,
-            RhythmVerdict::MaybeMissing => egui::Color32::ORANGE,
+            RhythmVerdict::NoneMissing if rhythm.waits_after.is_empty() => egui::Color32::GREEN,
+            RhythmVerdict::MaybeMissing if rhythm.is_open() => egui::Color32::ORANGE,
+            // So few, a hand skips too
+            RhythmVerdict::MaybeMissing => egui::Color32::YELLOW,
             _ => egui::Color32::LIGHT_GRAY,
         };
         egui::Frame::dark_canvas(ui.style())
@@ -1541,7 +1543,7 @@ mod tests {
         }
         let left = panel.export_response().unwrap().left;
         assert_eq!(left.click_count, 60);
-        assert_eq!(left.lost_clicks, "None seen (no gap in the beat)");
+        assert_eq!(left.lost_clicks, "None seen (every beat has its click)");
         assert_eq!(left.click_intervals_ms[13], None);
     }
 
