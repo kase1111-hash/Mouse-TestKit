@@ -26,6 +26,9 @@ const SETUP_ERROR_PCT: f64 = 25.0;
 pub const MIN_SAMPLE_COUNTS: f64 = 10.0;
 /// This many samples that agree rule out a slip of the hand.
 pub const ENOUGH_SAMPLES: usize = 3;
+/// Over a distance too short to judge, a reading off by more than this many
+/// times the placement error is no longer put down to the hand.
+const BEYOND_ANY_HAND: f64 = 3.0;
 
 /// DPI settings mice commonly come with. Neighbours lie 10-25% apart, so a
 /// mouse on the wrong stage looks like a badly calibrated one.
@@ -85,7 +88,7 @@ pub enum DpiVerdict {
     CheckSetup,
     SlightlyOff,
     FarOff,
-    /// Two samples that contradict each other.
+    /// No majority of the samples agrees.
     SamplesDisagree,
     /// Nobody said what DPI the mouse is set to. A reading then proves
     /// nothing, not even one that fits the assumed DPI: a mouse set to 1000
@@ -126,15 +129,21 @@ fn other_stage(measured: f64, target: f64, tolerance: f64) -> Option<u32> {
 pub fn judge(measured: f64, target: f64, distance_mm: f64) -> DpiVerdict {
     let deviation = deviation_pct(measured, target);
     let placement = placement_error_pct(distance_mm);
+    // A short distance never says that the sensor is off
+    if placement > ACCURATE_PCT {
+        let by_hand = ACCURATE_PCT.hypot(BEYOND_ANY_HAND * placement);
+        return if deviation.abs() <= by_hand {
+            DpiVerdict::TooShort
+        } else {
+            DpiVerdict::CheckSetup
+        };
+    }
+    if deviation.abs() <= ACCURATE_PCT {
+        return DpiVerdict::Accurate;
+    }
     // The sensor's tolerance and the hand's error are independent
     if deviation.abs() <= ACCURATE_PCT.hypot(placement) {
-        return if placement > ACCURATE_PCT {
-            DpiVerdict::TooShort
-        } else if deviation.abs() <= ACCURATE_PCT {
-            DpiVerdict::Accurate
-        } else {
-            DpiVerdict::TooClose
-        };
+        return DpiVerdict::TooClose;
     }
     // (a hair of tolerance: 10 cm stored in inches)
     if distance_mm >= STAGE_MIN_DISTANCE_MM - 0.01 {
@@ -167,6 +176,8 @@ pub struct DpiSummary {
     pub spread_pct: f64,
     /// The samples differ by more than placing the mouse explains.
     pub disagree: bool,
+    /// Not even a majority of them agrees, so that their median means nothing.
+    pub no_majority: bool,
     /// The DPI set, the signed deviation (percent) from it and what that
     /// means; `None` when the user did not enter one.
     pub judged: Option<Judged>,
@@ -188,11 +199,21 @@ pub fn summarize(measured: &[f64], target: Option<f64>, distance_mm: f64) -> Opt
     let spread_pct = (highest - lowest) / typical_dpi.max(1.0) * 100.0;
     let placement_pct = placement_error_pct(distance_mm);
     // Each sample can be off by the placement error, in opposite directions
-    let disagree = spread_pct > ACCURATE_PCT.max(2.0 * placement_pct);
+    let normal_spread = ACCURATE_PCT.max(2.0 * placement_pct);
+    let disagree = spread_pct > normal_spread;
+    // The median of all lies among the samples of a majority that agrees
+    let no_majority = disagree && {
+        let mut sorted = measured.to_vec();
+        sorted.sort_by(f64::total_cmp);
+        let majority = sorted.len() / 2 + 1;
+        !sorted.windows(majority).any(|group| {
+            (group[majority - 1] - group[0]) / typical_dpi.max(1.0) * 100.0 <= normal_spread
+        })
+    };
     let judged = target.map(|target| Judged {
         target,
         deviation_pct: deviation_pct(typical_dpi, target),
-        verdict: if disagree && measured.len() < ENOUGH_SAMPLES {
+        verdict: if no_majority {
             DpiVerdict::SamplesDisagree
         } else {
             judge(typical_dpi, target, distance_mm)
@@ -205,6 +226,7 @@ pub fn summarize(measured: &[f64], target: Option<f64>, distance_mm: f64) -> Opt
         placement_pct,
         spread_pct,
         disagree,
+        no_majority,
         judged,
     })
 }
@@ -252,18 +274,22 @@ impl DpiSummary {
         };
         if self.disagree {
             text += &format!(
-                " The samples differ by {:.0}%, more than placing the mouse explains: at least one was probably lifted or started off the mark.",
+                " The samples differ by {:.0}%, more than placing the mouse explains: at least one was probably lifted, moved too fast or started off the mark.",
                 self.spread_pct
             );
-            if self.samples < ENOUGH_SAMPLES {
-                text += " Take 3 or more samples.";
+            if self.no_majority {
+                text += if self.samples < ENOUGH_SAMPLES {
+                    " Take 3 or more samples, slowly and without lifting the mouse."
+                } else {
+                    " Take more, slowly and without lifting the mouse, until most of them agree."
+                };
             }
         }
         text
     }
 
     fn unjudged_advice(&self) -> String {
-        if self.disagree && self.samples < ENOUGH_SAMPLES {
+        if self.no_majority {
             return "Not judged yet.".to_string();
         }
         let compare = format!(
@@ -292,7 +318,7 @@ impl DpiSummary {
         // A sensor that is outrun, or reports that cannot hold the movement,
         // lose counts: they never read high
         let too_fast = if j.deviation_pct < 0.0 {
-            ", or you moved faster than the sensor can follow"
+            " Moving faster than the sensor can follow also reads low."
         } else {
             ""
         };
@@ -315,16 +341,16 @@ impl DpiSummary {
                 self.placement_pct
             ),
             DpiVerdict::OtherStage(stage) => format!(
-                "That fits another common DPI setting, {stage}: first check which DPI stage the mouse is on, then the distance, and repeat slowly.{sensor}"
+                "That fits another common DPI setting, {stage}: first check which DPI stage the mouse is on, then the distance, and repeat slowly.{too_fast}{sensor}"
             ),
             DpiVerdict::CheckSetup if self.distance_mm < STAGE_MIN_DISTANCE_MM - 0.01 => format!(
-                "Check the setup: the mouse may be on another DPI stage than entered, the distance or a mark may be wrong{too_fast}. Repeat slowly over 10 cm (4 in) or more to tell."
+                "Check the setup: the mouse may be on another DPI stage than entered, or the distance or a mark may be wrong. Repeat slowly over 10 cm (4 in) or more to tell.{too_fast}"
             ),
             DpiVerdict::CheckSetup => format!(
-                "Far more than a sensor deviates (a few percent). Check the setup: the mouse may be on another DPI stage than entered, the distance or a mark may be wrong{too_fast}. Repeat slowly."
+                "Far more than a sensor deviates (a few percent). Check the setup: the mouse may be on another DPI stage than entered, or the distance or a mark may be wrong. Repeat slowly.{too_fast}"
             ),
             DpiVerdict::SlightlyOff | DpiVerdict::FarOff => format!(
-                "{} off. Check the DPI stage, the distance and the marks{too_fast}, and repeat slowly.{sensor}",
+                "{} off. Check the DPI stage, the distance and the marks, and repeat slowly.{too_fast}{sensor}",
                 if j.verdict == DpiVerdict::FarOff { "Far" } else { "Slightly" }
             ),
             DpiVerdict::SamplesDisagree => "Not judged yet.".to_string(),
@@ -569,6 +595,17 @@ mod tests {
         }
         // Over 1 cm even an exact reading proves nothing
         assert_eq!(judge(800.0, 800.0, 10.0), DpiVerdict::TooShort);
+        // Over an inch a hand 1.5 mm off at each mark is no fault of the
+        // sensor, and further off it is the setup
+        for measured in [712.0, 717.0, 887.0, 896.0, 950.0, 1000.0, 600.0, 400.0] {
+            let verdict = judge(measured, 800.0, 25.4);
+            let expected = if (measured - 800.0f64).abs() < 190.0 {
+                DpiVerdict::TooShort
+            } else {
+                DpiVerdict::CheckSetup
+            };
+            assert_eq!(verdict, expected, "{measured}");
+        }
         // Just over the limit
         assert_eq!(judge(842.0, 800.0, DISTANCE), DpiVerdict::TooClose);
         assert_eq!(judge(842.0, 800.0, 300.0), DpiVerdict::SlightlyOff);
@@ -606,11 +643,57 @@ mod tests {
     }
 
     #[test]
+    fn samples_without_a_majority_are_not_judged() {
+        // A sensor that was outrun, a mouse lifted in two samples of three,
+        // and in three of five: the median fits a common stage by chance
+        for samples in [
+            &[273.0, 715.0, 516.0][..],
+            &[726.0, 1000.0, 875.0],
+            &[775.0, 1012.0, 1000.0, 624.0, 714.0],
+            &[700.0, 705.0, 1000.0, 1005.0],
+        ] {
+            let s = summarize(samples, Some(1000.0), DISTANCE).unwrap();
+            let verdict = s.judged.unwrap().verdict;
+            assert_eq!(verdict, DpiVerdict::SamplesDisagree, "{samples:?}");
+            assert!(s.disagree && s.no_majority);
+            let text = s.advice();
+            assert!(text.contains("until most of them agree"), "{text}");
+            assert!(text.contains("moved too fast"), "{text}");
+            assert!(!text.contains("setting"), "{text}");
+            // Nor is there anything to compare when the DPI was not given
+            let text = summarize(samples, None, DISTANCE).unwrap().advice();
+            assert!(!text.contains("compare"), "{text}");
+        }
+        // A majority that agrees is judged, whatever the others say
+        for (samples, verdict) in [
+            (&[1003.0, 640.0, 990.0][..], DpiVerdict::Accurate),
+            (&[1003.0, 640.0, 990.0, 512.0, 1010.0], DpiVerdict::Accurate),
+            (&[886.0, 640.0, 890.0, 882.0], DpiVerdict::FarOff),
+        ] {
+            let s = summarize(samples, Some(1000.0), DISTANCE).unwrap();
+            assert_eq!(s.judged.unwrap().verdict, verdict, "{samples:?}");
+            assert!(s.disagree && !s.no_majority);
+        }
+    }
+
+    #[test]
     fn only_a_low_reading_can_come_from_moving_too_fast() {
-        let low = summarize(&[600.0], Some(1000.0), 50.0).unwrap();
-        assert!(low.advice().contains("faster than the sensor can follow"));
-        let high = summarize(&[1100.0], Some(800.0), DISTANCE).unwrap();
-        assert!(!high.advice().contains("faster than"), "{}", high.advice());
+        for (samples, mm) in [
+            (&[600.0][..], 50.0),
+            (&[600.0], DISTANCE),
+            (&[700.0], DISTANCE),
+            (&[879.0; 3], DISTANCE),
+            (&[930.0; 3], DISTANCE),
+        ] {
+            let low = summarize(samples, Some(1000.0), mm).unwrap().advice();
+            // A sentence of its own
+            let cause = " Moving faster than the sensor can follow also reads low.";
+            assert!(low.contains(&format!(".{cause}")), "{low}");
+        }
+        for measured in [1000.0, 1100.0, 890.0] {
+            let high = summarize(&[measured], Some(800.0), DISTANCE).unwrap();
+            assert!(!high.advice().contains("faster than"), "{}", high.advice());
+        }
     }
 
     #[test]

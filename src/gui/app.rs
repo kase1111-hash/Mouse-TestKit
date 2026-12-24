@@ -7,14 +7,14 @@ use eframe::egui;
 use std::time::{Duration, Instant};
 
 use crate::config::{mouse_key, Config};
-use crate::export::{ExportInfo, TestResultsExport, TestRun};
+use crate::export::{ExportInfo, TestResultsExport, TestRun, TestWithoutResult};
 use crate::input_bridge::{DeviceChoice, InputBridge, InputDevice, RawInputEvent};
 use crate::panels::{
-    forget_typed_text, AccelPanel, AutoTestPanel, ClickPanel, DoubleClickPanel, DpiPanel,
-    DpiSetting, JitterPanel, PollingPanel, ScrollPanel, StutterPanel,
+    forget_typed_text, take_cleared, AccelPanel, AutoTestPanel, ClickPanel, DoubleClickPanel,
+    DpiPanel, DpiSetting, JitterPanel, MeasuredMouse, PollingPanel, ScrollPanel, StutterPanel,
 };
 use crate::theme::{self, ThemeColors};
-use mouse_testkit::device::{DeviceInfo, NoRawInput, INPUT_GROUP_ADVICE};
+use mouse_testkit::device::{NoRawInput, INPUT_GROUP_ADVICE};
 
 /// How long after the last settings change the config is written to disk.
 const CONFIG_SAVE_DEBOUNCE: Duration = Duration::from_millis(750);
@@ -170,13 +170,12 @@ impl MouseTestKitApp {
         bridge.cross_check_pointer(Instant::now(), pointer_moved, &events);
         let active = bridge.active_device();
         if active.map(|d| d.id) != self.measured.as_ref().map(|d| d.id) {
-            let measured = active.cloned();
-            let unit = measured.as_ref().map(|d| d.unit.as_str());
-            self.input_changed(unit);
-            if let Some(unit) = unit {
+            self.measured = active.cloned();
+            let mouse = self.measured_mouse();
+            self.input_changed(&mouse);
+            if let Some(unit) = &mouse.unit {
                 self.use_dpi_of(mouse_key(unit));
             }
-            self.measured = measured;
         }
         events
     }
@@ -245,28 +244,13 @@ impl MouseTestKitApp {
 
     /// What a run started now measures.
     fn measured_mouse(&self) -> MeasuredMouse {
-        match &self.measured {
-            Some(device) => MeasuredMouse {
-                info: device.info.clone(),
-                unit: Some(device.unit.clone()),
-            },
-            None => MeasuredMouse {
-                info: DeviceInfo::system_pointer(),
-                unit: None,
-            },
-        }
+        MeasuredMouse::new(self.measured.as_ref())
     }
 
     /// Note which mouse the runs that have just started measure.
     fn note_runs(&mut self) {
         let running = self.running_pages();
-        let mouse = self.measured_mouse();
-        let (dpi, jitter) = (&self.dpi_panel, &self.jitter_panel);
-        self.run_log.update(&running, &mouse, |page| match page {
-            ActiveTest::Dpi => dpi.export().is_some(),
-            ActiveTest::Jitter => jitter.export().is_some(),
-            _ => false,
-        });
+        self.run_log.update(&running, &self.measured_mouse());
     }
 
     /// Whether the last run of a page (if any) was on the mouse measured
@@ -281,26 +265,24 @@ impl MouseTestKitApp {
     /// The line on every test page that says which mouse it is about.
     fn mouse_line(&self, page: ActiveTest) -> String {
         let now = self.measured_mouse();
-        let Some(run) = self.run_log.run(page) else {
+        let run = self.run_log.run(page);
+        let Some((last, earlier)) = run.and_then(|run| run.mice.split_last()) else {
             return format!("Mouse: {}", now.info.label());
         };
-        let labels: Vec<String> = run.mice.iter().map(|m| m.info.label()).collect();
-        let measured = match labels.len() {
-            1 => format!("Last run: {}", labels[0]),
-            _ => format!("Samples from: {}", labels.join(" and ")),
-        };
+        let mut tested = last.info.label();
+        if !earlier.is_empty() {
+            let labels: Vec<String> = earlier.iter().map(|m| m.info.label()).collect();
+            tested += &format!(". Earlier runs: {}", labels.join(", "));
+        }
         if self.results_are_of_measured_mouse(page) {
-            return match &labels[..] {
-                [only] => format!("Mouse: {only}"),
-                _ => measured,
-            };
+            return format!("Mouse: {tested}");
         }
         // With its location: the next mouse can be another unit of the model
         let next = match &self.measured {
             Some(device) => device.label(),
             None => now.info.label(),
         };
-        format!("{measured}. Next run: {next}")
+        format!("Last run: {tested}. Next run: {next}")
     }
 
     /// The measured input changed: another device was chosen or claimed,
@@ -308,17 +290,21 @@ impl MouseTestKitApp {
     /// input, so every test running ends (Auto Diagnostics does not judge
     /// the step in progress), whichever page is shown: a test whose page is
     /// not shown would otherwise carry on with the next input when shown
-    /// again. `device` is the unit measured now (`InputDevice::unit`).
-    fn input_changed(&mut self, device: Option<&str>) {
+    /// again. `mouse` is measured now.
+    fn input_changed(&mut self, mouse: &MeasuredMouse) {
         self.polling_panel.input_changed();
         self.stutter_panel.input_changed();
         self.click_panel.input_changed();
-        self.jitter_panel.input_changed();
-        self.dpi_panel.input_changed(device);
+        self.jitter_panel.input_changed(mouse);
+        self.dpi_panel.input_changed(mouse);
         self.accel_panel.input_changed();
         self.double_click_panel.input_changed();
         self.scroll_panel.input_changed();
-        self.auto_test_panel.input_changed(device);
+        if self.scroll_panel.is_running() {
+            // Nothing was counted yet: the run goes on with this mouse
+            self.run_log.run_is_of(ActiveTest::ScrollWheel, mouse);
+        }
+        self.auto_test_panel.input_changed(mouse.unit.as_deref());
     }
 
     fn any_test_running(&self) -> bool {
@@ -397,6 +383,29 @@ impl MouseTestKitApp {
             .collect()
     }
 
+    /// Why the last run of `page` left nothing to export: what the page says
+    /// about it, or a few words.
+    fn no_result_reason(&self, page: ActiveTest) -> &str {
+        use ActiveTest::*;
+        if self.running_pages().contains(&page) {
+            return "still running, nothing to judge yet";
+        }
+        match page {
+            PollingRate | Stutter => "too little fast movement to time the reports",
+            ClickResponse | ClickSticky | DoubleClick => "no click in the test area was counted",
+            LiftOff => "no lift was counted",
+            ScrollWheel => "no wheel notch was counted",
+            Dpi => {
+                let said = self.dpi_panel.not_recorded();
+                said.unwrap_or("no measurement was recorded")
+            }
+            AngleSnap => "no line was judged",
+            Acceleration => "too few slow and fast passes to compare",
+            Jitter => "every sample was set aside",
+            Dashboard | AutoTest => "it was not finished",
+        }
+    }
+
     fn collect_results(&self) -> TestResultsExport {
         let mut results = TestResultsExport {
             export_info: ExportInfo::new(),
@@ -413,28 +422,34 @@ impl MouseTestKitApp {
             scroll: self.scroll_panel.export(),
             auto_diagnostics: self.auto_test_panel.report().cloned().map(Into::into),
             test_runs: Vec::new(),
+            tests_without_result: Vec::new(),
             reports_lost: self.reports_lost(),
         };
         let mut mice: Vec<&MeasuredMouse> = Vec::new();
-        for (name, has_results) in results.tests() {
-            if !has_results {
-                results.export_info.tests_not_run.push(name.to_string());
-                continue;
-            }
-            let page = TEST_PAGES.into_iter().find(|&(_, n)| n == name);
-            let Some(run) = page.and_then(|(page, _)| self.run_log.run(page)) else {
-                continue;
-            };
-            for mouse in &run.mice {
-                if !mice.iter().any(|m| m.unit == mouse.unit) {
-                    mice.push(mouse);
-                }
-            }
-            results.test_runs.push(TestRun {
+        for ((name, has_results), (page, page_name)) in results.tests().into_iter().zip(TEST_PAGES)
+        {
+            debug_assert_eq!(name, page_name);
+            let run = self.run_log.run(page);
+            let export = run.map(|run| TestRun {
                 test: name.to_string(),
                 started: run.started.clone(),
                 devices: run.mice.iter().map(|m| m.info.clone()).collect(),
             });
+            match (export, has_results) {
+                (Some(run), true) => results.test_runs.push(run),
+                (Some(run), false) => {
+                    let reason = self.no_result_reason(page).to_string();
+                    let without = TestWithoutResult { run, reason };
+                    results.tests_without_result.push(without);
+                }
+                (None, true) => {}
+                (None, false) => results.export_info.tests_not_run.push(name.to_string()),
+            }
+            for mouse in run.filter(|_| has_results).iter().flat_map(|r| &r.mice) {
+                if !mice.iter().any(|m| m.is(mouse)) {
+                    mice.push(mouse);
+                }
+            }
         }
         let devices = mice.into_iter().map(|m| m.info.clone()).collect();
         results.export_info.set_devices(devices);
@@ -1168,15 +1183,6 @@ const TEST_PAGES: [(ActiveTest, &str); 12] = [
     (ActiveTest::Jitter, "Jitter"),
 ];
 
-/// A mouse a run measured.
-#[derive(Debug, Clone, PartialEq)]
-struct MeasuredMouse {
-    info: DeviceInfo,
-    /// `InputDevice::unit`, or `None` for the system pointer. Only compared:
-    /// it must not reach the page or an export.
-    unit: Option<String>,
-}
-
 /// The last run of a page.
 #[derive(Debug, Clone, PartialEq)]
 struct PageRun {
@@ -1196,29 +1202,39 @@ struct RunLog {
 
 impl RunLog {
     /// Update once per frame with the pages whose test is running and the
-    /// mouse measured. `keeps_samples` says whether a page still shows
-    /// samples of its earlier runs (DPI Accuracy and Jitter collect them).
-    fn update(
-        &mut self,
-        running: &[ActiveTest],
-        mouse: &MeasuredMouse,
-        keeps_samples: impl Fn(ActiveTest) -> bool,
-    ) {
+    /// mouse measured. DPI Accuracy and Jitter collect the samples of several
+    /// runs until they are cleared, so the mice of those runs stay listed.
+    fn update(&mut self, running: &[ActiveTest], mouse: &MeasuredMouse) {
         for &page in running {
             if self.was_running.contains(&page) {
                 continue;
             }
             let mut mice = Vec::new();
-            if keeps_samples(page) {
+            if matches!(page, ActiveTest::Dpi | ActiveTest::Jitter) {
                 mice.extend(self.run(page).into_iter().flat_map(|r| r.mice.clone()));
             }
-            mice.retain(|m| m.unit != mouse.unit);
+            mice.retain(|m| !m.is(mouse));
             mice.push(mouse.clone());
             let started = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
             self.runs.retain(|(p, _)| *p != page);
             self.runs.push((page, PageRun { started, mice }));
         }
         self.was_running = running.to_vec();
+    }
+
+    /// The run of `page` goes on with another mouse, having measured nothing
+    /// with the one it started with.
+    fn run_is_of(&mut self, page: ActiveTest, mouse: &MeasuredMouse) {
+        for (_, run) in self.runs.iter_mut().filter(|(p, _)| *p == page) {
+            run.mice = vec![mouse.clone()];
+        }
+    }
+
+    /// The user cleared the results of `page`. A test still running counts
+    /// as a new run.
+    fn forget(&mut self, page: ActiveTest) {
+        self.runs.retain(|(p, _)| *p != page);
+        self.was_running.retain(|p| *p != page);
     }
 
     fn run(&self, page: ActiveTest) -> Option<&PageRun> {
@@ -1264,6 +1280,11 @@ impl LostReportsNotice {
                 self.pages.push(page);
             }
         }
+    }
+
+    /// The user cleared the results of `page`.
+    fn forget(&mut self, page: ActiveTest) {
+        self.pages.retain(|p| *p != page);
     }
 
     fn applies_to(&self, page: ActiveTest) -> bool {
@@ -1558,6 +1579,8 @@ impl eframe::App for MouseTestKitApp {
                         // that mouse's DPI
                         if self.results_are_of_measured_mouse(ActiveTest::Stutter) {
                             self.stutter_panel.set_dpi(dpi.known());
+                            let liftable = self.auto_test_panel.liftable();
+                            self.stutter_panel.set_liftable(liftable);
                         }
                         self.stutter_panel.ui(ui, ctx, raw_events, has_bridge)
                     }
@@ -1593,8 +1616,16 @@ impl eframe::App for MouseTestKitApp {
                 });
             });
 
+        if take_cleared(ctx) {
+            self.run_log.forget(self.active_test);
+            self.lost_reports.forget(self.active_test);
+        }
         self.note_runs();
         self.note_dpi();
+        // Not while it is typed or dragged: 160 on the way to 1600 is no DPI
+        if !ctx.text_edit_focused() && !ctx.egui_is_using_pointer() {
+            self.jitter_panel.keep_dpi(self.dpi_panel.dpi_setting());
+        }
 
         // About window
         if self.show_about {
@@ -1621,7 +1652,7 @@ impl eframe::App for MouseTestKitApp {
 mod tests {
     use super::*;
     use crate::input_bridge::{BridgeMessage, RawButton, RawInputKind};
-    use mouse_testkit::device::Connection;
+    use mouse_testkit::device::{Connection, DeviceInfo};
 
     fn device(id: u64, name: &str, location: &str) -> BridgeMessage {
         unit_device(id, name, location, &format!("{name} | {location}"))
@@ -2087,11 +2118,69 @@ mod tests {
             self.frame(ActiveTest::Dashboard, Vec::new());
         }
 
+        /// Type a DPI into its field on `page`, which shows `before`.
+        fn type_dpi(&mut self, page: ActiveTest, before: &str, text: &str) {
+            self.frame(page, Vec::new());
+            self.click_on(page, before);
+            self.type_text(page, text);
+            self.press_key(page, egui::Key::Enter);
+            assert_eq!(self.known_dpi(), text.parse().ok());
+        }
+
+        fn choose(&mut self, choice: DeviceChoice) {
+            self.app.input_bridge.as_mut().unwrap().set_choice(choice);
+        }
+
+        /// Mouse `id` reports `kind` `ms` after `start`.
+        fn report(&self, id: u64, start: Instant, ms: u64, kind: RawInputKind) {
+            self.send(BridgeMessage::Event(
+                id,
+                RawInputEvent {
+                    kind,
+                    timestamp: start + Duration::from_millis(ms),
+                    lost_before: false,
+                },
+            ));
+        }
+
+        /// Take a Jitter sample with mouse `id`, which meanwhile reports
+        /// `moves` (dx, dy) evenly over the 5 s.
+        fn jitter_sample(&mut self, id: u64, moves: &[(i32, i32)]) -> String {
+            let page = ActiveTest::Jitter;
+            self.use_mouse(id, page);
+            let ago = Duration::from_secs(8);
+            let start = Instant::now() - ago;
+            self.app.jitter_panel.start_for_test(ago);
+            self.app.note_runs();
+            for (i, &(dx, dy)) in moves.iter().enumerate() {
+                let ms = 2_050 + 4_900 * i as u64 / moves.len() as u64;
+                self.report(id, start, ms, RawInputKind::Move { dx, dy });
+            }
+            self.frame(page, Vec::new());
+            self.frame(page, Vec::new())
+        }
+
+        /// Turn the wheel of mouse `id`: every fifth notch comes back.
+        fn turn_skipping_wheel(&mut self, id: u64) -> String {
+            let start = Instant::now();
+            for i in 0..30 {
+                let delta = if i % 5 == 4 { 1 } else { -1 };
+                self.report(id, start, 25 * i, RawInputKind::Scroll { delta });
+            }
+            self.frame(ActiveTest::ScrollWheel, Vec::new());
+            self.frame(ActiveTest::ScrollWheel, Vec::new())
+        }
+
+        fn csv(&self) -> String {
+            self.app.collect_results().to_csv()
+        }
+
         fn known_dpi(&self) -> Option<f64> {
             self.app.dpi_panel.dpi_setting().known()
         }
     }
 
+    const OTHER_DPI: &str = "The DPI was changed after a sample was taken";
     const PUT_BACK: &str = "3200 DPI was given for another mouse";
 
     #[test]
@@ -2345,6 +2434,317 @@ mod tests {
     }
 
     #[test]
+    fn the_stutter_page_knows_a_trackball_from_a_mouse() {
+        // Strokes at half a metre a second that start and stop within one
+        // report: no hand does that to a mouse, a finger does to a ball
+        for trackball in [false, true] {
+            let mut w = Window::with_two_mice(Config::default());
+            w.use_mouse(1, ActiveTest::AutoTest);
+            if trackball {
+                let label = "Cannot be lifted (trackball, pointing stick)";
+                w.click_on(ActiveTest::AutoTest, label);
+            }
+            w.use_mouse(1, ActiveTest::Stutter);
+            w.give_dpi(800);
+            w.app.stutter_panel.start_for_test();
+            w.frame(ActiveTest::Stutter, Vec::new());
+            let start = Instant::now();
+            for i in (0..1500).filter(|i| i % 63 < 38) {
+                w.send(BridgeMessage::Event(
+                    1,
+                    RawInputEvent {
+                        kind: RawInputKind::Move { dx: 126, dy: 9 },
+                        timestamp: start + Duration::from_millis(8 * i),
+                        lost_before: false,
+                    },
+                ));
+            }
+            w.frame(ActiveTest::Stutter, Vec::new());
+            let shown = w.frame(ActiveTest::Stutter, Vec::new());
+            let blamed = shown.contains("which no hand does");
+            assert_eq!(blamed, !trackball, "{shown}");
+            // It is not told to give the DPI either, which is known
+            assert!(!shown.contains("If you give the mouse's DPI"), "{shown}");
+        }
+    }
+
+    #[test]
+    fn a_good_mouse_is_not_rated_by_the_samples_of_the_one_before() {
+        let mut w = Window::with_two_mice(Config::default());
+        let shown = w.jitter_sample(1, &[(1, 0); 300]);
+        assert!(shown.contains("The cursor crept"), "{shown}");
+        assert!(!shown.contains("These results are about"), "{shown}");
+        let shown = w.jitter_sample(2, &[]);
+        assert!(!shown.contains("The cursor crept"), "{shown}");
+        assert!(!shown.contains("clean the sensor lens"), "{shown}");
+        for line in [
+            "Mouse: Gaming Mouse. Earlier runs: Office Mouse",
+            "These results are about Gaming Mouse, the last mouse with a usable sample. Samples of other mice are only listed.",
+            "No movement was reported while the mouse was untouched.",
+            "Sample 1, Office Mouse: Drift - 300 report(s), up to 300.0 counts from the start (not counted)",
+            "Sample 2, Gaming Mouse: Excellent - 0 report(s), up to 0.0 counts from the start",
+        ] {
+            assert!(shown.lines().any(|l| l == line), "{line} in {shown}");
+        }
+        let csv = w.csv();
+        for row in [
+            "Jitter,Sample 1 Device,Office Mouse\n",
+            "Jitter,Sample 1 Rating,Drift\n",
+            "Jitter,Rated Device,Gaming Mouse\n",
+            "Jitter,Sample Count,2\n",
+            "Jitter,Rated Samples,1\n",
+            "Jitter,Furthest From Start (counts),0.00\n",
+            "Jitter,Rating,Excellent\n",
+        ] {
+            assert!(csv.contains(row), "{row} in {csv}");
+        }
+        assert!(!csv.contains("Fastest Drift"), "{csv}");
+    }
+
+    #[test]
+    fn entering_the_dpi_the_jitter_page_asks_for_settles_it() {
+        let trembling = [(8, 0), (-16, 0), (8, 0), (0, 8), (0, -8)].repeat(8);
+        let mut w = Window::with_two_mice(Config::default());
+        let asks = "Enter the mouse's DPI and run again";
+        assert!(w.jitter_sample(1, &trembling).contains(asks));
+        w.give_dpi(16_000);
+        let shown = w.jitter_sample(1, &trembling);
+        assert!(!shown.contains(asks), "{shown}");
+        assert!(!shown.contains("800 was assumed"), "{shown}");
+        assert!(w.csv().contains("Jitter,Rating,Good\n"), "{}", w.csv());
+    }
+
+    #[test]
+    fn a_jitter_sample_keeps_the_dpi_it_was_taken_at() {
+        let page = ActiveTest::Jitter;
+        // 0.012 mm at 26000 DPI, where the page says that a lower DPI makes
+        // the trembling smaller; 0.38 mm at 800
+        let trembling = [(12, 0), (-12, 0), (-12, 0), (12, 0)].repeat(12);
+        // The DPI is given before the sample, or after it
+        for given_first in [true, false] {
+            let mut w = Window::with_two_mice(Config::default());
+            w.use_mouse(1, page);
+            if given_first {
+                w.type_dpi(page, "800", "26000");
+            }
+            let shown = w.jitter_sample(1, &trembling);
+            if !given_first {
+                assert!(shown.contains("DPI not set"), "{shown}");
+                w.type_dpi(page, "800", "26000");
+            }
+            let shown = w.frame(page, Vec::new());
+            assert!(shown.contains("a lower DPI makes it smaller"), "{shown}");
+            assert!(!shown.contains(OTHER_DPI), "{shown}");
+            // The mouse is switched to 800, on the page that measures it
+            w.frame(ActiveTest::Dpi, Vec::new());
+            w.type_dpi(ActiveTest::Dpi, "26000", "800");
+            let shown = w.frame(page, Vec::new());
+            assert!(shown.contains("\nGood\n"), "{shown}");
+            assert!(shown.contains("at 26000 DPI"), "{shown}");
+            assert!(shown.contains(OTHER_DPI), "{shown}");
+            assert!(w.csv().contains("Jitter,Rating,Good\n"), "{}", w.csv());
+            let shown = w.jitter_sample(1, &[]);
+            assert!(shown.contains("Sample 2: Excellent"), "{shown}");
+            assert!(shown.contains("Sample 1: Good"), "{shown}");
+            assert!(shown.contains("the rating is from one at 26000 DPI"));
+            assert!(w.csv().contains("Jitter,Rating,Good\n"), "{}", w.csv());
+        }
+        // Nor does a higher DPI make a fault look smaller
+        let mut w = Window::with_two_mice(Config::default());
+        w.use_mouse(1, page);
+        w.give_dpi(800);
+        w.jitter_sample(1, &[(1, 0); 60]);
+        assert!(w.csv().contains("Jitter,Rating,Drift\n"), "{}", w.csv());
+        w.give_dpi(26_000);
+        w.frame(page, Vec::new());
+        assert!(w.csv().contains("Jitter,Rating,Drift\n"), "{}", w.csv());
+    }
+
+    #[test]
+    fn a_mouse_without_a_usable_sample_stays_named() {
+        let page = ActiveTest::Jitter;
+        let mut w = Window::with_two_mice(Config::default());
+        w.jitter_sample(1, &[]);
+        // Moved in one short burst, three times
+        let bumped: Vec<(i32, i32)> = (0..60).map(|i| (if i < 4 { 40 } else { 0 }, 0)).collect();
+        for _ in 0..3 {
+            w.jitter_sample(2, &bumped);
+        }
+        let shown = w.frame(page, Vec::new());
+        for part in [
+            "Mouse: Gaming Mouse. Earlier runs: Office Mouse\n",
+            "3 samples in a row were disturbed",
+            "These results are about Office Mouse, the last mouse with a usable sample.",
+        ] {
+            assert!(shown.contains(part), "{part} in {shown}");
+        }
+        let csv = w.csv();
+        for row in [
+            "Jitter,Device,Office Mouse\n",
+            "Jitter,Device,Gaming Mouse\n",
+            "Jitter,Rated Device,Office Mouse\n",
+            "Jitter,Samples Set Aside,3\n",
+        ] {
+            assert!(csv.contains(row), "{row} in {csv}");
+        }
+        // Also when another one is tested after it
+        let shown = w.jitter_sample(1, &[]);
+        assert!(
+            shown.contains("Mouse: Office Mouse. Earlier runs: Gaming Mouse\n"),
+            "{shown}"
+        );
+        assert!(!shown.contains("These results are about"), "{shown}");
+        assert!(w.csv().contains("Jitter,Device,Gaming Mouse\n"));
+        w.click_on(page, "Clear All");
+        assert_eq!(w.app.mouse_line(page), "Mouse: Office Mouse");
+
+        // The same on the DPI page, where the second mouse ends its
+        // measurement where it began it
+        let page = ActiveTest::Dpi;
+        w.use_mouse(1, page);
+        w.press_key(page, egui::Key::Space);
+        w.report(1, Instant::now(), 0, RawInputKind::Move { dx: 3200, dy: 0 });
+        w.frame(page, Vec::new());
+        w.press_key(page, egui::Key::Space);
+        w.use_mouse(2, page);
+        w.press_key(page, egui::Key::Space);
+        w.press_key(page, egui::Key::Space);
+        let shown = w.frame(page, Vec::new());
+        for part in [
+            "Mouse: Gaming Mouse. Earlier runs: Office Mouse\n",
+            "Not recorded: the mouse ended 0 counts",
+            "These results are about Office Mouse, the last mouse with a recorded measurement.",
+        ] {
+            assert!(shown.contains(part), "{part} in {shown}");
+        }
+        let csv = w.csv();
+        for row in ["DPI,Device,Office Mouse\n", "DPI,Device,Gaming Mouse\n"] {
+            assert!(csv.contains(row), "{row} in {csv}");
+        }
+    }
+
+    #[test]
+    fn the_export_says_why_a_finished_dpi_measurement_was_not_recorded() {
+        let page = ActiveTest::Dpi;
+        let mut w = Window::with_two_mice(Config::default());
+        w.use_mouse(1, page);
+        w.press_key(page, egui::Key::Space);
+        // An 8-bit mouse at its limit
+        for i in 0..60 {
+            let kind = RawInputKind::Move { dx: 127, dy: 0 };
+            w.report(1, Instant::now(), 8 * i, kind);
+        }
+        w.frame(page, Vec::new());
+        w.press_key(page, egui::Key::Space);
+        let shown = w.frame(page, Vec::new());
+        let why = shown.lines().find(|l| l.starts_with("Not recorded ("));
+        let why = why.unwrap_or_else(|| panic!("{shown}"));
+        let csv = w.csv();
+        assert!(csv.contains(&format!("DPI,No Result,\"{why}\"\n")), "{csv}");
+        // Cancelled with Esc: the last run has nothing more to say
+        w.press_key(page, egui::Key::Space);
+        w.press_key(page, egui::Key::Escape);
+        let row = "DPI,No Result,no measurement was recorded\n";
+        assert!(w.csv().contains(row), "{}", w.csv());
+    }
+
+    #[test]
+    fn a_scroll_run_is_named_after_the_mouse_whose_wheel_turned() {
+        let page = ActiveTest::ScrollWheel;
+        // Started with the touchpad, then with mouse 1 but mouse 2 chosen
+        for first in [None, Some(1)] {
+            let mut w = Window::with_two_mice(Config::default());
+            if let Some(id) = first {
+                w.use_mouse(id, page);
+            }
+            w.frame(page, Vec::new());
+            w.click_on(page, "Start");
+            w.choose(DeviceChoice::Device(2));
+            let shown = w.turn_skipping_wheel(2);
+            assert!(shown.contains("Wheel is skipping"), "{shown}");
+            assert!(shown.contains("\nMouse: Gaming Mouse\n"), "{shown}");
+            let csv = w.csv();
+            assert!(csv.contains("Scroll,Device,Gaming Mouse\n"), "{csv}");
+            assert!(!csv.contains("Office") && !csv.contains("System pointer"));
+            // Counted: another mouse now ends the run, which keeps its name
+            w.choose(DeviceChoice::Device(1));
+            let shown = w.turn_skipping_wheel(1);
+            assert!(shown.contains("The run stopped"), "{shown}");
+            assert!(w.csv().contains("Scroll,Device,Gaming Mouse\n"));
+        }
+    }
+
+    #[test]
+    fn a_test_that_ran_without_a_result_is_not_called_not_run() {
+        use ActiveTest::{Acceleration, Jitter, PollingRate, Stutter};
+        let mut w = Window::with_two_mice(Config::default());
+        for page in [PollingRate, Stutter] {
+            w.use_mouse(1, page);
+            w.click_on(page, "Start");
+            // A count every 40 ms
+            let start = Instant::now();
+            for i in 0..50 {
+                w.report(1, start, 40 * i, RawInputKind::Move { dx: 1, dy: 0 });
+            }
+            w.frame(page, Vec::new());
+            assert!(w.csv().contains(",No Result,\"still running, "));
+            w.frame(page, Vec::new());
+            w.click_on(page, "Stop");
+        }
+        w.use_mouse(2, Acceleration);
+        w.click_on(Acceleration, "Start Test");
+        w.press_key(Acceleration, egui::Key::Enter);
+        w.app.jitter_panel.start_for_test(Duration::ZERO);
+        w.app.note_runs();
+        w.send(BridgeMessage::Removed(2));
+        w.frame(Jitter, Vec::new());
+
+        let results = w.app.collect_results();
+        let without: Vec<(&str, &str)> = results
+            .tests_without_result
+            .iter()
+            .map(|t| (t.run.test.as_str(), t.run.devices[0].name.as_str()))
+            .collect();
+        assert_eq!(
+            without,
+            [
+                ("Polling Rate", "Office Mouse"),
+                ("Stutter", "Office Mouse"),
+                ("Acceleration", "Gaming Mouse"),
+                ("Jitter", "Gaming Mouse"),
+            ]
+        );
+        let not_run = &results.export_info.tests_not_run;
+        assert_eq!(not_run.len(), 8, "{not_run:?}");
+        assert!(!without
+            .iter()
+            .any(|(test, _)| not_run.iter().any(|n| n == test)));
+        assert!(results.test_runs.is_empty());
+        let csv = w.csv();
+        for row in [
+            "Info,Tests Without a Result,\"Polling Rate, Stutter, Acceleration, Jitter\"\n",
+            "Stutter,Device,Office Mouse\n",
+            "Stutter,No Result,too little fast movement to time the reports\n",
+            "Jitter,No Result,every sample was set aside\n",
+        ] {
+            assert!(csv.contains(row), "{row} in {csv}");
+        }
+        let json = results.to_json().unwrap();
+        assert!(json.contains("\"tests_without_result\"") && json.contains("\"reason\""));
+
+        // Cleared by the user: there is no run left to speak of
+        w.frame(Stutter, Vec::new());
+        assert!(w.app.mouse_line(Stutter).starts_with("Last run: Office"));
+        w.click_on(Stutter, "Reset");
+        assert_eq!(
+            w.app.mouse_line(Stutter),
+            format!("Mouse: {}", w.app.measured_mouse().info.label())
+        );
+        let info = w.app.collect_results().export_info;
+        assert!(info.tests_not_run.iter().any(|t| t == "Stutter"));
+    }
+
+    #[test]
     fn every_test_page_says_why_no_mouse_is_measured() {
         let mut w = Window::with_two_mice(Config::default());
         for (page, _) in TEST_PAGES {
@@ -2452,7 +2852,7 @@ mod tests {
     }
 
     #[test]
-    fn pages_that_keep_samples_name_every_mouse_they_came_from() {
+    fn pages_that_keep_samples_name_the_mouse_of_every_run() {
         use ActiveTest::{Jitter, Stutter};
         let mouse = |name: &str, unit: &str| MeasuredMouse {
             info: DeviceInfo::from_evdev(name, Connection::Usb, 0x046d, 0xc077),
@@ -2460,17 +2860,17 @@ mod tests {
         };
         let (a, b) = (mouse("Mouse", "port 1"), mouse("Mouse", "port 2"));
         let mut log = RunLog::default();
-        let keeps = |page| page == Jitter;
         for m in [&a, &b, &b] {
-            log.update(&[Jitter, Stutter], m, keeps);
+            log.update(&[Jitter, Stutter], m);
             // Still running: another mouse is not measured by this run
-            log.update(&[Jitter, Stutter], &a, keeps);
-            log.update(&[], m, keeps);
+            log.update(&[Jitter, Stutter], &a);
+            log.update(&[], m);
         }
         assert_eq!(log.run(Jitter).unwrap().mice, [a.clone(), b.clone()]);
         assert_eq!(log.run(Stutter).unwrap().mice, [b]);
         // The samples were cleared before the next run
-        log.update(&[Jitter], &a, |_| false);
+        log.forget(Jitter);
+        log.update(&[Jitter], &a);
         assert_eq!(log.run(Jitter).unwrap().mice, [a]);
     }
 

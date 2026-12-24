@@ -125,7 +125,9 @@ fn rating_outcome(rating: StutterRating) -> TestOutcome {
     match rating {
         StutterRating::Inconclusive | StutterRating::Unexplained => TestOutcome::Inconclusive,
         StutterRating::Excellent | StutterRating::Good => TestOutcome::NoIssues,
-        StutterRating::Fair | StutterRating::Lossy => TestOutcome::PossibleIssue,
+        StutterRating::Fair | StutterRating::Lossy | StutterRating::RateChanged => {
+            TestOutcome::PossibleIssue
+        }
         StutterRating::Poor => TestOutcome::IssueFound,
     }
 }
@@ -163,13 +165,20 @@ fn print_summary(detector: &StutterDetector) {
         detector.judged()
     );
     if let Some(hz) = detector.polling_hz() {
-        match detector.delivered().apart_from(hz) {
+        let apart = detector.delivered().apart_from(hz);
+        match apart.filter(|_| detector.rate_change().is_none()) {
             Some(delivered) => println!(
                 "Reports arriving during fast movement: ~{:.0} a second (most {:.2} ms apart)",
                 delivered,
                 1000.0 / hz
             ),
-            None => println!("Polling rate during fast movement: ~{:.0} Hz", hz),
+            None => println!(
+                "Polling rate during fast movement: {}",
+                match detector.rate_change().map(|change| change.rates()) {
+                    Some([slow, fast]) => format!("{} to {} Hz", slow, fast),
+                    None => format!("~{:.0} Hz", hz),
+                }
+            ),
         }
     }
     println!("Total stutter events: {}", detector.stutter_count());

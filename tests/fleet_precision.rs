@@ -9,13 +9,11 @@ mod sim;
 use mouse_testkit::analysis::acceleration::{
     analyze_strokes, select_passes, stroke_sample, AccelAnalysis, AccelVerdict, StrokeSample,
 };
-use mouse_testkit::analysis::angle_snap::{
-    analyze_shapes, stroke_shape, AngleSnapAnalysis, SnapVerdict,
-};
+use mouse_testkit::analysis::angle_snap::{AngleSnapAnalysis, Lines, SnapVerdict};
 use mouse_testkit::analysis::dpi::{
     dpi_from_counts, judge, net_counts, spoiled_by_clipping, summarize, DpiVerdict,
 };
-use mouse_testkit::analysis::strokes::StrokeSegmenter;
+use mouse_testkit::analysis::strokes::{Stroke, StrokeSegmenter};
 use mouse_testkit::analysis::stutter::{ClipCheck, Clipping};
 use sim::{always_up, fleet, min_jerk, pass, reports, Motion, Mouse, Rng};
 use std::collections::VecDeque;
@@ -24,18 +22,45 @@ use std::f64::consts::TAU;
 /// Pause that ends a stroke, as in both programs.
 const GAP_S: f64 = 0.25;
 
+/// Feed `motion` as the programs do, a frame at a time up to `until`, and
+/// advance time after each; returns the strokes it ended.
+fn feed(segmenter: &mut StrokeSegmenter, motion: &[Motion], from: f64, until: f64) -> Vec<Stroke> {
+    let mut out = Vec::new();
+    let mut motion = motion.iter().peekable();
+    for frame in 1..=((until - from) * 60.0).ceil() as usize {
+        let now = (from + frame as f64 / 60.0).min(until);
+        while let Some(m) = motion.next_if(|m| m.t <= now) {
+            out.extend(segmenter.feed(m.t, m.dx, m.dy));
+        }
+        out.extend(segmenter.tick(now));
+    }
+    out
+}
+
 // ── Acceleration ───────────────────────────────────────────────────────
 
-/// How a hand makes ten passes over one distance, there and back.
+/// How a hand makes slow and then fast passes over one distance.
 #[derive(Clone, Copy)]
 struct Passes {
     mm: f64,
-    /// Average speeds of the first and the last five passes, in m/s.
+    /// Average speeds of the slow and the fast passes, in m/s...
     slow: f64,
     fast: f64,
+    /// ... how many of each are made...
+    each: usize,
+    /// ... and whether they go there and back, or one way with the mouse
+    /// lifted back in the pause.
+    slow_turns: bool,
+    fast_turns: bool,
     angle: f64,
-    /// Fast passes go this far over the mark and are brought back at once.
+    /// Fast passes go this far over the mark and are brought back...
     overshoot_mm: f64,
+    /// ... after this long a rest, in s.
+    correct_after: f64,
+    /// This many slow passes, from the first, halt halfway...
+    halting: usize,
+    /// ... for so long, in s.
+    halt: f64,
     /// Every pass is corrected by this much after a pause.
     settle_mm: f64,
     /// Rest between two passes, in s.
@@ -50,8 +75,14 @@ const PASSES: Passes = Passes {
     mm: 200.0,
     slow: 0.1,
     fast: 0.6,
+    each: 5,
+    slow_turns: true,
+    fast_turns: true,
     angle: 5.0,
     overshoot_mm: 0.0,
+    correct_after: 0.0,
+    halting: 0,
+    halt: 0.0,
     settle_mm: 0.0,
     pause: 1.0,
     tremor_mm: 0.0,
@@ -71,24 +102,41 @@ fn accel_strokes(
     let mut segmenter = StrokeSegmenter::new(GAP_S);
     let mut clip = ClipCheck::new();
     let (mut t0, mut out) = (0.0, Vec::new());
-    for i in 0..10 {
-        let is_fast = i >= 5;
+    // On the end mark: the next pass goes back, unless the mouse is lifted
+    let mut far = false;
+    for i in 0..2 * how.each {
+        let is_fast = i >= how.each;
+        let turns = if is_fast {
+            how.fast_turns
+        } else {
+            how.slow_turns
+        };
+        far &= turns;
         let speed = if is_fast { how.fast } else { how.slow };
         let overshoot = if is_fast { how.overshoot_mm } else { 0.0 };
         let mm = how.mm * (1.0 + how.sloppy_pct / 100.0 * rng.normal());
         let secs = how.mm / 1000.0 / speed;
-        let angle = how.angle + if i % 2 == 0 { 0.0 } else { 180.0 };
+        let angle = how.angle + if far { 180.0 } else { 0.0 };
+        far = turns && !far;
         let (sin, cos) = angle.to_radians().sin_cos();
         let line = pass(mm + overshoot, angle, secs, 2.0);
+        let halt = if i < how.halting { how.halt } else { 0.0 };
         let hand = |t: f64| {
-            let (x, y) = line(t);
-            let back = overshoot * min_jerk((t - secs * 0.97) / 0.22)
+            let (x, y) = if halt > 0.0 {
+                let half = secs / 2.0;
+                let second = min_jerk((t - half - halt) / half);
+                let along = mm / 2.0 * (min_jerk(t / half) + second);
+                (along * cos, along * sin)
+            } else {
+                line(t)
+            };
+            let back = overshoot * min_jerk((t - secs * 0.97 - how.correct_after) / 0.22)
                 + how.settle_mm * min_jerk((t - secs - 0.6) / 0.15);
             let wave = |hz: f64| how.tremor_mm * (TAU * hz * (t + t0)).sin();
             (x - back * cos + wave(9.1), y - back * sin + wave(8.3))
         };
         // What the sensor makes of the movement
-        let total = secs + how.pause;
+        let total = secs + halt + how.correct_after + how.pause;
         let steps = (total / STEP) as usize + 1;
         let mut last = hand(0.0);
         let mut seen = last;
@@ -108,12 +156,12 @@ fn accel_strokes(
             let q = table[(a + 1).min(steps - 1)];
             (p.0 + (q.0 - p.0) * b, p.1 + (q.1 - p.1) * b)
         };
-        for m in reports(mouse, t0, total, &at, &always_up, &mut rng) {
+        let motion = reports(mouse, t0, total, &at, &always_up, &mut rng);
+        for m in &motion {
             clip.feed(m.dx, m.dy);
-            out.extend(segmenter.feed(m.t, m.dx, m.dy));
         }
+        out.extend(feed(&mut segmenter, &motion, t0, t0 + total));
         t0 += total;
-        out.extend(segmenter.tick(t0));
     }
     out.extend(segmenter.flush());
     (
@@ -134,13 +182,13 @@ fn accel_run(
     (select_passes(&strokes).passes.len(), analysis)
 }
 
-/// Every healthy mouse: all ten passes used, whatever else the hand did, and
-/// the same counts from slow and fast ones.
+/// Every healthy mouse: all passes used, whatever else the hand did, and the
+/// same counts from slow and fast ones.
 fn assert_no_acceleration(what: &str, how: Passes) {
     for (seed, mouse) in fleet().iter().enumerate() {
         let (passes, a) = accel_run(mouse, how, |_| 1.0, seed as u64 + 1);
         let context = format!("{what}, {}: {a:?}", mouse.name);
-        assert_eq!(passes, 10, "{context}");
+        assert_eq!(passes, 2 * how.each, "{context}");
         assert_eq!(a.verdict, AccelVerdict::NoAcceleration, "{context}");
         assert!((a.factor - 1.0).abs() < 0.05, "{context}");
     }
@@ -174,6 +222,52 @@ fn corrections_at_the_mark_are_not_acceleration() {
             ..PASSES
         };
         assert_no_acceleration("corrected after a pause", settle);
+    }
+}
+
+#[test]
+fn an_overshoot_corrected_after_a_moment_is_not_acceleration() {
+    // The hand looks where it ended before it moves back to the mark
+    for (overshoot_mm, correct_after) in [(20.0, 0.3), (40.0, 0.3), (40.0, 0.45)] {
+        let how = Passes {
+            overshoot_mm,
+            correct_after,
+            ..PASSES
+        };
+        assert_no_acceleration("looked, then corrected", how);
+    }
+}
+
+#[test]
+fn a_slow_pass_that_halts_is_one_pass() {
+    // (three passes of each kind are the fewest allowed)
+    for (each, halting) in [(5, 4), (3, 1), (3, 2)] {
+        for halt in [0.3, 0.6, 0.9] {
+            let how = Passes {
+                each,
+                halting,
+                halt,
+                ..PASSES
+            };
+            assert_no_acceleration("halted halfway", how);
+        }
+    }
+}
+
+#[test]
+fn a_small_acceleration_is_left_open() {
+    for (seed, mouse) in fleet().iter().enumerate() {
+        for more in [0.1, 0.13, -0.1] {
+            let gain = |v: f64| 1.0 + more * ((v - 0.1) / 0.5).clamp(0.0, 1.0);
+            let (_, a) = accel_run(mouse, PASSES, gain, seed as u64 + 1);
+            let context = format!("{} {more}: {a:?}", mouse.name);
+            // Reports at their limit explain missing counts as well
+            let full = more < 0.0 && matches!(a.verdict, AccelVerdict::ReportsFull(_));
+            assert!(
+                full || a.verdict == AccelVerdict::SmallDifference,
+                "{context}"
+            );
+        }
     }
 }
 
@@ -289,6 +383,42 @@ fn a_sensor_that_is_outrun_loses_counts() {
 }
 
 #[test]
+fn passes_made_one_way_are_judged_like_there_and_back() {
+    let ways = [(true, false), (false, true), (false, false)];
+    for (seed, mouse) in fleet().iter().enumerate() {
+        let (slow_turns, fast_turns) = ways[seed % 3];
+        for each in [4, 5] {
+            let how = Passes {
+                each,
+                slow_turns,
+                fast_turns,
+                pause: 1.3,
+                ..PASSES
+            };
+            let judge = |gain: &dyn Fn(f64) -> f64| {
+                let (passes, a) = accel_run(mouse, how, gain, seed as u64 + 1);
+                assert_eq!(passes, 2 * each, "{}: {a:?}", mouse.name);
+                a.verdict
+            };
+            let context = format!("{}, {each} each, {slow_turns} {fast_turns}", mouse.name);
+            assert_eq!(judge(&|_| 1.0), AccelVerdict::NoAcceleration, "{context}");
+            // A sensor that loses counts at speed, all but `keeps` of them
+            for keeps in [0.3, 0.45] {
+                let verdict = judge(&|v| if v > 0.5 { keeps } else { 1.0 });
+                // (reports at their limit explain missing counts as well)
+                let full = matches!(verdict, AccelVerdict::ReportsFull(_));
+                assert!(
+                    full || verdict == AccelVerdict::LosesCounts,
+                    "{context}, keeps {keeps}: {verdict:?}"
+                );
+            }
+            let doubled = judge(&|v| 1.0 + ((v - 0.15) / 0.6).clamp(0.0, 1.0));
+            assert_eq!(doubled, AccelVerdict::Acceleration, "{context}");
+        }
+    }
+}
+
+#[test]
 fn full_reports_are_not_blamed_on_the_sensor() {
     // (paused long enough for a mouse that lags to catch up)
     let fast = Passes {
@@ -363,6 +493,19 @@ fn draw_lines(
     snap_deg: Option<f64>,
     seed: u64,
 ) -> AngleSnapAnalysis {
+    draw_lines_at(mouse, (0.1, 0.25), 0.6, tilt, wander, snap_deg, seed)
+}
+
+/// The same at a `speed` in m/s and with a `pause` in s after each line.
+fn draw_lines_at(
+    mouse: &Mouse,
+    speed: (f64, f64),
+    pause: f64,
+    tilt: (f64, f64),
+    wander: (f64, f64),
+    snap_deg: Option<f64>,
+    seed: u64,
+) -> AngleSnapAnalysis {
     let mut rng = Rng(seed);
     let mut segmenter = StrokeSegmenter::new(GAP_S);
     let (mut t0, mut strokes) = (0.0, Vec::new());
@@ -370,24 +513,28 @@ fn draw_lines(
         let side = if rng.chance(0.5) { 1.0 } else { -1.0 };
         let angle = [0.0, 180.0, 90.0, 270.0][i % 4] + side * rng.range(tilt.0, tilt.1);
         let mm = rng.range(50.0, 100.0);
-        let secs = mm / 1000.0 / rng.range(0.1, 0.25);
+        let secs = mm / 1000.0 / rng.range(speed.0, speed.1);
         let line = pass(mm, angle, secs, rng.range(wander.0, wander.1));
-        let mut motion = reports(mouse, t0, secs + 0.6, &line, &always_up, &mut rng);
+        let mut motion = reports(mouse, t0, secs + pause, &line, &always_up, &mut rng);
         if let Some(deg) = snap_deg {
             motion = snap(&motion, deg, 20.0);
         }
-        for m in motion {
-            strokes.extend(segmenter.feed(m.t, m.dx, m.dy));
-        }
-        t0 += secs + 0.6;
-        strokes.extend(segmenter.tick(t0));
+        strokes.extend(feed(&mut segmenter, &motion, t0, t0 + secs + pause));
+        t0 += secs + pause;
     }
     strokes.extend(segmenter.flush());
-    let shapes: Vec<_> = strokes
-        .iter()
-        .filter_map(|s| stroke_shape(&s.deltas))
-        .collect();
-    analyze_shapes(&shapes)
+    let mut lines = Lines::default();
+    for s in &strokes {
+        lines.add(&s.deltas);
+    }
+    // However softly a line ends, its last counts are not another line
+    let told = lines.progress();
+    assert!(
+        pause < GAP_S || lines.count() == 8,
+        "{}: {told}",
+        mouse.name
+    );
+    lines.analyze()
 }
 
 #[test]
@@ -404,6 +551,39 @@ fn freehand_lines_are_not_snapping_on_healthy_mice() {
             }
         }
     }
+}
+
+#[test]
+fn quick_lines_and_missing_pauses_are_named() {
+    let mut mice = fleet();
+    mice.push(Mouse::usb("no raw input, 60 fps window", 800.0, 60.0));
+    let normal = ((1.0, 3.0), (0.2, 1.0));
+    let (mut judged, mut quick) = (0, 0);
+    for mouse in &mice {
+        for seed in 0..5 {
+            let draw =
+                |speed, pause| draw_lines_at(mouse, speed, pause, normal.0, normal.1, None, seed);
+            // About a second for each line, as the instructions ask for
+            let a = draw((0.05, 0.1), 0.5);
+            assert_eq!(a.verdict, SnapVerdict::NoneSeen, "{}: {a:?}", mouse.name);
+            // A quarter of a second is enough on every link
+            let a = draw((0.2, 0.4), 0.5);
+            assert_eq!(a.verdict, SnapVerdict::NoneSeen, "{}: {a:?}", mouse.name);
+            // A tenth is too quick for some, and that is what they are told
+            let a = draw((0.6, 0.9), 0.5);
+            judged += usize::from(a.verdict == SnapVerdict::NoneSeen);
+            quick += usize::from(a.verdict == SnapVerdict::TooQuick);
+            assert_ne!(a.verdict, SnapVerdict::TooTilted, "{}: {a:?}", mouse.name);
+            // From one line to the next without a stop
+            let a = draw((0.1, 0.25), 0.05);
+            assert_eq!(a.verdict, SnapVerdict::NoPauses, "{}: {a:?}", mouse.name);
+        }
+    }
+    let runs = mice.len() * 5;
+    assert!(
+        quick >= 10 && (judged + quick) * 100 >= runs * 95,
+        "{judged} {quick} of {runs}"
+    );
 }
 
 #[test]
@@ -486,6 +666,37 @@ fn an_exact_dpi_is_never_called_off() {
             assert!(!s.disagree, "{}, {mm} mm: {s:?}", mouse.name);
         }
     }
+}
+
+#[test]
+fn an_inch_never_shows_a_wrong_dpi() {
+    // Placed 1.5 mm off at each mark (standard deviation), once or three
+    // times: too short to judge, or the setup, but never the sensor
+    let (mut runs, mut setup) = (0, 0);
+    for (seed, mouse) in fleet().iter().enumerate() {
+        let mut rng = Rng(50 + seed as u64);
+        for mm in [12.7, 25.4, 38.0] {
+            let samples: Vec<f64> = (0..3)
+                .map(|_| {
+                    let off = 1.5 * (rng.normal() + rng.normal());
+                    measure(mouse, mm, 1.0, 1.0 + off / mm, &mut rng).0
+                })
+                .collect();
+            for samples in [&samples[..1], &samples] {
+                let s = summarize(samples, Some(mouse.dpi), mm).unwrap();
+                let verdict = s.judged.unwrap().verdict;
+                let open = [
+                    DpiVerdict::TooShort,
+                    DpiVerdict::CheckSetup,
+                    DpiVerdict::SamplesDisagree,
+                ];
+                assert!(open.contains(&verdict), "{}, {mm} mm: {s:?}", mouse.name);
+                runs += 1;
+                setup += usize::from(verdict == DpiVerdict::CheckSetup);
+            }
+        }
+    }
+    assert!(setup * 20 <= runs, "{setup} of {runs}");
 }
 
 #[test]

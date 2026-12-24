@@ -12,6 +12,8 @@
 //! hardly anything in between. Lines tilted 1-3 degrees show the difference
 //! best; steeper ones are out of the firmware's reach and prove nothing.
 
+use crate::analysis::strokes::path_in_steps;
+
 /// Geometry of one stroke.
 #[derive(Debug, Clone, PartialEq)]
 pub struct StrokeShape {
@@ -32,6 +34,8 @@ pub struct StrokeShape {
     /// ... and stretches at more than 0 but under [`SLIGHT_DEG`] degrees to
     /// it. Steeper ones say nothing about snapping.
     pub slight_stretches: usize,
+    /// It is several lines drawn without a pause between them.
+    pub turns_back: bool,
 }
 
 impl StrokeShape {
@@ -50,6 +54,11 @@ impl StrokeShape {
     pub fn is_straightened(&self) -> bool {
         self.is_usable()
             && self.flat_stretches as f64 >= SNAPPED_SHARE * self.judged_stretches() as f64
+    }
+
+    /// Whether it was a single line, but too steep for snapping to act on.
+    fn is_too_tilted(&self) -> bool {
+        !self.is_usable() && !self.turns_back && self.axis_deviation_deg > SLIGHT_DEG
     }
 
     /// Whether the line as a whole is within [`NEAR_AXIS_DEG`] of an axis.
@@ -78,6 +87,11 @@ pub enum SnapVerdict {
     /// Inconclusive: more flat stretches than a hand usually draws, fewer
     /// than snapping leaves.
     Unclear,
+    /// Inconclusive: the hand went from one line to the next without a pause.
+    NoPauses,
+    /// Inconclusive: the lines arrived in too few reports, as quick ones do
+    /// over a slow connection.
+    TooQuick,
     /// Inconclusive: the lines were too steep for snapping to act on.
     TooTilted,
     /// Inconclusive: too few or too short lines.
@@ -88,7 +102,12 @@ pub enum SnapVerdict {
 #[derive(Debug, Clone, PartialEq)]
 pub struct AngleSnapAnalysis {
     pub verdict: SnapVerdict,
+    /// Strokes with enough reports to look at.
     pub total_strokes: usize,
+    /// Lines that were too quick for that.
+    pub too_quick: usize,
+    /// Strokes that are several lines drawn without a pause.
+    pub without_pause: usize,
     /// Strokes within [`NEAR_AXIS_DEG`] of horizontal or vertical.
     pub near_axis_strokes: usize,
     /// Strokes tilted little enough to be judged (see
@@ -110,7 +129,12 @@ pub struct AngleSnapAnalysis {
 /// Strokes shorter than this (counts) are too short to judge straightness.
 pub const MIN_STROKE_LENGTH: f64 = 100.0;
 /// Strokes need at least this many reports to be judged.
-pub const MIN_STROKE_EVENTS: usize = 20;
+pub const MIN_STROKE_EVENTS: usize = 10;
+/// A stroke whose ends are less than this share of its path apart turned
+/// back on the way: it is not one line.
+const MIN_STRAIGHTNESS: f64 = 0.8;
+/// A stroke under this share of the longest one was no attempt at a line.
+const MIN_LINE_SHARE: f64 = 0.25;
 /// Lines this close to an axis count as near it in the results.
 pub const NEAR_AXIS_DEG: f64 = 15.0;
 /// A stretch is this many counts long along the axis, or this fraction of
@@ -136,6 +160,9 @@ const SNAPPED_LINES_SHARE: f64 = 0.75;
 pub const UNCLEAR_SHARE: f64 = 0.6;
 /// How to draw the lines, for the instructions of both programs.
 pub const TILT_ADVICE: &str = "barely tilted, 1-3 degrees: about 2-5 mm over 10 cm";
+/// Slow enough for a mouse or window with 60 reports a second.
+pub const SPEED_ADVICE: &str = "take about a second for each line";
+pub const PAUSE_ADVICE: &str = "stop for half a second after each line";
 
 /// Cut a line into stretches along its axis; returns how many are flat and
 /// how many slight (see [`StrokeShape`]).
@@ -219,6 +246,7 @@ pub fn stroke_shape(deltas: &[(i32, i32)]) -> Option<StrokeShape> {
     }
     let rms_residual = (sum_sq / n).sqrt();
     let (flat_stretches, slight_stretches) = count_stretches(deltas);
+    let path = path_in_steps(deltas, length / STRETCHES_PER_LINE);
 
     Some(StrokeShape {
         length,
@@ -229,11 +257,117 @@ pub fn stroke_shape(deltas: &[(i32, i32)]) -> Option<StrokeShape> {
         events: deltas.len(),
         flat_stretches,
         slight_stretches,
+        turns_back: x.hypot(y) < MIN_STRAIGHTNESS * path,
     })
 }
 
-/// Judge a set of stroke shapes.
-pub fn analyze_shapes(shapes: &[StrokeShape]) -> AngleSnapAnalysis {
+/// What one finished stroke turned out to be.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Line {
+    Drawn(StrokeShape),
+    /// Fewer than [`MIN_STROKE_EVENTS`] reports.
+    TooQuick {
+        events: usize,
+    },
+    /// Fewer than [`MIN_STROKE_LENGTH`] counts.
+    TooShort {
+        length: f64,
+    },
+}
+
+/// The strokes of a run, sorted out.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Lines {
+    shapes: Vec<StrokeShape>,
+    /// Lengths of the strokes with too few reports.
+    quick: Vec<f64>,
+    short: usize,
+}
+
+impl Lines {
+    /// Add a finished stroke, given by its reports.
+    pub fn add(&mut self, deltas: &[(i32, i32)]) -> Line {
+        let length = deltas
+            .iter()
+            .map(|&(dx, dy)| (dx as f64).hypot(dy as f64))
+            .sum::<f64>();
+        if let Some(shape) = stroke_shape(deltas) {
+            self.shapes.push(shape.clone());
+            Line::Drawn(shape)
+        } else if length < MIN_STROKE_LENGTH {
+            self.short += 1;
+            Line::TooShort { length }
+        } else {
+            self.quick.push(length);
+            Line::TooQuick {
+                events: deltas.len(),
+            }
+        }
+    }
+
+    pub fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Strokes finished so far, judged or not.
+    pub fn count(&self) -> usize {
+        self.shapes.len() + self.quick.len() + self.short
+    }
+
+    /// Lines tilted little enough to show snapping.
+    pub fn usable(&self) -> usize {
+        self.shapes.iter().filter(|s| s.is_usable()).count()
+    }
+
+    /// One line about the run so far, with what was wrong with the strokes.
+    pub fn progress(&self) -> String {
+        let count = |what: fn(&StrokeShape) -> bool| self.shapes.iter().filter(|s| what(s)).count();
+        let tilted = count(StrokeShape::is_too_tilted);
+        let no_pause = count(|s| s.turns_back);
+        let short = count(|s| !s.is_usable() && !s.turns_back) - tilted + self.short;
+        let mut text = format!("Lines: {} | usable: {}", self.count(), self.usable());
+        for (n, what) in [
+            (tilted, "too tilted"),
+            (self.quick.len(), "too quick"),
+            (short, "too short"),
+            (no_pause, "no pause"),
+        ] {
+            if n > 0 {
+                text += &format!(" | {what}: {n}");
+            }
+        }
+        text
+    }
+
+    /// Judge the lines.
+    pub fn analyze(&self) -> AngleSnapAnalysis {
+        let lengths = self.shapes.iter().map(|s| s.length);
+        let longest = lengths
+            .chain(self.quick.iter().copied())
+            .fold(0.0, f64::max);
+        let is_line = |length: f64| length >= MIN_LINE_SHARE * longest;
+        let too_quick = self.quick.iter().filter(|&&l| is_line(l)).count();
+        let lines = || self.shapes.iter().filter(|s| is_line(s.length));
+        let half = |n: usize| n > 0 && n * 2 >= lines().count() + too_quick;
+        let why_not = if half(lines().filter(|s| s.turns_back).count()) {
+            SnapVerdict::NoPauses
+        } else if half(too_quick) {
+            SnapVerdict::TooQuick
+        } else if half(lines().filter(|s| s.is_too_tilted()).count()) {
+            SnapVerdict::TooTilted
+        } else {
+            SnapVerdict::TooFewLines
+        };
+        AngleSnapAnalysis {
+            too_quick,
+            ..analyze_shapes(&self.shapes, why_not)
+        }
+    }
+}
+
+/// Judge the shapes of the strokes. `why_not`: the verdict when they are too
+/// few to tell.
+fn analyze_shapes(shapes: &[StrokeShape], why_not: SnapVerdict) -> AngleSnapAnalysis {
     let near_axis = shapes.iter().filter(|s| s.is_near_axis()).count();
     let usable: Vec<&StrokeShape> = shapes.iter().filter(|s| s.is_usable()).collect();
     let snapped: Vec<&StrokeShape> = usable
@@ -256,15 +390,7 @@ pub fn analyze_shapes(shapes: &[StrokeShape]) -> AngleSnapAnalysis {
             SnapVerdict::NoneSeen
         }
     } else {
-        let steep = shapes
-            .iter()
-            .filter(|s| !s.is_usable() && s.axis_deviation_deg > SLIGHT_DEG)
-            .count();
-        if steep > 0 && steep * 2 >= shapes.len() {
-            SnapVerdict::TooTilted
-        } else {
-            SnapVerdict::TooFewLines
-        }
+        why_not
     };
 
     let mut dominant_angles: Vec<f64> = Vec::new();
@@ -281,6 +407,8 @@ pub fn analyze_shapes(shapes: &[StrokeShape]) -> AngleSnapAnalysis {
     AngleSnapAnalysis {
         verdict,
         total_strokes: shapes.len(),
+        too_quick: 0,
+        without_pause: shapes.iter().filter(|s| s.turns_back).count(),
         near_axis_strokes: near_axis,
         usable_strokes: usable.len(),
         snapped_strokes: snapped.len(),
@@ -307,6 +435,8 @@ impl AngleSnapAnalysis {
             SnapVerdict::Snapping => "Angle Snapping DETECTED",
             SnapVerdict::NoneSeen => "No hard angle snapping seen",
             SnapVerdict::Unclear => "Inconclusive - unusually straight lines",
+            SnapVerdict::NoPauses => "Inconclusive - no pause between your lines",
+            SnapVerdict::TooQuick => "Inconclusive - your lines were too quick",
             SnapVerdict::TooTilted => "Inconclusive - your lines were too tilted",
             SnapVerdict::TooFewLines => "Inconclusive - draw more or longer lines",
         }
@@ -316,8 +446,19 @@ impl AngleSnapAnalysis {
     pub fn summary(&self) -> String {
         let mut text = format!(
             "Lines: {}, of which {} close enough to an axis to judge and {} straightened onto it.",
-            self.total_strokes, self.usable_strokes, self.snapped_strokes
+            self.total_strokes + self.too_quick,
+            self.usable_strokes,
+            self.snapped_strokes
         );
+        if self.too_quick > 0 {
+            text += &format!(" Too quick to judge: {}.", self.too_quick);
+        }
+        if self.without_pause > 0 {
+            text += &format!(
+                " Movements that went on to the next line without a pause: {}.",
+                self.without_pause
+            );
+        }
         if self.judged_stretches > 0 {
             text += &format!(
                 " {:.0}% of their nearly straight stretches had no sideways movement at all ({:.0}% or more, on nearly every line, means snapping).",
@@ -334,11 +475,17 @@ impl AngleSnapAnalysis {
             SnapVerdict::Snapping => "If you drew freehand, turn off angle snapping / prediction in the mouse software. Lines along a ruler or a pad edge look the same: repeat freehand if you used one.".to_string(),
             SnapVerdict::NoneSeen => "Your lines kept their natural wobble. A correction that only softens the wobble, or acts within less than about 5 degrees of the axis, can go unnoticed here.".to_string(),
             SnapVerdict::Unclear => "A very steady hand and weak snapping look the same here. Repeat with longer freehand lines tilted 1-3 degrees, without a ruler or pad edge.".to_string(),
+            SnapVerdict::NoPauses => format!(
+                "Several lines became one movement, which cannot be judged. Draw 5 or more lines again and {PAUSE_ADVICE}."
+            ),
+            SnapVerdict::TooQuick => format!(
+                "Fewer than {MIN_STROKE_EVENTS} reports arrived for a line, too few to judge it: this mouse or its connection sends only so many a second. Draw 5 or more lines of 5-10 cm again and {SPEED_ADVICE}."
+            ),
             SnapVerdict::TooTilted => format!(
                 "Snapping acts only within a few degrees of an axis, so steeper lines cannot show it. Draw them {TILT_ADVICE}."
             ),
             SnapVerdict::TooFewLines => format!(
-                "Draw 5 or more freehand lines of 5-10 cm, {TILT_ADVICE}."
+                "Draw 5 or more freehand lines of 5-10 cm, {TILT_ADVICE}. Also {SPEED_ADVICE} and {PAUSE_ADVICE}."
             ),
         }
     }
@@ -347,6 +494,14 @@ impl AngleSnapAnalysis {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn analyze_shapes(shapes: &[StrokeShape]) -> AngleSnapAnalysis {
+        let lines = Lines {
+            shapes: shapes.to_vec(),
+            ..Lines::default()
+        };
+        lines.analyze()
+    }
 
     /// Deterministic pseudo-random wobble in -1..=1 (no external crates).
     fn wobble(seed: &mut u64) -> i32 {
@@ -527,6 +682,81 @@ mod tests {
         assert!(!a.has_snapping());
         assert_eq!(a.total_strokes, 5);
         assert_eq!(a.near_axis_strokes, 0);
+    }
+
+    #[test]
+    fn test_the_reason_for_no_verdict_is_named() {
+        let run = |strokes: &[Vec<(i32, i32)>]| {
+            let mut lines = Lines::default();
+            for s in strokes {
+                lines.add(s);
+            }
+            let a = lines.analyze();
+            assert!(!a.is_conclusive(), "{a:?}");
+            (a, lines.progress())
+        };
+        // 1200 counts each, 1.5 degrees off the axis
+        let quick = vec![(150, 4); 8];
+        let there: Vec<(i32, i32)> = (0..600).map(|i| (2, i32::from(i % 38 == 0))).collect();
+        let back: Vec<(i32, i32)> = there.iter().map(|&(x, y)| (-x, y)).collect();
+        let steep = vec![(20, 3); 60];
+
+        let (a, progress) = run(&vec![quick.clone(); 7]);
+        assert_eq!(a.verdict, SnapVerdict::TooQuick);
+        assert!(a.summary().starts_with("Lines: 7,"), "{}", a.summary());
+        assert!(a.summary().contains("Too quick to judge: 7"));
+        assert!(a.advice().contains("about a second"), "{}", a.advice());
+        assert!(progress.contains("too quick: 7"), "{progress}");
+
+        // One line drawn a little too steep does not make the others so
+        let mut strokes = vec![quick.clone(); 5];
+        strokes.push(steep.clone());
+        assert_eq!(run(&strokes).0.verdict, SnapVerdict::TooQuick);
+
+        // To and fro in one movement, also when it ends where it began
+        for n in [2, 3, 6] {
+            let stroke: Vec<(i32, i32)> = (0..n)
+                .flat_map(|i| if i % 2 == 0 { &there } else { &back })
+                .copied()
+                .collect();
+            let (a, progress) = run(&[stroke]);
+            assert_eq!(a.verdict, SnapVerdict::NoPauses, "{n}: {a:?}");
+            assert!(a.advice().contains("half a second"), "{}", a.advice());
+            assert!(progress.contains("no pause: 1"), "{progress}");
+        }
+        // One line across and one down, run together, are not a tilted one
+        let mut corner = there.clone();
+        corner.extend(there.iter().map(|&(x, y)| (y, x)));
+        assert_eq!(run(&[corner]).0.verdict, SnapVerdict::NoPauses);
+
+        // Small movements between tilted lines change nothing
+        let mut strokes = vec![steep; 5];
+        strokes.extend(vec![vec![(30, 1); 5]; 8]);
+        let (a, _) = run(&strokes);
+        assert_eq!(a.verdict, SnapVerdict::TooTilted, "{a:?}");
+
+        // A wobbly line that ends in a small hook is one line
+        let mut hooked = human_stroke(42, 600);
+        hooked.extend(vec![(-2, 0); 50]);
+        assert!(!stroke_shape(&hooked).unwrap().turns_back);
+    }
+
+    #[test]
+    fn test_a_line_of_few_reports_is_judged() {
+        // A quarter of a second over Bluetooth at 60 reports a second
+        let hand: Vec<(i32, i32)> = [3, 1, 5, 2, 4, 1, 6, 3, 2, 5, 1, 4, 3, 2]
+            .map(|dy| (110, dy))
+            .to_vec();
+        let mut lines = Lines::default();
+        for _ in 0..5 {
+            assert!(matches!(lines.add(&hand), Line::Drawn(_)));
+        }
+        assert_eq!(lines.analyze().verdict, SnapVerdict::NoneSeen);
+        let mut lines = Lines::default();
+        for _ in 0..5 {
+            lines.add(&[(110, 0); 14]);
+        }
+        assert_eq!(lines.analyze().verdict, SnapVerdict::Snapping);
     }
 
     #[test]

@@ -13,8 +13,8 @@ use super::standard::{self, TestOutcome};
 use crate::terminal;
 use crossterm::event::{self, Event, KeyCode, KeyEventKind};
 use mouse_testkit::analysis::angle_snap::{
-    analyze_shapes, stroke_shape, AngleSnapAnalysis, SnapVerdict, StrokeShape,
-    MIN_NEAR_AXIS_STROKES, MIN_STROKE_EVENTS, MIN_STROKE_LENGTH, SLIGHT_DEG, TILT_ADVICE,
+    AngleSnapAnalysis, Line, Lines, SnapVerdict, MIN_NEAR_AXIS_STROKES, MIN_STROKE_EVENTS,
+    MIN_STROKE_LENGTH, PAUSE_ADVICE, SLIGHT_DEG, SPEED_ADVICE, TILT_ADVICE,
 };
 use mouse_testkit::analysis::strokes::{Stroke, StrokeSegmenter};
 use std::io::{self, Write};
@@ -39,9 +39,10 @@ pub fn run() -> TestOutcome {
     println!("  1. Draw freehand lines that are ALMOST horizontal or vertical:");
     println!("     {TILT_ADVICE}.");
     println!("     Snapping acts only within a few degrees, so steeper lines cannot show it");
-    println!("  2. Make each line 5-10 cm long, at a steady moderate speed. Do not use a");
-    println!("     ruler or a pad edge: a line along one looks like snapping");
-    println!("  3. Pause briefly between lines; draw 5 or more, then press 'q'");
+    println!("  2. Make each line 5-10 cm long and {SPEED_ADVICE}. Do not");
+    println!("     use a ruler or a pad edge: a line along one looks like snapping");
+    println!("  3. Always {PAUSE_ADVICE}; draw 5 or more,");
+    println!("     then press 'q'");
     println!("  {MIN_NEAR_AXIS_STROKES} usable lines give a verdict.\n");
 
     let mut device = match input::select_mouse() {
@@ -110,12 +111,7 @@ pub fn run() -> TestOutcome {
 
         if last_print.elapsed() >= Duration::from_millis(100) {
             print!("\r\x1B[K");
-            print!(
-                "Lines: {} | close enough to an axis: {} | too tilted or too short: {} | 'q' to finish",
-                recorder.lines_seen(),
-                recorder.usable(),
-                recorder.lines_seen() - recorder.usable()
-            );
+            print!("{} | 'q' to finish", recorder.lines.progress());
             io::stdout().flush().ok();
             last_print = Instant::now();
         }
@@ -133,10 +129,7 @@ pub fn run() -> TestOutcome {
     println!("\n\n=== Angle Snapping Detection Complete ===\n");
 
     let result = recorder.analyze();
-    println!("{}", result.summary());
-    if recorder.too_short > 0 {
-        println!("Lines too short to judge: {}", recorder.too_short);
-    }
+    println!("{}", terminal::wrapped(&result.summary()));
 
     let outcome = verdict_outcome(result.verdict);
     if device_lost && outcome == TestOutcome::NoIssues {
@@ -180,30 +173,26 @@ fn verdict_outcome(verdict: SnapVerdict) -> TestOutcome {
     match verdict {
         SnapVerdict::Snapping => TestOutcome::IssueFound,
         SnapVerdict::NoneSeen => TestOutcome::NoIssues,
-        SnapVerdict::Unclear | SnapVerdict::TooTilted | SnapVerdict::TooFewLines => {
-            TestOutcome::Inconclusive
-        }
+        SnapVerdict::Unclear
+        | SnapVerdict::NoPauses
+        | SnapVerdict::TooQuick
+        | SnapVerdict::TooTilted
+        | SnapVerdict::TooFewLines => TestOutcome::Inconclusive,
     }
 }
 
-/// What one finished line turned out to be.
-#[derive(Debug, Clone, PartialEq)]
-pub enum LineResult {
-    /// Fewer than [`MIN_STROKE_EVENTS`] reports or [`MIN_STROKE_LENGTH`] counts.
-    TooShort {
-        events: usize,
-        length: f64,
-    },
-    Shape(StrokeShape),
-}
-
-fn describe(line: &LineResult) -> String {
+fn describe(line: &Line) -> String {
     match line {
-        LineResult::TooShort { events, length } => format!(
-            "too short to judge ({:.0} counts, {} reports; need {:.0} counts and {} reports)",
-            length, events, MIN_STROKE_LENGTH, MIN_STROKE_EVENTS
+        Line::TooQuick { events } => format!(
+            "too quick to judge ({events} reports, {MIN_STROKE_EVENTS} are needed) - {SPEED_ADVICE}"
         ),
-        LineResult::Shape(shape) => {
+        Line::TooShort { length } => {
+            format!("too short to judge ({length:.0} counts, {MIN_STROKE_LENGTH:.0} are needed)")
+        }
+        Line::Drawn(shape) if shape.turns_back => {
+            format!("more than one line without a pause - {PAUSE_ADVICE}")
+        }
+        Line::Drawn(shape) => {
             let axis = if shape.nearest_axis() == 0.0 {
                 "horizontal"
             } else {
@@ -229,8 +218,7 @@ fn describe(line: &LineResult) -> String {
 /// Splits motion into lines and measures each with the shared analysis.
 pub struct LineRecorder {
     segmenter: StrokeSegmenter,
-    pub shapes: Vec<StrokeShape>,
-    pub too_short: usize,
+    pub lines: Lines,
 }
 
 impl Default for LineRecorder {
@@ -243,49 +231,35 @@ impl LineRecorder {
     pub fn new() -> Self {
         Self {
             segmenter: StrokeSegmenter::new(STROKE_GAP_S),
-            shapes: Vec::new(),
-            too_short: 0,
+            lines: Lines::default(),
         }
     }
 
-    fn record(&mut self, stroke: Stroke) -> LineResult {
-        match stroke_shape(&stroke.deltas) {
-            Some(shape) => {
-                self.shapes.push(shape.clone());
-                LineResult::Shape(shape)
-            }
-            None => {
-                self.too_short += 1;
-                LineResult::TooShort {
-                    events: stroke.events(),
-                    length: stroke.path_length(),
-                }
-            }
-        }
+    fn record(&mut self, stroke: Stroke) -> Line {
+        self.lines.add(&stroke.deltas)
     }
 
     /// Feed one motion report at `t` seconds; returns the line it ended.
-    pub fn feed(&mut self, t: f64, dx: i32, dy: i32) -> Option<LineResult> {
+    pub fn feed(&mut self, t: f64, dx: i32, dy: i32) -> Option<Line> {
         let stroke = self.segmenter.feed(t, dx, dy)?;
         Some(self.record(stroke))
     }
 
     /// Advance time; returns the current line once the pause ends it.
-    pub fn tick(&mut self, now: f64) -> Option<LineResult> {
+    pub fn tick(&mut self, now: f64) -> Option<Line> {
         let stroke = self.segmenter.tick(now)?;
         Some(self.record(stroke))
     }
 
     /// Finish the line in progress, if any.
-    pub fn flush(&mut self) -> Option<LineResult> {
+    pub fn flush(&mut self) -> Option<Line> {
         let stroke = self.segmenter.flush()?;
         Some(self.record(stroke))
     }
 
     pub fn reset(&mut self) {
         self.segmenter.reset();
-        self.shapes.clear();
-        self.too_short = 0;
+        self.lines.clear();
     }
 
     /// Drop the line in progress without judging it; returns whether there
@@ -294,28 +268,19 @@ impl LineRecorder {
         self.segmenter.flush().is_some()
     }
 
-    /// Lines finished so far, judged or not.
-    pub fn lines_seen(&self) -> usize {
-        self.shapes.len() + self.too_short
-    }
-
-    /// Lines tilted little enough to show snapping.
-    pub fn usable(&self) -> usize {
-        self.shapes.iter().filter(|s| s.is_usable()).count()
-    }
-
     pub fn analyze(&self) -> AngleSnapAnalysis {
-        analyze_shapes(&self.shapes)
+        self.lines.analyze()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mouse_testkit::analysis::angle_snap::stroke_shape;
 
     /// Feed `lines` (each a list of per-report deltas) at 1000 Hz with a
     /// 0.5 s pause between them.
-    fn draw(rec: &mut LineRecorder, lines: &[Vec<(i32, i32)>]) -> Vec<LineResult> {
+    fn draw(rec: &mut LineRecorder, lines: &[Vec<(i32, i32)>]) -> Vec<Line> {
         let mut out = Vec::new();
         let mut t = 0.0;
         for line in lines {
@@ -377,7 +342,7 @@ mod tests {
         let a = rec.analyze();
         assert_eq!(a.verdict, SnapVerdict::NoneSeen, "{:?}", a);
         assert_eq!(a.near_axis_strokes, 5);
-        assert_eq!(rec.usable(), 5);
+        assert_eq!(rec.lines.usable(), 5);
         assert_eq!(verdict_outcome(a.verdict), TestOutcome::NoIssues);
     }
 
@@ -398,22 +363,20 @@ mod tests {
     fn test_short_lines_are_counted_but_not_judged() {
         let mut rec = LineRecorder::new();
         let results = draw(&mut rec, &[vec![(2, 0); 10], vec![(1, 0); 40]]);
-        assert_eq!(rec.too_short, 2);
-        assert!(rec.shapes.is_empty());
-        assert!(matches!(
-            results[0],
-            LineResult::TooShort { events: 10, .. }
-        ));
-        assert_eq!(rec.analyze().verdict, SnapVerdict::TooFewLines);
+        assert_eq!(results[0], Line::TooShort { length: 20.0 });
+        assert!(describe(&results[1]).contains("too short"));
+        assert_eq!(rec.lines.count(), 2);
+        let a = rec.analyze();
+        assert_eq!((a.verdict, a.total_strokes), (SnapVerdict::TooFewLines, 0));
     }
 
     #[test]
     fn test_pause_splits_lines_and_reset_clears() {
         let mut rec = LineRecorder::new();
         draw(&mut rec, &[vec![(2, 0); 100], vec![(0, 2); 100]]);
-        assert_eq!(rec.lines_seen(), 2);
+        assert_eq!(rec.lines.count(), 2);
         rec.reset();
-        assert_eq!(rec.lines_seen(), 0);
+        assert_eq!(rec.lines.count(), 0);
         assert!(rec.flush().is_none());
     }
 
@@ -427,19 +390,26 @@ mod tests {
         }
         assert!(rec.drop_line());
         assert!(!rec.drop_line(), "nothing left in progress");
-        assert_eq!(rec.lines_seen(), 1, "finished lines are kept");
+        assert_eq!(rec.lines.count(), 1, "finished lines are kept");
         assert!(rec.flush().is_none());
     }
 
     #[test]
     fn test_describe_names_the_verdict() {
         let snapped = stroke_shape(&[(2, 0); 100]).unwrap();
-        assert!(describe(&LineResult::Shape(snapped)).contains("exactly along the axis"));
+        assert!(describe(&Line::Drawn(snapped)).contains("exactly along the axis"));
         let diagonal = stroke_shape(&[(2, 2); 100]).unwrap();
-        assert!(describe(&LineResult::Shape(diagonal)).contains("too tilted"));
+        assert!(describe(&Line::Drawn(diagonal)).contains("too tilted"));
         let short = stroke_shape(&[(2, 0); 60]).unwrap();
-        assert!(describe(&LineResult::Shape(short)).contains("too short"));
+        assert!(describe(&Line::Drawn(short)).contains("too short"));
         let human = stroke_shape(&freehand(42)).unwrap();
-        assert!(describe(&LineResult::Shape(human)).contains("natural wobble"));
+        assert!(describe(&Line::Drawn(human)).contains("natural wobble"));
+        // What to do differently, not only that it was no good
+        let mut to_and_fro = freehand(42);
+        to_and_fro.extend(freehand(43).iter().map(|&(x, y)| (-x, y)));
+        let mut lines = Lines::default();
+        assert!(describe(&lines.add(&to_and_fro)).contains("stop for half a second"));
+        let quick = describe(&lines.add(&[(150, 4); 8]));
+        assert!(quick.contains("take about a second"), "{quick}");
     }
 }

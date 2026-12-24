@@ -14,7 +14,8 @@ use super::standard::TestOutcome;
 use crate::terminal;
 use crossterm::event::{self, Event, KeyCode, KeyEvent};
 use mouse_testkit::analysis::polling::{
-    rate_notes, usb_nominal_rate, window_reading, Batching, DeliveredStats, PollingStats, Reading,
+    rate_notes, usb_nominal_rate, window_reading, Batching, DeliveredStats, PollingStats,
+    RateWatch, Reading,
 };
 use std::time::{Duration, Instant};
 
@@ -52,6 +53,8 @@ pub fn run() -> TestOutcome {
     let mut batching: Option<Batching> = None;
     let mut ever_batched = false;
     let mut delivered = DeliveredStats::default();
+    let mut rate = RateWatch::default();
+    let epoch = Instant::now();
     let mut gaps = 0usize;
     let mut device_lost = false;
 
@@ -83,10 +86,13 @@ pub fn run() -> TestOutcome {
             // poll, so the rate window starts again after it
             gaps += 1;
             reports.clear();
+            rate.break_continuity();
         }
         for timed in batch.events {
             if let MouseEvent::Move { dx, dy } = timed.event {
                 reports.push((timed.time, dx, dy));
+                let at = timed.time.saturating_duration_since(epoch);
+                rate.report(at.as_secs_f64() * 1000.0, dx, dy);
             }
         }
 
@@ -137,8 +143,13 @@ pub fn run() -> TestOutcome {
     drop(_guard);
 
     println!("\n\nPolling rate test complete.");
+    let change = rate.change();
+    // An average of two rates is no rate of the mouse
+    let apart = delivered
+        .apart_from(stats.avg_hz)
+        .filter(|_| change.is_none());
     if stats.samples > 0 {
-        if let Some(arriving) = delivered.apart_from(stats.avg_hz) {
+        if let Some(arriving) = apart {
             println!("Reports arriving: {:.0} a second", arriving);
         }
         println!(
@@ -146,7 +157,7 @@ pub fn run() -> TestOutcome {
             stats.min_hz,
             stats.max_hz,
             stats.avg_hz,
-            if ever_batched {
+            if ever_batched || change.is_some() {
                 String::new()
             } else {
                 nominal_label(stats.avg_hz)
@@ -158,7 +169,7 @@ pub fn run() -> TestOutcome {
                 b.reports_per_event, b.event_period_ms
             );
         }
-        for note in rate_notes(stats.avg_hz, &delivered, ever_batched) {
+        for note in rate_notes(stats.avg_hz, &delivered, ever_batched, change) {
             println!("{}", note);
         }
     } else {
@@ -173,8 +184,10 @@ pub fn run() -> TestOutcome {
         terminal::print_device_lost();
     }
     terminal::wait_for_enter();
-    if stats.samples > 0 {
-        let hz = delivered.apart_from(stats.avg_hz).unwrap_or(stats.avg_hz);
+    if change.is_some() {
+        TestOutcome::PossibleIssue
+    } else if stats.samples > 0 {
+        let hz = apart.unwrap_or(stats.avg_hz);
         TestOutcome::MeasuredRate(hz.round() as u32)
     } else {
         TestOutcome::Inconclusive
@@ -255,7 +268,7 @@ mod tests {
         assert_eq!(nominal_label(r.poll_hz() as f64), "");
         let mut delivered = DeliveredStats::default();
         delivered.update(&r);
-        assert!(rate_notes(114.0, &delivered, true).is_empty());
+        assert!(rate_notes(114.0, &delivered, true, None).is_empty());
         // A USB mouse's window is never batched
         let usb = window((0..900).map(|_| 8000), 3);
         let r = read_window(&usb).unwrap();
@@ -267,7 +280,7 @@ mod tests {
         assert_eq!(nominal_label(89.0), "");
         assert_eq!(nominal_label(133.0), "");
         assert_eq!(nominal_label(997.0), " (~1000 Hz)");
-        let notes = |hz| rate_notes(hz, &DeliveredStats::default(), false);
+        let notes = |hz| rate_notes(hz, &DeliveredStats::default(), false, None);
         assert!(notes(89.0)[0].starts_with("Under 110 Hz"));
         assert!(notes(133.0)[0].contains("7.5 ms"));
         assert!(notes(997.0).is_empty());

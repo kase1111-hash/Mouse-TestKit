@@ -8,7 +8,7 @@
 use eframe::egui;
 
 use super::area_clicks::{nothing_counted_note, AreaClicks};
-use super::input_changed_notice;
+use super::{clear_button, input_changed_notice};
 use crate::config::DOUBLE_CLICK_THRESHOLD_RANGE;
 use crate::export::{capitalised, DoubleClickButtonExport, DoubleClickExport};
 use crate::input_bridge::RawInputEvent;
@@ -126,7 +126,7 @@ impl DoubleClickPanel {
             } else if ui.button("Start").clicked() {
                 self.start(has_bridge);
             }
-            if ui.button("Clear Results").clicked() {
+            if clear_button(ui, "Clear Results") {
                 self.clear();
             }
         });
@@ -429,7 +429,14 @@ impl DoubleClickPanel {
             .pairs
             .iter()
             .filter(|p| !p.bounce && p.interval_ms <= DOUBLE_CLICK_MS);
+        let too_few = || {
+            let need = DiagConfig::default().clicks_min_left;
+            format!("Inconclusive: no button was clicked {need} times")
+        };
         Some(DoubleClickExport {
+            verdict: self
+                .verdict(&stats)
+                .map_or_else(too_few, |(rating, ..)| rating.to_string()),
             total_clicks: stats.presses,
             double_click_count: quick.count() as u32,
             accidental_double_clicks: stats.bounces as u32,
@@ -672,6 +679,31 @@ mod tests {
         assert_eq!(rating(&panel), None);
         click(&mut panel, MouseButton::Left, 6000.0, 90.0);
         assert_eq!(rating(&panel), Some("Good"));
+    }
+
+    #[test]
+    fn test_export_has_the_rating_of_the_page() {
+        let mut panel = started();
+        let verdict = |panel: &DoubleClickPanel| panel.export().unwrap().verdict;
+        for i in 0..9 {
+            click(&mut panel, MouseButton::Left, 400.0 * i as f64, 90.0);
+        }
+        assert_eq!(rating(&panel), None);
+        let too_few = "Inconclusive: no button was clicked 10 times";
+        assert_eq!(verdict(&panel), too_few);
+        for i in 9..40 {
+            click(&mut panel, MouseButton::Left, 400.0 * i as f64, 90.0);
+        }
+        assert_eq!(verdict(&panel), "Good");
+        // A short second press 10 ms after the release, up to three times
+        let ratings = ["Possible Issue", "Possible Issue", "Switch Issue"];
+        for (i, expected) in ratings.into_iter().enumerate() {
+            let t = 20_000.0 + 400.0 * i as f64;
+            click(&mut panel, MouseButton::Left, t, 80.0);
+            click(&mut panel, MouseButton::Left, t + 90.0, 10.0);
+            assert_eq!(verdict(&panel), expected);
+            assert_eq!(rating(&panel), Some(expected));
+        }
     }
 
     #[test]

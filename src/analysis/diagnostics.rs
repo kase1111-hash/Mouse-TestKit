@@ -41,16 +41,16 @@ use crate::analysis::liftoff::{
 };
 use crate::analysis::polling::{
     delivered_note, event_intervals_ms, is_saturated_pair, loss_advice, low_setting_hint,
-    median_in_place, no_usb_rate_note, read_rate, usb_nominal_rate, usb_port_rate,
-    without_catch_up, FastInterval, Shortfall, CHOPPY_POLLING_HZ, MAX_POLL_INTERVAL_MS,
-    MIN_EVENT_PERIOD_MS, MIN_FAST_INTERVALS, USB_MIN_POLLING_HZ,
+    median_in_place, no_usb_rate_note, none_missing, read_rate, usb_nominal_rate, usb_port_rate,
+    without_catch_up, FastInterval, RateChange, Shortfall, CHOPPY_POLLING_HZ, LOSS_NOT_CHECKED,
+    MAX_POLL_INTERVAL_MS, MIN_EVENT_PERIOD_MS, MIN_FAST_INTERVALS, USB_MIN_POLLING_HZ,
 };
 use crate::analysis::rest::{self, PhantomInput, RestRecording, Scale};
 use crate::analysis::scroll::{WheelCheck, LOST_NOTCHES, SKIP_FAULT_COUNT};
 use crate::analysis::stutter::{
     judge_gap, rate_stutters, stops_text, unexplained_stops, ClipCheck, Clipping, Gap, GapKind,
-    GapTracker, Pace, StutterRating, CONFIRMED_FREEZES, DPI_TELLS_STOPS_APART, FAIR_LOST_PERCENT,
-    IF_NOT_STOPPED, LOST_LOOKS_LIKE_A_STOP, MAX_FREEZE_MS, MAX_JUDGED_GAP_MS,
+    GapTracker, Pace, StutterDetector, StutterRating, CONFIRMED_FREEZES, DPI_TELLS_STOPS_APART,
+    FAIR_LOST_PERCENT, IF_NOT_STOPPED, LOST_LOOKS_LIKE_A_STOP, MAX_FREEZE_MS, MAX_JUDGED_GAP_MS,
     MIN_RELATIVE_REPORT_SIZE, MIN_STUTTER_GAP_MS, MODERATE_LATE_MS, POOR_LOST_PERCENT,
 };
 use crate::device::DeviceInfo;
@@ -191,6 +191,8 @@ pub struct Metrics {
     /// Report intervals used for the timing checks: those between reports
     /// sent while the mouse moved fast enough to report on every poll.
     pub move_intervals: usize,
+    /// The rate of the typical interval, or the higher one when the rate
+    /// changed.
     pub polling_hz: Option<u32>,
     /// The standard USB rate (125, 250, 500, 1000 ... Hz) nearest
     /// `polling_hz`. None below 110 Hz, where no USB rate fits: that is the
@@ -202,9 +204,13 @@ pub struct Metrics {
     /// polls that brought nothing. None when the reports held too few
     /// counts to tell (see `polling::MIN_DELIVERED_COUNTS`).
     pub delivered_hz: Option<u32>,
+    /// The two rates when the report rate changed during the step (see
+    /// `polling::RateWatch`).
+    pub rate_slow_hz: Option<u32>,
+    pub rate_fast_hz: Option<u32>,
     /// `delivered_hz` is lower than the rate the mouse is asked at because
     /// it makes its reports on its own, slower clock, not because any are
-    /// lost (see `polling::Shortfall`).
+    /// lost (see `polling::Shortfall`). Only set when nothing else is wrong.
     pub own_pace: bool,
     /// Reports arrived several at a time, one Bluetooth connection event
     /// apart (see `polling::batched_delivery`): the rate, stutter and
@@ -212,6 +218,8 @@ pub struct Metrics {
     pub batched_delivery: bool,
     pub stutter_count: usize,
     pub stutter_rate_percent: f64,
+    /// Intervals off the typical one. Not measured (0) without one typical
+    /// interval: when `polling_hz` is None, or `rate_slow_hz` is set.
     pub unstable_interval_percent: f64,
     pub max_interval_ms: f64,
     /// Gaps of 0.1-3 s while the mouse kept moving, after which the
@@ -493,11 +501,17 @@ impl Report {
 
     /// Stutters as a percentage of the timed movement intervals. They are
     /// timed whenever the rate is, even if a stop in the movement leaves the
-    /// step undecided.
+    /// step undecided, and those found without a rate are a number too.
     pub fn stutter_rate_percent(&self) -> Option<f64> {
-        self.metrics
-            .polling_hz
-            .map(|_| self.metrics.stutter_rate_percent)
+        let m = &self.metrics;
+        (m.polling_hz.is_some() || m.stutter_count > 0).then_some(m.stutter_rate_percent)
+    }
+
+    /// Intervals off the typical one, as a percentage. With two rates in the
+    /// step no interval is typical.
+    pub fn unstable_interval_percent(&self) -> Option<f64> {
+        let m = &self.metrics;
+        (m.polling_hz.is_some() && m.rate_slow_hz.is_none()).then_some(m.unstable_interval_percent)
     }
 
     /// Switch bounces, judged only on device timestamps.
@@ -853,15 +867,40 @@ struct JudgedGaps {
 }
 
 /// What the intervals of the fast movement showed.
-struct Timed<'a> {
+struct Timed {
     /// Late reports (or deliveries, see `unit`)...
     stutters: usize,
     /// ... of this many intervals.
     intervals: usize,
-    unit: &'a str,
+    unit: &'static str,
     /// The longest interval (ms).
     worst: f64,
     lost_percent: f64,
+    /// Whether the late reports are a fault (see [`rate_stutters`]).
+    has_stutters: bool,
+}
+
+impl Timed {
+    fn new(
+        rating: StutterRating,
+        stutters: usize,
+        intervals: usize,
+        unit: &'static str,
+        worst: f64,
+        lost_percent: f64,
+    ) -> Self {
+        Timed {
+            stutters,
+            intervals,
+            unit,
+            worst,
+            lost_percent,
+            // The Stutter test needs a few seconds of movement; the time lost
+            // counts from the first
+            has_stutters: lost_percent > FAIR_LOST_PERCENT
+                || matches!(rating, StutterRating::Fair | StutterRating::Poor),
+        }
+    }
 }
 
 /// Switch bounces in one run at which the switch is failing. A healthy
@@ -978,6 +1017,10 @@ pub struct AutoTest {
     /// Running sum of the `fast` intervals, checked on every report.
     fast_total_ms: f64,
     movement_pauses: usize,
+    /// The Stutter test's detector: it reads the movement stretch by
+    /// stretch, which shows a report rate that changes, and lost reports in
+    /// the faster stretches of a slow hand.
+    detector: StutterDetector,
     // Clicks
     /// The click tests' record of every button, so all judge alike.
     clicks: ClickLog,
@@ -1008,6 +1051,9 @@ impl AutoTest {
         }
         let wheel = WheelCheck::with_config(&cfg);
         let clicks = ClickLog::new(&cfg);
+        let mut detector = StutterDetector::new(cfg.stutter_multiplier);
+        detector.set_dpi(cfg.dpi);
+        detector.set_liftable(cfg.include_lift);
         Self {
             cfg,
             phases,
@@ -1033,6 +1079,7 @@ impl AutoTest {
             clip: ClipCheck::new(),
             fast_total_ms: 0.0,
             movement_pauses: 0,
+            detector,
             clicks,
             wheel,
             lift: None,
@@ -1171,6 +1218,7 @@ impl AutoTest {
     pub fn input_gap(&mut self, t: f64) {
         self.last_move = None;
         self.gap_tracker.break_continuity();
+        self.detector.break_continuity();
         self.clicks.input_gap();
         if self.lift.is_some() {
             let (dpi, _) = self.lift_dpi();
@@ -1647,6 +1695,7 @@ impl AutoTest {
                 return;
             }
             self.clip.feed(dx, dy);
+            self.detector.feed(t, dx, dy);
             self.gaps.extend(self.gap_tracker.feed(t * 1000.0, dx, dy));
             let follows = std::mem::take(&mut self.last_was_fast);
             if let Some((last_t, ldx, ldy)) = self.last_move {
@@ -1792,12 +1841,36 @@ impl AutoTest {
             let rate = (usable_secs > 0.0).then(|| usable.len() as f64 / usable_secs);
             self.push_clipping(c, rate);
         }
+        if let Some(change) = self.detector.rate_change() {
+            self.push_rate_change(change);
+            self.push_movement_pauses(pauses);
+            return;
+        }
         let Some(reading) = reading.filter(|_| {
             usable.len() >= self.cfg.movement_min_intervals
                 && usable_secs >= self.cfg.movement_min_secs
         }) else {
+            // What the Stutter test finds in the faster stretches holds all
+            // the same
+            let lossy = self.detector.lossy_note();
+            let stutters = matches!(
+                self.detector.late_rating(),
+                StutterRating::Fair | StutterRating::Poor
+            );
+            let fault = lossy.is_some() || stutters;
+            if let Some(note) = lossy {
+                self.push(
+                    Severity::Warning,
+                    Phase::Movement,
+                    "Reports are being lost",
+                    note,
+                );
+            }
+            if stutters {
+                self.push_detected_stutters();
+            }
             self.untested.push(Phase::Movement);
-            self.push_too_slow(usable.len(), usable_secs, reading.is_none());
+            self.push_undecided_rate(usable.len(), usable_secs, reading.is_none(), fault);
             self.push_movement_pauses(pauses);
             return;
         };
@@ -1824,15 +1897,28 @@ impl AutoTest {
         // Deliveries 5+ ms apart are connection events, not a USB rate
         let nominal = usb_nominal_rate(hz as f64).filter(|_| batching.is_none());
         let bluetooth = period >= MIN_EVENT_PERIOD_MS && nominal.is_none();
+        // How many reports arrive, and why not all. When the typical report
+        // of the step holds too few counts, its faster stretches still tell.
+        let faster = self.detector.delivered();
+        let (delivered_hz, shortfall, apart) = match reading.delivered_hz {
+            Some(delivered) => (
+                Some(delivered),
+                reading.shortfall,
+                reading.delivered_apart(),
+            ),
+            None => (
+                faster.avg_hz(),
+                faster.shortfall(),
+                faster.apart_from(hz as f64),
+            ),
+        };
         // The reports that are missing show the USB rate the mouse is asked
         // at: then it is no Bluetooth mouse, and has no odd rate of its own
-        let port_known = usb_port_rate(reading.shortfall, batching.is_some()).is_some();
-        let apart = reading.delivered_apart();
-        let own_pace = matches!(reading.shortfall, Shortfall::OwnPace { .. });
+        let port_known = usb_port_rate(shortfall, batching.is_some()).is_some();
+        let own_pace = matches!(shortfall, Shortfall::OwnPace { .. });
         self.metrics.polling_hz = Some(hz);
         self.metrics.polling_nominal_hz = nominal;
-        self.metrics.delivered_hz = reading.delivered_hz.map(|hz| hz.round() as u32);
-        self.metrics.own_pace = own_pace && apart.is_some();
+        self.metrics.delivered_hz = delivered_hz.map(|hz| hz.round() as u32);
         self.metrics.batched_delivery = batching.is_some();
         let worst = timed.iter().copied().fold(0.0, f64::max);
         self.metrics.max_interval_ms = self.metrics.max_interval_ms.max(worst);
@@ -1909,30 +1995,45 @@ impl AutoTest {
             self.push(severity, Phase::Movement, title, detail);
         }
         // Stutters and an unsteady rate, below, say what they cost
-        let limit = if bluetooth && apart.is_none() && reading.delivered_hz.is_some() {
+        let limit = if bluetooth && apart.is_none() && delivered_hz.is_some() {
             MAX_UNSTABLE_PERCENT_BLUETOOTH
         } else {
             MAX_UNSTABLE_PERCENT
         };
         let uneven = self.metrics.unstable_interval_percent > limit && !own_pace;
         // Reports that get lost are named as such, not as an unsteady rate
-        let lossy = apart.is_some_and(|delivered| reading.shortfall.is_fault(delivered));
-        let is_unstable = uneven && !reading.in_groups && !lossy;
-        // The Stutter test rates by the same rule. It needs a few seconds
-        // of movement; the time lost counts from the first
+        let lossy = apart.is_some_and(|delivered| shortfall.is_fault(delivered));
+        // None are missing and hardly one is late enough to notice: then the
+        // computer reads them unevenly
+        let mean_hz = timed.len() as f64 / timed_secs;
+        let off = |&&i: &&f64| (i - period).abs() > MODERATE_LATE_MS;
+        let read_late = nominal.is_some_and(|n| usb_nominal_rate(mean_hz) == Some(n))
+            && timed.iter().filter(off).count() * 100 <= timed.len()
+            && none_missing(&usable, false);
+        let is_unstable = uneven && !reading.in_groups && !lossy && !read_late;
+        // The Stutter test rates by the same rule
         let rating = rate_stutters(timed_secs, stutters, noticeable, lost_percent);
-        let has_stutters = lost_percent > FAIR_LOST_PERCENT
-            || matches!(rating, StutterRating::Fair | StutterRating::Poor);
+        let seen = Timed::new(rating, stutters, timed.len(), unit, worst, lost_percent);
+        let has_stutters = seen.has_stutters;
+        let steady = !has_stutters && frozen.is_empty() && unexplained.is_none();
+        // "Not a fault" is only said when nothing speaks against it
+        let told_apart = !matches!(
+            self.detector.delivered().shortfall(),
+            Shortfall::Loss { .. }
+        );
+        self.metrics.own_pace = own_pace && apart.is_some() && steady && told_apart;
         if let Some(note) = apart.and_then(|delivered| {
-            delivered_note(hz as f64, delivered, reading.shortfall, batching.is_some())
+            delivered_note(hz as f64, delivered, shortfall, batching.is_some())
         }) {
             if own_pace {
-                self.push(
-                    Severity::Info,
-                    Phase::Movement,
-                    "The mouse reports at its own pace",
-                    note,
-                );
+                if self.metrics.own_pace {
+                    self.push(
+                        Severity::Info,
+                        Phase::Movement,
+                        "The mouse reports at its own pace",
+                        note,
+                    );
+                }
             } else if lossy {
                 self.push(
                     Severity::Warning,
@@ -1949,38 +2050,11 @@ impl AutoTest {
                 );
             }
         }
-
-        if lost_percent > POOR_LOST_PERCENT {
-            self.push(
-                Severity::Critical,
-                Phase::Movement,
-                "Frequent stutters",
-                format!(
-                    "{} of {} {} arrived more than {:.1} ms after the previous one (normal {:.2} ms, worst gap {:.1} ms), costing {:.1}% of the movement time. Expect visible hitching. Check the USB port/hub, wireless interference, and CPU load.",
-                    stutters,
-                    timed.len(),
-                    unit,
-                    stutter_gap,
-                    period,
-                    worst,
-                    lost_percent
-                ),
-            );
-        } else if has_stutters {
-            self.push(
-                Severity::Warning,
-                Phase::Movement,
-                "Occasional stutters",
-                format!(
-                    "{} of {} {} arrived late (worst gap {:.1} ms), costing {:.1}% of the movement time. Usually a busy USB hub, wireless interference, or background load: plug the mouse or its receiver straight into the computer, keep the receiver close, close heavy programs and test again.",
-                    stutters,
-                    timed.len(),
-                    unit,
-                    worst,
-                    lost_percent
-                ),
-            );
-        }
+        let normal = format!(
+            "arrived more than {:.1} ms after the previous one (normal {:.2} ms, worst gap {:.1} ms)",
+            stutter_gap, period, worst
+        );
+        self.push_stutters(&seen, &normal);
         if is_unstable && lost_percent <= POOR_LOST_PERCENT {
             self.push(
                 Severity::Warning,
@@ -1996,63 +2070,155 @@ impl AutoTest {
                 ),
             );
         }
-        if uneven && reading.in_groups && !has_stutters {
+        if uneven && (reading.in_groups || read_late) && !lossy && !has_stutters {
+            let (title, how) = if reading.in_groups {
+                ("Reports arrive in groups", "several at a time")
+            } else {
+                ("Reports arrive unevenly", "unevenly")
+            };
             self.push(
                 Severity::Info,
                 Phase::Movement,
-                "Reports arrive in groups",
+                title,
                 format!(
-                    "The computer hands the reports over several at a time, up to {:.1} ms apart. Next to none are missing, so the mouse is fine: the rate above is the average. If the pointer feels uneven, close heavy programs and try another USB port.",
-                    worst
+                    "The computer hands the reports over {}, up to {:.1} ms apart. Next to none are missing, so the mouse is fine: the rate above is the average. If the pointer feels uneven, close heavy programs and try another USB port.",
+                    how, worst
                 ),
             );
         }
-        let steady = !has_stutters && !is_unstable && !lossy;
-        if steady && frozen.is_empty() && unexplained.is_none() {
-            let seen = Timed {
-                stutters,
-                intervals: timed.len(),
-                unit,
-                worst,
-                lost_percent,
-            };
-            self.push_steady(&seen, &gaps, pauses);
+        if steady && !is_unstable && !lossy {
+            self.push_steady(&seen, &gaps, pauses, delivered_hz.is_some());
         }
         self.push_movement_pauses(pauses);
     }
 
-    /// Too little of the movement was fast enough to time; `no_rate` when
-    /// even the poll period does not show.
-    fn push_too_slow(&mut self, usable: usize, usable_secs: f64, no_rate: bool) {
+    /// Late reports that are a fault. `normal` says how late they came.
+    fn push_stutters(&mut self, seen: &Timed, normal: &str) {
+        if seen.lost_percent > POOR_LOST_PERCENT {
+            self.push(
+                Severity::Critical,
+                Phase::Movement,
+                "Frequent stutters",
+                format!(
+                    "{} of {} {} {}, costing {:.1}% of the movement time. Expect visible hitching. Check the USB port/hub, wireless interference, and CPU load.",
+                    seen.stutters, seen.intervals, seen.unit, normal, seen.lost_percent
+                ),
+            );
+        } else if seen.has_stutters {
+            self.push(
+                Severity::Warning,
+                Phase::Movement,
+                "Occasional stutters",
+                format!(
+                    "{} of {} {} arrived late (worst gap {:.1} ms), costing {:.1}% of the movement time. Usually a busy USB hub, wireless interference, or background load: plug the mouse or its receiver straight into the computer, keep the receiver close, close heavy programs and test again.",
+                    seen.stutters, seen.intervals, seen.unit, seen.worst, seen.lost_percent
+                ),
+            );
+        }
+    }
+
+    /// The report rate changed during the step. One typical interval would
+    /// be wrong for all of it, so its late reports are those the Stutter test
+    /// counts, which follows the rate.
+    fn push_rate_change(&mut self, change: RateChange) {
+        let [slow, fast] = change.rates();
+        // All of the fast movement: a stretch at 1 kHz beside a slow one
+        // would be left out as a catch-up
+        let (reports, secs) = (self.fast.len(), self.fast_secs());
+        self.metrics.move_intervals = reports;
+        self.metrics.polling_hz = Some(fast);
+        self.metrics.polling_nominal_hz = usb_nominal_rate(fast as f64);
+        self.metrics.rate_slow_hz = Some(slow);
+        self.metrics.rate_fast_hz = Some(fast);
+        self.metrics.delivered_hz = Some((reports as f64 / secs).round() as u32);
+        self.push(
+            Severity::Info,
+            Phase::Movement,
+            "Polling rate measured",
+            format!(
+                "Between {} and {} Hz, from {} reports sent in {:.0} s of fast movement.",
+                slow, fast, reports, secs
+            ),
+        );
+        self.push(
+            Severity::Warning,
+            Phase::Movement,
+            "The report rate changed",
+            change.text(),
+        );
+        self.push_detected_stutters();
+    }
+
+    /// The late reports the Stutter test counts, where the step as a whole
+    /// shows no one rate to count them by.
+    fn push_detected_stutters(&mut self) {
+        let late = self.detector.late();
+        let intervals = self.detector.judged() - self.detector.freezes();
+        self.metrics.stutter_count = late.count;
+        self.metrics.stutter_rate_percent = late.count as f64 / intervals.max(1) as f64 * 100.0;
+        self.metrics.max_interval_ms = self.metrics.max_interval_ms.max(late.worst_ms);
+        let seen = Timed::new(
+            self.detector.late_rating(),
+            late.count,
+            intervals,
+            match self.detector.batching() {
+                Some(_) => "deliveries",
+                None => "reports",
+            },
+            late.worst_ms,
+            self.detector.lost_percent(),
+        );
+        let normal = format!("arrived late (worst gap {:.1} ms)", late.worst_ms);
+        self.push_stutters(&seen, &normal);
+    }
+
+    /// The report rate is left open: too little of the movement was fast
+    /// enough to time, or (`no_rate`) what there was does not show the poll
+    /// period. `fault`: late or lost reports were found all the same.
+    fn push_undecided_rate(&mut self, usable: usize, usable_secs: f64, no_rate: bool, fault: bool) {
         let dpi_advice = match self.cfg.dpi {
             Some(dpi) if dpi >= HIGH_RATE_DPI => "",
             Some(_) => " If that is not enough, raise the mouse's DPI to 1600 or more for this test and give the new value before the run; set both back afterwards.",
             None => " If that is not enough, raise the mouse's DPI to 1600 or more for this test and set it back afterwards.",
         };
+        let no_rate = no_rate
+            && usable >= self.cfg.movement_min_intervals
+            && usable_secs >= self.cfg.movement_min_secs;
+        let title = if no_rate {
+            "Polling rate not clear"
+        } else {
+            "Not enough fast movement recorded"
+        };
         let seen = if self.all_ms.is_empty() {
             "No continuous movement was recorded in this step.".to_string()
-        } else if no_rate && usable >= self.cfg.movement_min_intervals {
+        } else if no_rate {
             format!(
-                "The mouse moved too slowly to fill a report at every poll ({:.1} s of it was fast), so the polling rate cannot be told from the gaps.",
+                "The reports of {:.1} s of fast movement held too few counts, or came too unevenly, to show the polling rate.",
                 usable_secs
             )
         } else {
             format!(
-                "Only {} of {} report intervals ({:.1} s) were captured while the mouse moved fast enough to report on every poll (need {} over {:.0} s). A slowly moving mouse skips polls that carry no motion, so its gaps say nothing about polling.",
+                "The mouse moved too slowly or too briefly to time its reports: {:.1} s of fast movement ({} of {} reports) was recorded, at least {:.0} s and {} reports are needed. A slowly moving mouse skips polls that carry no motion, so its gaps say nothing about polling.",
+                usable_secs,
                 usable,
                 self.all_ms.len(),
-                usable_secs,
-                self.cfg.movement_min_intervals,
-                self.cfg.movement_min_secs
+                self.cfg.movement_min_secs,
+                self.cfg.movement_min_intervals
             )
         };
         self.push(
             Severity::Info,
             Phase::Movement,
-            "Not enough fast movement recorded",
+            title,
             format!(
-                "{} Polling rate and stutter checks are inconclusive; move in brisk, wide circles for the whole step.{}",
-                seen, dpi_advice
+                "{} {} in brisk, wide circles for the whole step.{}",
+                seen,
+                if fault {
+                    "To measure the rate too, move"
+                } else {
+                    "Polling rate and stutter checks are inconclusive; move"
+                },
+                dpi_advice
             ),
         );
     }
@@ -2074,8 +2240,9 @@ impl AutoTest {
     }
 
     /// The step found nothing wrong: say what that covers. `pauses` are the
-    /// gaps over a second, which have a finding of their own.
-    fn push_steady(&mut self, seen: &Timed, gaps: &JudgedGaps, pauses: usize) {
+    /// gaps over a second, which have a finding of their own; `loss_checked`:
+    /// the reports held enough counts to miss lost ones.
+    fn push_steady(&mut self, seen: &Timed, gaps: &JudgedGaps, pauses: usize, loss_checked: bool) {
         let secs = self.fast_secs();
         let stopped = pauses > 0 || !gaps.stops.is_empty() || !gaps.abrupt.is_empty();
         let title = match (seen.stutters, stopped) {
@@ -2128,6 +2295,10 @@ impl AutoTest {
         } else if gaps.stops.is_empty() && !gaps.certain {
             detail.push(' ');
             detail.push_str(LOST_LOOKS_LIKE_A_STOP);
+        }
+        if !loss_checked {
+            detail.push(' ');
+            detail.push_str(LOSS_NOT_CHECKED);
         }
         self.push(Severity::Info, Phase::Movement, title, detail);
     }
@@ -4324,11 +4495,11 @@ mod tests {
         };
         let sim = run(Some(800.0));
         assert_eq!(sim.at.metrics.polling_hz, None);
-        let told = detail_of(&sim, "Not enough fast movement recorded");
+        let told = detail_of(&sim, "Polling rate not clear");
         assert!(told.contains("1600 or more"), "{}", told);
         assert!(told.contains("give the new value"), "{}", told);
         // Raising the DPI is no help when it is high already
-        let told = detail_of(&run(Some(3200.0)), "Not enough fast movement recorded");
+        let told = detail_of(&run(Some(3200.0)), "Polling rate not clear");
         assert!(!told.contains("DPI"), "{}", told);
     }
 
@@ -5491,21 +5662,29 @@ mod tests {
             f
         );
 
-        // Drift that stops after the hand leaves late is still drift
-        let mut sim = Sim::new(cfg());
-        sim.t = 3.0;
-        for _ in 0..6 {
-            sim.at.feed(sim.t, &MouseEvent::Move { dx: 12, dy: 7 });
-            sim.t += 0.008;
+        // Drift after the hand leaves late is still drift. Without the DPI it
+        // could be a pad springing back by 0.02 mm at 45000 DPI.
+        for dpi in [Some(800.0), None] {
+            let mut sim = Sim::new(Config { dpi, ..cfg() });
+            sim.t = 3.0;
+            for _ in 0..6 {
+                sim.at.feed(sim.t, &MouseEvent::Move { dx: 12, dy: 7 });
+                sim.t += 0.008;
+            }
+            for i in 0..30 {
+                sim.at
+                    .feed(4.05 + 0.1 * i as f64, &MouseEvent::Move { dx: 1, dy: 1 });
+            }
+            sim.t = 7.0;
+            sim.idle(0.5);
+            let f = rest_findings(&sim);
+            if dpi.is_some() {
+                assert!(f.iter().any(|(s, _)| *s >= Severity::Warning), "{:?}", f);
+            } else {
+                let open = (Severity::Info, "Possible cursor drift at rest".to_string());
+                assert_eq!(f, vec![open]);
+            }
         }
-        for i in 0..30 {
-            sim.at
-                .feed(4.05 + 0.1 * i as f64, &MouseEvent::Move { dx: 1, dy: 1 });
-        }
-        sim.t = 7.0;
-        sim.idle(0.5);
-        let f = rest_findings(&sim);
-        assert!(f.iter().any(|(s, _)| *s >= Severity::Warning), "{:?}", f);
     }
 
     #[test]

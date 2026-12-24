@@ -25,8 +25,9 @@ use std::collections::VecDeque;
 use crate::analysis::liftoff::HAND_ACCEL;
 use crate::analysis::polling::{
     delivered_note, is_saturated_pair, median_in_place, read_rate, usb_nominal_rate, Batching,
-    DeliveredStats, FastInterval, Shortfall, BATCH_GAP_MS, MAX_POLL_INTERVAL_MS,
-    MIN_EVENT_PERIOD_MS, MIN_SATURATED_COUNTS,
+    DeliveredStats, FastInterval, RateChange, RateWatch, Shortfall, Stretch, BATCH_GAP_MS,
+    LOSS_NOT_CHECKED, MAX_POLL_INTERVAL_MS, MIN_EVENT_PERIOD_MS, MIN_SATURATED_COUNTS,
+    RATE_CHANGED,
 };
 
 /// Default stutter threshold as a multiple of the median report interval.
@@ -695,6 +696,9 @@ const BASELINE_WINDOW: usize = 1000;
 const BASELINE_REFRESH: usize = 100;
 /// Detected events kept for display; totals are counted separately.
 const MAX_KEPT_EVENTS: usize = 1000;
+/// Late reports that wait to be told from a lower report rate: some seconds
+/// of them at 125 Hz.
+const MAX_UNSETTLED: usize = 500;
 
 /// Lateness (ms beyond the median interval) from which a stutter is
 /// Moderate: about one frame at 240 Hz.
@@ -763,6 +767,9 @@ pub enum StutterRating {
     /// As bad as Fair for another reason: few reports are late, but many
     /// never arrive (see [`Shortfall::is_fault`]).
     Lossy,
+    /// As bad as Fair because the report rate dropped for a while (see
+    /// [`RateWatch`]).
+    RateChanged,
     Poor,
 }
 
@@ -772,7 +779,7 @@ impl StutterRating {
             StutterRating::Inconclusive | StutterRating::Unexplained => "Inconclusive",
             StutterRating::Excellent => "Excellent",
             StutterRating::Good => "Good",
-            StutterRating::Fair | StutterRating::Lossy => "Fair",
+            StutterRating::Fair | StutterRating::Lossy | StutterRating::RateChanged => "Fair",
             StutterRating::Poor => "Poor",
         }
     }
@@ -794,6 +801,9 @@ impl StutterRating {
             }
             StutterRating::Lossy => {
                 "Hardly any report is late, but many get lost on the way. Plug the mouse or its receiver straight into the computer, keep the receiver close to the mouse, or choose a lower polling rate"
+            }
+            StutterRating::RateChanged => {
+                "The report rate dropped for part of the time - charge the mouse, and turn off power saving and automatic rate switching in its software"
             }
             StutterRating::Poor => {
                 "Frequent late reports - check the USB port/hub, wireless interference, drivers and system load"
@@ -856,6 +866,47 @@ pub fn rate_stutters(
     }
 }
 
+/// Late reports added up.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct LateReports {
+    pub count: usize,
+    minor: usize,
+    moderate: usize,
+    severe: usize,
+    /// Time lost to them (ms).
+    lost_ms: f64,
+    /// Late enough to notice.
+    noticeable: usize,
+    /// The longest interval that ended in one (ms).
+    pub worst_ms: f64,
+}
+
+impl LateReports {
+    fn add(&mut self, event: &StutterEvent) {
+        self.count += 1;
+        match event.severity {
+            StutterSeverity::Minor => self.minor += 1,
+            StutterSeverity::Moderate => self.moderate += 1,
+            StutterSeverity::Severe => self.severe += 1,
+        }
+        self.worst_ms = self.worst_ms.max(event.delta_ms);
+        self.lost_ms += event.deviation_ms;
+        self.noticeable += usize::from(event.deviation_ms >= MODERATE_LATE_MS);
+    }
+
+    fn plus(self, other: LateReports) -> LateReports {
+        LateReports {
+            count: self.count + other.count,
+            minor: self.minor + other.minor,
+            moderate: self.moderate + other.moderate,
+            severe: self.severe + other.severe,
+            lost_ms: self.lost_ms + other.lost_ms,
+            noticeable: self.noticeable + other.noticeable,
+            worst_ms: self.worst_ms.max(other.worst_ms),
+        }
+    }
+}
+
 /// Streaming stutter detector fed with one motion report at a time.
 ///
 /// Each interval between two consecutive motion reports is considered once:
@@ -872,6 +923,10 @@ pub fn rate_stutters(
 /// interval between deliveries and the gaps inside a delivery are not
 /// judged. While the hand moves too slowly to show the poll period (see
 /// [`read_rate`]) there is no median and nothing is judged.
+///
+/// When the report rate changes (see [`RateWatch`]) the median follows, and
+/// reports that were only late against the higher rate are not stutters:
+/// the change is told instead.
 #[derive(Debug, Clone)]
 pub struct StutterDetector {
     multiplier: f64,
@@ -889,6 +944,8 @@ pub struct StutterDetector {
     median_size: Option<f64>,
     pace: Option<Pace>,
     dpi: Option<f64>,
+    /// False for a trackball or pointing stick.
+    liftable: bool,
     since_refresh: usize,
     /// Intervals seen before the baseline existed: (report index, ms, size
     /// of the smaller of its two reports).
@@ -897,17 +954,19 @@ pub struct StutterDetector {
     judged_sum_ms: f64,
     judged_min_ms: f64,
     judged_max_ms: f64,
-    stutter_count: usize,
-    minor: usize,
-    moderate: usize,
-    severe: usize,
-    /// Time lost to late reports, freezes left out (ms).
-    late_sum_ms: f64,
+    late: LateReports,
+    /// Freezes, counted apart: they are judged by their number.
+    frozen: LateReports,
+    /// Late reports that wait for the next stretch of `rate` that has one:
+    /// it may turn out to have dropped. Marked, they were seen by the one
+    /// they came in.
+    unsettled: Vec<(bool, StutterEvent)>,
+    /// Those that were on time at the lower rate of their stretch. They are
+    /// late reports after all when no rate change comes of it.
+    at_slow_rate: LateReports,
+    rate: RateWatch,
     /// Judged time without the freezes (ms).
     steady_sum_ms: f64,
-    /// Reports late enough to notice, freezes left out.
-    noticeable: usize,
-    freezes: usize,
     gaps: GapTracker,
     /// Gaps seen before the baseline existed.
     pending_gaps: Vec<Gap>,
@@ -934,7 +993,6 @@ pub struct StutterDetector {
     unread_ms: f64,
     unread: usize,
     clip: ClipCheck,
-    worst_gap_ms: f64,
     events: VecDeque<StutterEvent>,
 }
 
@@ -951,20 +1009,19 @@ impl StutterDetector {
             median_size: None,
             pace: None,
             dpi: None,
+            liftable: true,
             since_refresh: 0,
             pending: Vec::new(),
             judged: 0,
             judged_sum_ms: 0.0,
             judged_min_ms: f64::MAX,
             judged_max_ms: 0.0,
-            stutter_count: 0,
-            minor: 0,
-            moderate: 0,
-            severe: 0,
-            late_sum_ms: 0.0,
+            late: LateReports::default(),
+            frozen: LateReports::default(),
+            unsettled: Vec::new(),
+            at_slow_rate: LateReports::default(),
+            rate: RateWatch::default(),
             steady_sum_ms: 0.0,
-            noticeable: 0,
-            freezes: 0,
             gaps: GapTracker::new(MAX_FREEZE_MS),
             pending_gaps: Vec::new(),
             gap_count: 0,
@@ -980,7 +1037,6 @@ impl StutterDetector {
             unread_ms: 0.0,
             unread: 0,
             clip: ClipCheck::new(),
-            worst_gap_ms: 0.0,
             events: VecDeque::new(),
         }
     }
@@ -994,6 +1050,19 @@ impl StutterDetector {
     /// from a hard stop at low report rates too (see [`judge_gap`]).
     pub fn set_dpi(&mut self, dpi: Option<f64>) {
         self.dpi = dpi;
+        self.update_pace();
+    }
+
+    /// Whether this is a mouse, and no trackball or pointing stick. What a
+    /// hand can do to a mouse does not hold for those: a finger sets a ball
+    /// off and stops it within a few milliseconds.
+    pub fn set_liftable(&mut self, liftable: bool) {
+        self.liftable = liftable;
+        self.update_pace();
+    }
+
+    fn update_pace(&mut self) {
+        let dpi = self.dpi.filter(|_| self.liftable);
         if let Some(pace) = &mut self.pace {
             pace.dpi = dpi;
         }
@@ -1045,25 +1114,30 @@ impl StutterDetector {
         self.follows = true;
         let size = (dx as f64).hypot(dy as f64);
         let smaller = (pdx as f64).hypot(pdy as f64).min(size);
-        self.recent.push_back((
-            index,
-            FastInterval {
-                ms: interval,
-                size,
-                follows,
-            },
-        ));
+        let fast = FastInterval {
+            ms: interval,
+            size,
+            follows,
+        };
+        self.recent.push_back((index, fast));
         if self.recent.len() > BASELINE_WINDOW {
             self.recent.pop_front();
         }
-        let oldest = self.recent[0].0;
-        while self.recent_all.front().is_some_and(|&(i, _)| i < oldest) {
-            self.recent_all.pop_front();
-        }
+        self.forget_old();
         self.since_refresh += 1;
         self.unread += 1;
         self.unread_ms += interval;
 
+        let judged = self.judge_or_hold(index, interval, smaller);
+        if let Some(stretch) = self.rate.interval(fast) {
+            self.settle(stretch);
+        }
+        judged.then_some(interval)
+    }
+
+    /// Judge an interval of fast movement, or hold it back until there is a
+    /// baseline. Returns whether it counts.
+    fn judge_or_hold(&mut self, index: usize, interval: f64, smaller: f64) -> bool {
         if self.median_ms.is_none() {
             self.pending.push((index, interval, smaller));
             // Tried again while the hand moves too slowly to show the poll
@@ -1083,12 +1157,56 @@ impl StutterDetector {
                     self.pending.drain(..BASELINE_WINDOW / 2);
                 }
             }
-            Some(interval)
+            true
         } else {
             if self.since_refresh >= BASELINE_REFRESH {
                 self.refresh_baseline();
             }
-            self.judge(index, interval, smaller).then_some(interval)
+            self.judge(index, interval, smaller)
+        }
+    }
+
+    /// A stretch of fast movement has ended: if its rate was another one,
+    /// the baseline follows, and reports on time at a lower rate were not
+    /// late (nor were those just before it, when it turned slow).
+    fn settle(&mut self, stretch: Stretch) {
+        let multiplier = self.multiplier;
+        let on_time = |e: &StutterEvent| {
+            stretch.period_ms.is_some_and(|period_ms| {
+                e.delta_ms <= stutter_threshold_ms(period_ms, multiplier)
+                    && period_ms >= RATE_CHANGED * (e.delta_ms - e.deviation_ms)
+            })
+        };
+        let surplus = self.unsettled.len().saturating_sub(MAX_UNSETTLED);
+        let has_rate = stretch.period_ms.is_some();
+        for (k, (seen, event)) in std::mem::take(&mut self.unsettled).into_iter().enumerate() {
+            if on_time(&event) {
+                self.at_slow_rate.add(&event);
+            } else if k < surplus || (seen && has_rate) {
+                self.late.add(&event);
+                self.keep(event);
+            } else {
+                self.unsettled.push((seen || has_rate, event));
+            }
+        }
+        let (Some(period_ms), Some(median)) = (stretch.period_ms, self.median_ms) else {
+            return;
+        };
+        if period_ms.max(median) >= RATE_CHANGED * period_ms.min(median) {
+            let before = self.recent.len().saturating_sub(stretch.intervals);
+            self.recent.drain(..before);
+            self.forget_old();
+            self.refresh_baseline();
+        }
+    }
+
+    /// Keep all intervals only as far back as those of fast movement.
+    fn forget_old(&mut self) {
+        let Some(&(oldest, _)) = self.recent.front() else {
+            return;
+        };
+        while self.recent_all.front().is_some_and(|&(i, _)| i < oldest) {
+            self.recent_all.pop_front();
         }
     }
 
@@ -1112,7 +1230,8 @@ impl StutterDetector {
         self.batching = reading.batching;
         self.median_ms = Some(reading.period_ms);
         let batched = self.batching.is_some();
-        self.pace = Pace::new(fast.iter().copied(), reading.period_ms, batched, self.dpi);
+        let dpi = self.dpi.filter(|_| self.liftable);
+        self.pace = Pace::new(fast.iter().copied(), reading.period_ms, batched, dpi);
         self.median_size = self.pace.map(|p| p.report_size);
         // Read the delivered rate over a second or so, each stretch once
         if self.unread_ms >= 1000.0 || self.unread >= BASELINE_WINDOW {
@@ -1148,12 +1267,12 @@ impl StutterDetector {
                 return None;
             }
         }
-        self.freezes += 1;
         // At a slow Bluetooth interval a short freeze can be under the
         // threshold, but it is a stutter all the same
-        if !self.record(gap.index, gap.ms, median) {
-            self.count_stutter(gap.index, gap.ms, median);
-        }
+        self.record(gap.ms, median);
+        let event = StutterEvent::new(gap.index, gap.ms, median);
+        self.frozen.add(&event);
+        self.keep(event);
         Some(gap.ms)
     }
 
@@ -1172,47 +1291,40 @@ impl StutterDetector {
             return false;
         }
         self.steady_sum_ms += interval;
-        let late = interval - median;
-        if self.record(index, interval, median) {
-            self.late_sum_ms += late;
-            self.noticeable += usize::from(late >= MODERATE_LATE_MS);
+        if self.record(interval, median) {
+            let event = StutterEvent::new(index, interval, median);
+            self.unsettled.push((false, event));
         }
         true
     }
 
-    /// Count one judged interval, and the stutter it is if it is late.
-    /// Returns whether it was one.
-    fn record(&mut self, index: usize, interval: f64, median: f64) -> bool {
+    /// Count one judged interval. Returns whether it is late.
+    fn record(&mut self, interval: f64, median: f64) -> bool {
         self.judged += 1;
         self.judged_sum_ms += interval;
         self.judged_min_ms = self.judged_min_ms.min(interval);
         self.judged_max_ms = self.judged_max_ms.max(interval);
-        let is_late = interval > stutter_threshold_ms(median, self.multiplier);
-        if is_late {
-            self.count_stutter(index, interval, median);
-        }
-        is_late
+        interval > stutter_threshold_ms(median, self.multiplier)
     }
 
-    fn count_stutter(&mut self, index: usize, interval: f64, median: f64) {
-        let late = interval - median;
-        let severity = classify_lateness(late);
-        match severity {
-            StutterSeverity::Minor => self.minor += 1,
-            StutterSeverity::Moderate => self.moderate += 1,
-            StutterSeverity::Severe => self.severe += 1,
-        }
-        self.stutter_count += 1;
-        self.worst_gap_ms = self.worst_gap_ms.max(interval);
-        self.events.push_back(StutterEvent {
-            index,
-            delta_ms: interval,
-            deviation_ms: late,
-            severity,
-        });
+    fn keep(&mut self, event: StutterEvent) {
+        self.events.push_back(event);
         if self.events.len() > MAX_KEPT_EVENTS {
             self.events.pop_front();
         }
+    }
+
+    /// The late reports so far, freezes left out. Those that were on time at
+    /// a lower rate count while no rate change is told.
+    pub fn late(&self) -> LateReports {
+        let mut late = self.late;
+        for (_, event) in &self.unsettled {
+            late.add(event);
+        }
+        if self.rate_change().is_none() {
+            late = late.plus(self.at_slow_rate);
+        }
+        late
     }
 
     /// Motion reports fed so far.
@@ -1267,7 +1379,7 @@ impl StutterDetector {
 
     /// Total stutters detected.
     pub fn stutter_count(&self) -> usize {
-        self.stutter_count
+        self.late().count + self.freezes()
     }
 
     /// Stutters as a percentage of judged intervals.
@@ -1275,14 +1387,14 @@ impl StutterDetector {
         if self.judged == 0 {
             0.0
         } else {
-            self.stutter_count as f64 / self.judged as f64 * 100.0
+            self.stutter_count() as f64 / self.judged as f64 * 100.0
         }
     }
 
     /// Freezes: stutters longer than [`MAX_POLL_INTERVAL_MS`] (see
     /// [`judge_gap`]).
     pub fn freezes(&self) -> usize {
-        self.freezes
+        self.frozen.count
     }
 
     /// Freezes after which the movement was lost rather than caught up
@@ -1301,7 +1413,7 @@ impl StutterDetector {
     /// enough of them to matter (see [`unexplained_stops`]).
     pub fn unexplained_stops(&self) -> Option<usize> {
         unexplained_stops(
-            self.freezes,
+            self.freezes(),
             self.abrupt_stops,
             self.cut_off,
             self.gap_count,
@@ -1321,7 +1433,7 @@ impl StutterDetector {
     /// Percent of the judged movement time spent waiting for late reports,
     /// freezes left out.
     pub fn lost_percent(&self) -> f64 {
-        self.late_sum_ms / self.steady_sum_ms.max(f64::MIN_POSITIVE) * 100.0
+        self.late().lost_ms / self.steady_sum_ms.max(f64::MIN_POSITIVE) * 100.0
     }
 
     /// Reports arriving several at a time, one delivery apart (see
@@ -1338,17 +1450,24 @@ impl StutterDetector {
 
     /// (minor, moderate, severe) stutter counts.
     pub fn severity_counts(&self) -> (usize, usize, usize) {
-        (self.minor, self.moderate, self.severe)
+        let late = self.late().plus(self.frozen);
+        (late.minor, late.moderate, late.severe)
     }
 
     /// Longest stuttering interval (ms), 0 when there was none.
     pub fn worst_gap_ms(&self) -> f64 {
-        self.worst_gap_ms
+        self.late().worst_ms.max(self.frozen.worst_ms)
     }
 
     /// The most recent detected stutters (at most a fixed number are kept).
     pub fn recent_stutters(&self) -> impl Iterator<Item = &StutterEvent> {
-        self.events.iter()
+        let unsettled = self.unsettled.iter().map(|(_, event)| event);
+        self.events.iter().chain(unsettled)
+    }
+
+    /// The report rate dropped for a while (see [`RateWatch`]).
+    pub fn rate_change(&self) -> Option<RateChange> {
+        self.rate.change()
     }
 
     /// What the counts and the rating do not say on their own, and whether
@@ -1365,16 +1484,16 @@ impl StutterDetector {
                 true,
             ));
         }
-        if self.freezes > self.dropouts {
+        if self.freezes() > self.dropouts {
             notes.push((
                 format!(
                     "{} of the freezes held the movement back: it arrived all at once afterwards. The connection dropped out: keep a wireless receiver close and away from USB 3 ports, charge the mouse, or try another USB port or cable.",
-                    self.freezes - self.dropouts
+                    self.freezes() - self.dropouts
                 ),
                 true,
             ));
         }
-        if rating == StutterRating::Unexplained && self.dpi.is_none() {
+        if rating == StutterRating::Unexplained && self.dpi.is_none() && self.liftable {
             notes.push((DPI_TELLS_STOPS_APART.to_string(), false));
         }
         let clean = matches!(rating, StutterRating::Excellent | StutterRating::Good);
@@ -1418,12 +1537,21 @@ impl StutterDetector {
                 false,
             ));
         }
-        if let Some(hz) = self.polling_hz() {
+        if let Some(change) = self.rate_change() {
+            notes.push((change.text(), true));
+        } else if let Some(hz) = self.polling_hz() {
             let shortfall = self.delivered.shortfall();
-            let note = self.delivered.apart_from(hz).and_then(|delivered| {
+            // "Not a fault" does not go with late reports or freezes
+            let fits =
+                !matches!(shortfall, Shortfall::OwnPace { .. }) || (clean && self.freezes() == 0);
+            let apart = self.delivered.apart_from(hz).filter(|_| fits);
+            let note = apart.and_then(|delivered| {
                 delivered_note(hz, delivered, shortfall, self.batching.is_some())
             });
             notes.extend(note.map(|n| (n, matches!(shortfall, Shortfall::Loss { .. }))));
+            if clean && self.delivered.avg_hz().is_none() {
+                notes.push((LOSS_NOT_CHECKED.to_string(), false));
+            }
         }
         if let Some(c) = self.clipping() {
             // Clipping is about reports, the rates are per delivery
@@ -1452,24 +1580,42 @@ impl StutterDetector {
             .is_some_and(|arriving| self.delivered.shortfall().is_fault(arriving))
     }
 
-    /// The session's rating. Repeated freezes are visible however long the
-    /// session, so they make it at least Fair, and so do lost reports from
-    /// the share on at which Auto Diagnostics warns about them.
-    pub fn rating(&self) -> StutterRating {
-        let rating = rate_stutters(
+    /// What to say about lost reports, when they are what is wrong.
+    pub fn lossy_note(&self) -> Option<String> {
+        let hz = self.polling_hz()?;
+        let arriving = self
+            .loss()
+            .filter(|_| self.rating() == StutterRating::Lossy)?;
+        let cause = self.delivered.shortfall();
+        delivered_note(hz, arriving, cause, self.batching.is_some())
+    }
+
+    /// What the late reports alone make of the session.
+    pub fn late_rating(&self) -> StutterRating {
+        let late = self.late();
+        rate_stutters(
             self.steady_sum_ms / 1000.0,
-            self.stutter_count - self.freezes,
-            self.noticeable,
+            late.count,
+            late.noticeable,
             self.lost_percent(),
-        );
+        )
+    }
+
+    /// The session's rating. Repeated freezes are visible however long the
+    /// session, so they make it at least Fair, and so do a report rate that
+    /// drops for a while and lost reports from the share on at which Auto
+    /// Diagnostics warns about them.
+    pub fn rating(&self) -> StutterRating {
+        let rating = self.late_rating();
         match rating {
             StutterRating::Fair | StutterRating::Poor => rating,
-            _ if self.freezes >= CONFIRMED_FREEZES => StutterRating::Fair,
+            _ if self.freezes() >= CONFIRMED_FREEZES => StutterRating::Fair,
+            _ if self.rate_change().is_some() => StutterRating::RateChanged,
             StutterRating::Excellent | StutterRating::Good if self.loses_many() => {
                 StutterRating::Lossy
             }
             _ if self.unexplained_stops().is_some() => StutterRating::Unexplained,
-            StutterRating::Excellent if self.freezes > 0 || self.loss().is_some() => {
+            StutterRating::Excellent if self.freezes() > 0 || self.loss().is_some() => {
                 StutterRating::Good
             }
             _ => rating,
@@ -1535,6 +1681,19 @@ pub struct StutterEvent {
     #[allow(dead_code)]
     pub deviation_ms: f64,
     pub severity: StutterSeverity,
+}
+
+impl StutterEvent {
+    /// The late report `index`, `interval` ms after the one before.
+    fn new(index: usize, interval: f64, median: f64) -> Self {
+        let late = interval - median;
+        StutterEvent {
+            index,
+            delta_ms: interval,
+            deviation_ms: late,
+            severity: classify_lateness(late),
+        }
+    }
 }
 
 /// Severity classification for a stutter event.
@@ -1824,6 +1983,60 @@ mod detector_tests {
 
     fn no_drops(_: f64) -> bool {
         false
+    }
+
+    /// Steady movement: `hz` reports a second for so many seconds each,
+    /// every `n`th of them `late_ms` late when `stall` is `(n, late_ms)`.
+    fn at_rates(rates: &[(f64, f64)], stall: Option<(usize, f64)>) -> Vec<(f64, i32, i32)> {
+        let mut t = 0.0;
+        let mut out = vec![(0.0, 9, 4)];
+        for &(hz, secs) in rates {
+            for _ in 0..(hz * secs).round() as usize {
+                t += 1.0 / hz;
+                if let Some((_, late_ms)) = stall.filter(|&(n, _)| out.len().is_multiple_of(n)) {
+                    t += late_ms / 1000.0;
+                }
+                out.push((t, 9, 4));
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn a_lower_rate_for_a_while_is_told_instead_of_late_reports() {
+        for (first, second) in [(1000.0, 125.0), (1000.0, 250.0), (125.0, 1000.0)] {
+            let rates = [(first, 4.0), (second, 3.0), (first, 4.0)];
+            let d = run(&at_rates(&rates, None), DEFAULT_STUTTER_MULTIPLIER);
+            assert_eq!(d.stutter_count(), 0, "{} {}", first, second);
+            assert_eq!(d.lost_percent(), 0.0);
+            assert_eq!(d.rating(), StutterRating::RateChanged);
+            let change = d.rate_change().expect("told");
+            let mut rates = [first as u32, second as u32];
+            rates.sort_unstable();
+            assert_eq!(change.rates(), rates);
+            assert!(d.notes().contains(&(change.text(), true)));
+            // Judged by the rate it runs at now
+            let median = d.median_interval_ms().unwrap();
+            assert!((median - 1000.0 / first).abs() < 0.01, "{}", median);
+        }
+        // Reports later than either rate are late all the same
+        let rates = [(1000.0, 4.0), (125.0, 4.0), (1000.0, 4.0)];
+        let d = run(
+            &at_rates(&rates, Some((200, 45.0))),
+            DEFAULT_STUTTER_MULTIPLIER,
+        );
+        assert!((35..=45).contains(&d.stutter_count()), "{:?}", d.late());
+        assert!(d.rate_change().is_some());
+        assert_eq!(d.rating(), StutterRating::Poor);
+    }
+
+    #[test]
+    fn a_dip_too_short_to_tell_a_rate_from_is_late_reports() {
+        let rates = [(1000.0, 4.0), (125.0, 0.6), (1000.0, 4.0)];
+        let d = run(&at_rates(&rates, None), DEFAULT_STUTTER_MULTIPLIER);
+        assert_eq!(d.rate_change(), None);
+        assert!(d.stutter_count() >= 50, "{}", d.stutter_count());
+        assert_eq!(d.rating(), StutterRating::Poor);
     }
 
     #[test]

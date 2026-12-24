@@ -322,7 +322,16 @@ fn format_distance(mm: f64) -> String {
 /// far off is a fault only once enough samples agree, and never while the
 /// setup explains it better.
 fn verdict(summary: &DpiSummary) -> (TestOutcome, String) {
+    let contradictory = || {
+        (
+            TestOutcome::Inconclusive,
+            "? Inconclusive - the samples contradict each other".to_string(),
+        )
+    };
     let (outcome, title) = match summary.judged.map(|j| j.verdict) {
+        // Not even a measurement, whether the DPI was entered or not
+        _ if summary.no_majority => contradictory(),
+        Some(DpiVerdict::SamplesDisagree) => contradictory(),
         None | Some(DpiVerdict::NotJudged) => (TestOutcome::Measured, "DPI measured".to_string()),
         Some(DpiVerdict::Accurate) => (TestOutcome::NoIssues, "✓ DPI is accurate".to_string()),
         Some(DpiVerdict::TooShort) => (
@@ -340,10 +349,6 @@ fn verdict(summary: &DpiSummary) -> (TestOutcome, String) {
         Some(DpiVerdict::CheckSetup) => (
             TestOutcome::Inconclusive,
             "? Check the setup and repeat".to_string(),
-        ),
-        Some(DpiVerdict::SamplesDisagree) => (
-            TestOutcome::Inconclusive,
-            "? Inconclusive - the samples contradict each other".to_string(),
         ),
         Some(DpiVerdict::SlightlyOff) => (
             TestOutcome::PossibleIssue,
@@ -507,6 +512,17 @@ mod tests {
         // Over one inch, placement alone can spread samples by ~16%.
         assert!(!disagree(&[740.0, 800.0, 850.0], MM_PER_INCH));
         assert!(disagree(&[740.0, 800.0, 850.0], 100.0));
+    }
+
+    #[test]
+    fn test_contradictory_samples_are_no_result() {
+        for target in [Some(1000.0), None] {
+            let summary = summarize(&[273.0, 715.0, 516.0], target, 100.0).unwrap();
+            let (outcome, message) = verdict(&summary);
+            assert_eq!(outcome, TestOutcome::Inconclusive);
+            assert!(message.contains("contradict each other"), "{message}");
+            assert!(!message.contains("DPI stage"), "{message}");
+        }
     }
 
     #[test]

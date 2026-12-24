@@ -5,7 +5,8 @@
 //! settle period: the click and the hand leaving the mouse are not sensor
 //! noise. Samples are judged by `analysis::rest`, as in the rest step of Auto
 //! Diagnostics and the CLI Jitter test: one that shows a bump or the hand
-//! instead of the sensor is set aside with the reason.
+//! instead of the sensor is set aside with the reason. The samples stay on
+//! the page, but the rating is about one mouse: that of the last one kept.
 
 use eframe::egui;
 use egui_plot::{Plot, PlotPoints, Points};
@@ -15,7 +16,9 @@ use mouse_testkit::analysis::diagnostics::Config;
 use mouse_testkit::analysis::rest::{self, RestJudgement, RestRecording, Scale};
 
 use super::auto_test::to_lib_event;
+use super::clear_button;
 use super::dpi_setting::DpiSetting;
+use super::measured_mouse::{self, MeasuredMouse};
 use crate::export::{JitterExport, JitterSampleExport};
 use crate::input_bridge::{RawInputEvent, RawInputKind};
 
@@ -30,6 +33,8 @@ const NOT_RATED: &str = "Not rated (no raw input)";
 
 pub struct JitterPanel {
     is_sampling: bool,
+    /// The mouse measured now.
+    mouse: MeasuredMouse,
     samples: Vec<JitterSample>,
     /// Movement of the current sample, for its totals.
     current_deltas: Vec<(f64, f64)>,
@@ -43,10 +48,13 @@ pub struct JitterPanel {
     accumulated_pos: (f64, f64),
     /// Why the last sample is not among `samples`.
     set_aside: Option<String>,
-    /// Samples set aside for the hand or a bump, in all...
+    /// Samples set aside, for whatever reason...
     set_aside_total: usize,
-    /// ... and since the last one that could be rated.
+    /// ... and for the hand or a bump, since the last one of this mouse that
+    /// could be rated.
     set_aside_in_a_row: usize,
+    /// The mouse of the last sample started.
+    last_sampled: MeasuredMouse,
     /// The system dropped some of the sample's reports (see
     /// `RawInputEvent::lost_before`): movement is missing, so a quiet
     /// sample could be a noisy sensor.
@@ -57,12 +65,36 @@ pub struct JitterPanel {
 }
 
 struct JitterSample {
+    /// The mouse it was taken with.
+    mouse: MeasuredMouse,
+    /// The DPI the user gave for it. The mouse may be switched to another
+    /// one later, which says nothing about this sample.
+    dpi: Option<f64>,
+    /// Kept to judge it again when the user gives the DPI afterwards.
+    recording: RestRecording,
     events: usize,
     total_distance: f64,
     max_single: f64,
     /// Raw counts (true) or window-system pointer points (false).
     raw: bool,
     judged: RestJudgement,
+}
+
+fn judge(recording: &RestRecording, scale: Scale) -> RestJudgement {
+    rest::judge(
+        recording,
+        SAMPLE_SECS as usize,
+        Config::default().rest_spread_windows,
+        scale,
+    )
+}
+
+fn unit_of(raw: bool) -> &'static str {
+    if raw {
+        "counts"
+    } else {
+        "points"
+    }
 }
 
 impl JitterSample {
@@ -81,6 +113,7 @@ impl JitterPanel {
     pub fn new() -> Self {
         Self {
             is_sampling: false,
+            mouse: MeasuredMouse::system_pointer(),
             samples: Vec::new(),
             current_deltas: Vec::new(),
             recording: RestRecording::default(),
@@ -90,15 +123,35 @@ impl JitterPanel {
             set_aside: None,
             set_aside_total: 0,
             set_aside_in_a_row: 0,
+            last_sampled: MeasuredMouse::system_pointer(),
             lost_reports: false,
             current_raw: true,
             dpi: DpiSetting::default(),
         }
     }
 
-    /// DPI for judging the samples taken from now on.
+    /// The DPI of the mouse measured now. Its samples taken before a DPI was
+    /// given are judged again with it: "enter the DPI" must not lead to the
+    /// same answer.
     pub fn set_dpi(&mut self, dpi: DpiSetting) {
         self.dpi = dpi;
+        for sample in &mut self.samples {
+            let scale = Scale::new(sample.raw, sample.dpi.or(dpi.known()));
+            if sample.mouse.is(&self.mouse) && sample.judged.scale != scale {
+                sample.judged = judge(&sample.recording, scale);
+            }
+        }
+    }
+
+    /// The same once the user has finished giving it: from now on these
+    /// samples keep it, and a DPI given later is that of another stage.
+    pub fn keep_dpi(&mut self, dpi: DpiSetting) {
+        self.set_dpi(dpi);
+        for sample in &mut self.samples {
+            if sample.mouse.is(&self.mouse) {
+                sample.dpi = sample.dpi.or(dpi.known());
+            }
+        }
     }
 
     /// The same, as edited on this page.
@@ -106,24 +159,52 @@ impl JitterPanel {
         self.dpi
     }
 
-    /// Furthest the cursor got from its start in any sample, and in mm when
-    /// the DPI was known for all of them.
+    /// Whether a rated sample is judged at another DPI than the one given
+    /// now: after a change of stage, or after a wrong DPI was put right.
+    fn dpi_changed(&self) -> bool {
+        self.rated().iter().any(|s| {
+            s.raw && s.mouse.is(&self.mouse) && s.dpi.is_some() && s.dpi != self.dpi.known()
+        })
+    }
+
+    /// Whether the rating and the numbers are about `sample`: those of the
+    /// last mouse are. One that turns out to show the hand, now that the DPI
+    /// is known, only counts while there is no other.
+    fn is_rated(&self, sample: &JitterSample) -> bool {
+        let of_last = |s: &&JitterSample| self.samples.last().is_some_and(|l| l.mouse.is(&s.mouse));
+        let disturbed = |s: &JitterSample| s.judged.kind.is_disturbance();
+        of_last(&sample)
+            && (!disturbed(sample) || self.samples.iter().filter(of_last).all(disturbed))
+    }
+
+    fn rated(&self) -> Vec<&JitterSample> {
+        self.samples.iter().filter(|s| self.is_rated(s)).collect()
+    }
+
+    /// Furthest the cursor got from its start in any rated sample, and in mm
+    /// when the DPI was known for all of them: counts at two DPIs do not
+    /// compare, so the furthest in mm is then the furthest.
     fn max_reach(&self) -> (f64, Option<f64>) {
-        let reach = |s: &JitterSample| s.judged.reach;
-        let mm = |s: &JitterSample| match s.judged.scale {
+        let rated = self.rated();
+        let mm = |s: &&JitterSample| match s.judged.scale {
             Scale::Dpi(_) => s.judged.scale.mm(s.judged.reach),
             _ => None,
         };
-        let all_mm: Option<Vec<f64>> = self.samples.iter().map(mm).collect();
-        (
-            self.samples.iter().map(reach).fold(0.0, f64::max),
-            all_mm.map(|mm| mm.into_iter().fold(0.0, f64::max)),
-        )
+        let all_mm: Option<Vec<f64>> = rated.iter().map(mm).collect();
+        let reach = rated.iter().map(|s| s.judged.reach);
+        match all_mm {
+            Some(mm) => mm
+                .into_iter()
+                .zip(reach)
+                .max_by(|a, b| a.0.total_cmp(&b.0))
+                .map_or((0.0, None), |(mm, reach)| (reach, Some(mm))),
+            None => (reach.fold(0.0, f64::max), None),
+        }
     }
 
     /// The sample the rating is taken from.
     fn overall(&self) -> Option<RestJudgement> {
-        let judged: Vec<RestJudgement> = self.samples.iter().map(|s| s.judged.clone()).collect();
+        let judged: Vec<RestJudgement> = self.rated().iter().map(|s| s.judged.clone()).collect();
         rest::overall(&judged)
     }
 
@@ -131,14 +212,24 @@ impl JitterPanel {
         self.is_sampling
     }
 
-    /// The measured input changed: a sample in progress was not taken on
-    /// one input throughout and is set aside.
-    pub fn input_changed(&mut self) {
+    /// The measured input changed to `mouse`: a sample in progress was not
+    /// taken on one input throughout and is set aside.
+    pub fn input_changed(&mut self, mouse: &MeasuredMouse) {
+        self.end_sample_for_input();
+        self.mouse = mouse.clone();
+    }
+
+    fn end_sample_for_input(&mut self) {
         if self.is_sampling {
             self.is_sampling = false;
             self.sample_start = None;
-            self.set_aside = Some(INPUT_CHANGED.to_string());
+            self.set_aside(INPUT_CHANGED.to_string());
         }
+    }
+
+    fn set_aside(&mut self, reason: String) {
+        self.set_aside = Some(reason);
+        self.set_aside_total += 1;
     }
 
     /// Draw the page. Input is recorded by [`Self::process_input`].
@@ -164,6 +255,7 @@ impl JitterPanel {
         ui.add_space(15.0);
         if has_bridge && !self.is_sampling {
             self.dpi.ui(ui);
+            self.set_dpi(self.dpi);
             ui.add_space(8.0);
         }
 
@@ -178,7 +270,7 @@ impl JitterPanel {
                 self.start_sample(has_bridge);
             }
 
-            if ui.button("Clear All").clicked() {
+            if clear_button(ui, "Clear All") {
                 self.samples.clear();
                 self.current_deltas.clear();
                 self.current_positions.clear();
@@ -231,19 +323,40 @@ impl JitterPanel {
         if !self.samples.is_empty() {
             ui.heading("Sample Results");
 
-            let raw = self.samples.iter().all(|s| s.raw);
-            let unit = if raw { "counts" } else { "points" };
+            let rated = self.rated();
+            let raw = rated.iter().all(|s| s.raw);
+            let unit = unit_of(raw);
+            let names = measured_mouse::names(self.samples.iter().map(|s| &s.mouse));
+            let several_mice = names.iter().any(|name| *name != names[0]);
+            // The mouse of the last run may have no usable sample yet
+            let of_earlier_run = !rated.iter().any(|s| s.mouse.is(&self.last_sampled));
             egui::Frame::dark_canvas(ui.style())
                 .inner_margin(15.0)
                 .corner_radius(8.0)
                 .show(ui, |ui| {
-                    let avg_events: f64 = self.samples.iter().map(|s| s.events as f64).sum::<f64>()
-                        / self.samples.len() as f64;
-                    let avg_distance: f64 =
-                        self.samples.iter().map(|s| s.total_distance).sum::<f64>()
-                            / self.samples.len() as f64;
-                    let max_jitter: f64 = self
-                        .samples
+                    if let Some(name) = names.last().filter(|_| several_mice || of_earlier_run) {
+                        let others = if several_mice {
+                            " Samples of other mice are only listed."
+                        } else {
+                            ""
+                        };
+                        ui.label(format!(
+                            "These results are about {name}, the last mouse with a usable sample.{others}"
+                        ));
+                        ui.add_space(8.0);
+                    }
+                    if self.dpi_changed() {
+                        ui.label(
+                            egui::RichText::new("The DPI was changed after a sample was taken. Each sample is judged at the DPI given for it. If that one was wrong, click Clear All and take new samples.")
+                                .color(egui::Color32::YELLOW),
+                        );
+                        ui.add_space(8.0);
+                    }
+                    let avg_events: f64 = rated.iter().map(|s| s.events as f64).sum::<f64>()
+                        / rated.len() as f64;
+                    let avg_distance: f64 = rated.iter().map(|s| s.total_distance).sum::<f64>()
+                        / rated.len() as f64;
+                    let max_jitter: f64 = rated
                         .iter()
                         .map(|s| s.max_single)
                         .fold(0.0, f64::max);
@@ -251,12 +364,13 @@ impl JitterPanel {
                     let (max_reach, max_reach_mm) = self.max_reach();
                     let overall = self.overall();
                     let scale = overall.as_ref().map(|o| o.scale);
+                    let several_dpis = rated.iter().any(|s| Some(s.judged.scale) != scale);
 
                     ui.horizontal(|ui| {
                         ui.vertical(|ui| {
                             ui.label("Samples");
                             ui.label(
-                                egui::RichText::new(format!("{}", self.samples.len()))
+                                egui::RichText::new(format!("{}", rated.len()))
                                     .size(20.0)
                                     .strong(),
                             );
@@ -304,6 +418,9 @@ impl JitterPanel {
                             match &overall {
                                 Some(overall) if raw => {
                                     let color = match overall.kind.rank() {
+                                        _ if overall.kind.is_disturbance() => {
+                                            egui::Color32::YELLOW
+                                        }
                                         0 => egui::Color32::GREEN,
                                         1 | 2 => egui::Color32::YELLOW,
                                         _ => egui::Color32::RED,
@@ -330,14 +447,26 @@ impl JitterPanel {
                     }
                     if self.samples.len() > 1 {
                         ui.add_space(8.0);
-                        for (i, s) in self.samples.iter().enumerate() {
+                        for (i, (s, name)) in self.samples.iter().zip(&names).enumerate() {
+                            let whose = if several_mice {
+                                format!(", {name}")
+                            } else {
+                                String::new()
+                            };
+                            let at_dpi = match s.judged.scale {
+                                Scale::Dpi(dpi) => format!(" at {dpi:.0} DPI"),
+                                _ => String::new(),
+                            };
                             ui.label(format!(
-                                "Sample {}: {} - {} report(s), up to {:.1} {} from the start",
+                                "Sample {}{}: {} - {} report(s), up to {:.1} {} from the start{}{}",
                                 i + 1,
+                                whose,
                                 s.rating(),
                                 s.events,
                                 s.judged.reach,
-                                unit
+                                unit_of(s.raw),
+                                at_dpi,
+                                if self.is_rated(s) { "" } else { " (not counted)" }
                             ));
                         }
                     }
@@ -345,6 +474,9 @@ impl JitterPanel {
                     ui.label(
                         egui::RichText::new(match scale {
                             _ if !raw => "Screen points after OS acceleration; not comparable to sensor counts.".to_string(),
+                            Some(Scale::Dpi(dpi)) if several_dpis => format!(
+                                "Per 5 s sample. The samples were taken at different DPIs; the rating is from one at {dpi:.0} DPI. A healthy sensor that nobody touches reports little or nothing."
+                            ),
                             Some(Scale::Dpi(dpi)) => format!(
                                 "Per 5 s sample, at {:.0} DPI. A healthy sensor that nobody touches reports little or nothing.",
                                 dpi
@@ -396,7 +528,7 @@ impl JitterPanel {
         // mouse that stopped delivering raw input was not watched: a quiet
         // sample would read as a still sensor.
         if has_bridge != self.current_raw {
-            self.input_changed();
+            self.end_sample_for_input();
             return;
         }
         if has_bridge {
@@ -492,6 +624,10 @@ impl JitterPanel {
     }
 
     fn start_sample_at(&mut self, at: Instant, raw: bool) {
+        if !self.last_sampled.is(&self.mouse) {
+            self.last_sampled = self.mouse.clone();
+            self.set_aside_in_a_row = 0;
+        }
         self.is_sampling = true;
         self.sample_start = Some(at);
         self.current_deltas.clear();
@@ -503,33 +639,34 @@ impl JitterPanel {
         self.current_raw = raw;
     }
 
+    /// A sample on raw input that was started `ago`.
+    #[cfg(test)]
+    pub(crate) fn start_for_test(&mut self, ago: Duration) {
+        self.start_sample_at(Instant::now() - ago, true);
+    }
+
     fn finish_sample(&mut self) {
         self.is_sampling = false;
         self.sample_start = None;
         if self.lost_reports {
-            self.set_aside = Some("some of its movement was lost (the computer did not read the mouse in time and the system dropped reports)".to_string());
+            self.set_aside("some of its movement was lost (the computer did not read the mouse in time and the system dropped reports)".to_string());
             return;
         }
-        let judged = rest::judge(
-            &self.recording,
-            SAMPLE_SECS as usize,
-            Config::default().rest_spread_windows,
-            Scale::new(self.current_raw, self.dpi.known()),
-        );
+        let scale = Scale::new(self.current_raw, self.dpi.known());
+        let judged = judge(&self.recording, scale);
         if let Some(reason) = judged.set_aside() {
-            self.set_aside = Some(reason);
-            self.set_aside_total += 1;
+            self.set_aside(reason);
             self.set_aside_in_a_row += 1;
             return;
         }
         self.set_aside_in_a_row = 0;
 
-        // Calculate jitter metrics from raw deltas
-        let total_distance: f64 = self
+        // Calculate jitter metrics from raw deltas (`sum` of none is -0.0)
+        let total_distance = self
             .current_deltas
             .iter()
             .map(|(dx, dy)| (dx * dx + dy * dy).sqrt())
-            .sum();
+            .fold(0.0, |sum, length| sum + length);
 
         let max_single = self
             .current_deltas
@@ -538,6 +675,9 @@ impl JitterPanel {
             .fold(0.0, f64::max);
 
         self.samples.push(JitterSample {
+            mouse: self.mouse.clone(),
+            dpi: self.dpi.known(),
+            recording: std::mem::take(&mut self.recording),
             events: self.current_deltas.len(),
             total_distance,
             max_single,
@@ -547,20 +687,15 @@ impl JitterPanel {
     }
 
     pub fn export(&self) -> Option<JitterExport> {
-        if self.samples.is_empty() {
-            return None;
-        }
-        let avg_events =
-            self.samples.iter().map(|s| s.events as f64).sum::<f64>() / self.samples.len() as f64;
-        let avg_distance =
-            self.samples.iter().map(|s| s.total_distance).sum::<f64>() / self.samples.len() as f64;
-        let max_jitter = self
-            .samples
-            .iter()
-            .map(|s| s.max_single)
-            .fold(0.0, f64::max);
+        let names = measured_mouse::names(self.samples.iter().map(|s| &s.mouse));
+        let device = names.last()?.clone();
+        let rated = self.rated();
+        let count = rated.len() as f64;
+        let avg_events = rated.iter().map(|s| s.events as f64).sum::<f64>() / count;
+        let avg_distance = rated.iter().map(|s| s.total_distance).sum::<f64>() / count;
+        let max_jitter = rated.iter().map(|s| s.max_single).fold(0.0, f64::max);
 
-        let raw = self.samples.iter().all(|s| s.raw);
+        let raw = rated.iter().all(|s| s.raw);
         let (max_reach, max_reach_mm) = self.max_reach();
         let overall = self.overall()?;
         let dpi = match overall.scale {
@@ -574,9 +709,11 @@ impl JitterPanel {
         };
 
         Some(JitterExport {
+            device,
+            rated_sample_count: rated.len(),
             sample_count: self.samples.len(),
             avg_events,
-            distance_unit: if raw { "counts" } else { "points" }.to_string(),
+            distance_unit: unit_of(raw).to_string(),
             avg_distance_px: avg_distance,
             max_jitter_px: max_jitter,
             max_reach,
@@ -587,7 +724,15 @@ impl JitterPanel {
             samples: self
                 .samples
                 .iter()
-                .map(|s| JitterSampleExport {
+                .zip(names)
+                .map(|(s, device)| JitterSampleExport {
+                    device,
+                    in_rating: self.is_rated(s),
+                    distance_unit: unit_of(s.raw).to_string(),
+                    dpi: match s.judged.scale {
+                        Scale::Dpi(dpi) => Some(dpi),
+                        _ => None,
+                    },
                     events: s.events,
                     total_distance: s.total_distance,
                     max_single: s.max_single,
@@ -602,6 +747,7 @@ impl JitterPanel {
 
 #[cfg(test)]
 mod tests {
+    use super::super::measured_mouse::tests::mouse;
     use super::*;
     use crate::input_bridge::RawButton;
 
@@ -646,6 +792,7 @@ mod tests {
         run_sample(&mut p, &click_and_let_go(start), start);
         let e = p.export().unwrap();
         assert_eq!(e.avg_events, 0.0);
+        assert!(e.avg_distance_px.is_sign_positive(), "shown as -0.0");
         assert_eq!(e.rating, "Excellent");
         assert_eq!(e.distance_unit, "counts");
         assert!(!p.is_running());
@@ -686,6 +833,148 @@ mod tests {
         assert!(p.set_aside_text().unwrap().contains("movement was lost"));
         // Not the hand: it does not count towards the closing statement
         assert_eq!(p.set_aside_in_a_row, 0);
+    }
+
+    #[test]
+    fn every_sample_set_aside_is_counted_in_the_export() {
+        let start = Instant::now();
+        let mut p = JitterPanel::new();
+        run_sample(&mut p, &[], start);
+        // Reports were lost, then the mouse dropped out, then it was touched
+        let mut lost = at(start, 3_000, mv(1, 0));
+        lost.lost_before = true;
+        run_sample(&mut p, &[lost], start);
+        assert_eq!(p.export().unwrap().samples_set_aside, 1);
+        p.start_sample_at(start, true);
+        p.input_changed(&MeasuredMouse::system_pointer());
+        assert_eq!(p.export().unwrap().samples_set_aside, 2);
+        let press = RawInputKind::ButtonPress(RawButton::Left);
+        run_sample(&mut p, &[at(start, 3_000, press)], start);
+        let e = p.export().unwrap();
+        assert_eq!((e.sample_count, e.samples_set_aside), (1, 3));
+        // No sample in progress, none set aside
+        p.input_changed(&MeasuredMouse::system_pointer());
+        assert_eq!(p.export().unwrap().samples_set_aside, 3);
+    }
+
+    #[test]
+    fn the_rating_is_about_the_mouse_sampled_last() {
+        let start = Instant::now();
+        let creep: Vec<_> = (0..300u64)
+            .map(|i| at(start, 2_000 + 16 * i, mv(1, 0)))
+            .collect();
+        let (a, b) = (mouse("Mouse", "port 1"), mouse("Mouse", "port 2"));
+        let mut p = JitterPanel::new();
+        // One that drifts does not make the next one drift...
+        p.input_changed(&a);
+        run_sample(&mut p, &creep, start);
+        p.input_changed(&b);
+        run_sample(&mut p, &[], start);
+        let e = p.export().unwrap();
+        assert_eq!((e.rating.as_str(), e.rated_sample_count), ("Excellent", 1));
+        assert_eq!((e.max_reach, e.avg_events), (0.0, 0.0));
+        assert_eq!((e.sample_count, e.samples.len()), (2, 2));
+        assert_eq!(e.max_jitter_px, 0.0);
+        assert_eq!(e.device, "Mouse (046D:C077, USB) #2");
+        let first = &e.samples[0];
+        assert_eq!((first.rating.as_str(), first.in_rating), ("Drift", false));
+        assert_eq!(first.device, "Mouse (046D:C077, USB)");
+        assert!(e.samples[1].in_rating);
+        // ... and three good samples do not hide that the next one drifts
+        run_sample(&mut p, &[], start);
+        run_sample(&mut p, &[], start);
+        p.input_changed(&a);
+        run_sample(&mut p, &creep, start);
+        let e = p.export().unwrap();
+        assert_eq!((e.rating.as_str(), e.rated_sample_count), ("Drift", 2));
+        assert_eq!(e.device, "Mouse (046D:C077, USB)");
+
+        // "3 samples in a row" is said of one mouse
+        let press = RawInputKind::ButtonPress(RawButton::Left);
+        let touched = [at(start, 3_000, press)];
+        for _ in 0..3 {
+            run_sample(&mut p, &touched, start);
+        }
+        assert!(p.set_aside_text().unwrap().contains("3 samples in a row"));
+        p.input_changed(&b);
+        run_sample(&mut p, &touched, start);
+        assert!(p.set_aside_text().unwrap().contains("Take another one"));
+    }
+
+    #[test]
+    fn samples_are_judged_again_once_the_dpi_is_given() {
+        let start = Instant::now();
+        // Trembling 16 counts far: 0.03 mm at 16000 DPI
+        let trembling: Vec<_> = (0..40u64)
+            .map(|i| {
+                let (dx, dy) = [(8, 0), (-16, 0), (8, 0), (0, 8), (0, -8)][i as usize % 5];
+                at(start, 2_050 + 120 * i, mv(dx, dy))
+            })
+            .collect();
+        let (a, b) = (mouse("A", "1"), mouse("B", "2"));
+        let rating = |p: &JitterPanel| p.export().unwrap().rating;
+        let unknown = "Possible jitter - DPI not set";
+        let mut p = JitterPanel::new();
+        p.input_changed(&a);
+        run_sample(&mut p, &trembling, start);
+        assert_eq!(rating(&p), unknown);
+        p.set_dpi(known(16_000));
+        assert_eq!(rating(&p), "Good");
+        run_sample(&mut p, &trembling, start);
+        let e = p.export().unwrap();
+        assert_eq!((e.rating.as_str(), e.sample_count), ("Good", 2));
+        assert_eq!(e.dpi, Some(16_000.0));
+        assert!(e.max_reach_mm.is_some());
+        // The DPI of another mouse says nothing about them
+        p.input_changed(&b);
+        p.set_dpi(known(400));
+        assert_eq!(rating(&p), "Good");
+        // Cancelled before it was given: assumed again
+        p.input_changed(&a);
+        p.set_dpi(DpiSetting::default());
+        assert_eq!(rating(&p), unknown);
+        // Given: a later DPI, or none, is that of another stage
+        p.keep_dpi(known(16_000));
+        assert!(!p.dpi_changed());
+        for later in [known(800), DpiSetting::default()] {
+            p.keep_dpi(later);
+            assert_eq!(rating(&p), "Good");
+            assert!(p.dpi_changed());
+        }
+        // The furthest is the furthest in mm: 16 counts at 16000 DPI are
+        // less than 3 at 800
+        p.keep_dpi(known(800));
+        run_sample(&mut p, &[at(start, 3_000, mv(3, 0))], start);
+        let e = p.export().unwrap();
+        assert_eq!(e.max_reach, 3.0);
+        assert!((e.max_reach_mm.unwrap() - 0.095).abs() < 0.001);
+        let dpis: Vec<_> = e.samples.iter().map(|s| s.dpi).collect();
+        assert_eq!(dpis, [Some(16_000.0), Some(16_000.0), Some(800.0)]);
+    }
+
+    #[test]
+    fn a_sample_the_dpi_shows_to_be_the_hands_is_not_rated_good() {
+        // At 16000 DPI: the hand leaves late, 0.3 mm in the first second,
+        // and the sensor flickers by 8 counts, which is nothing there but
+        // trembling at the assumed 800 DPI
+        let start = Instant::now();
+        let mut events: Vec<_> = (0..20u64)
+            .map(|i| at(start, 2_050 + 40 * i, mv(10, 0)))
+            .collect();
+        events.extend((0..30u64).map(|i| {
+            let dx = if i % 2 == 0 { 8 } else { -8 };
+            at(start, 3_100 + 120 * i, mv(dx, 0))
+        }));
+        let mut p = JitterPanel::new();
+        run_sample(&mut p, &events, start);
+        assert_eq!(p.export().unwrap().sample_count, 1);
+        p.set_dpi(known(16_000));
+        assert_eq!(p.export().unwrap().rating, "Disturbed");
+        // The next one decides
+        run_sample(&mut p, &[], start);
+        let e = p.export().unwrap();
+        assert_eq!((e.rating.as_str(), e.rated_sample_count), ("Excellent", 1));
+        assert!(!e.samples[0].in_rating && e.samples[1].in_rating);
     }
 
     #[test]

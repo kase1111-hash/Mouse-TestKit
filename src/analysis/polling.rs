@@ -32,6 +32,11 @@ pub const MAX_POLL_INTERVAL_MS: f64 = 100.0;
 /// reports, and even at 125 Hz this is only 160 ms of fast movement.
 pub const MIN_FAST_INTERVALS: usize = 20;
 
+/// ... and how long (ms) they must last together. At 8 kHz twenty reports
+/// take 2.5 ms, and a computer that reads them 0.3 ms late in between makes
+/// any rate of them.
+const MIN_WINDOW_MS: f64 = 100.0;
+
 /// The slowest rate a USB mouse runs at is 125 Hz; this leaves room for
 /// timing error. Below it a mouse is on Bluetooth, where one report per
 /// 7.5-15 ms connection interval (67-133 Hz) is normal, or is a USB mouse
@@ -204,9 +209,13 @@ pub fn estimate_hz(intervals_ms: &[f64], min_samples: usize) -> Option<u32> {
 
 /// Reading of a window of motion reports `(time_ms, dx, dy)`, from its
 /// fast-movement intervals only (see [`read_rate`]), or `None` when the hand
-/// moved too slowly to show the rate.
+/// moved too slowly to show the rate, or fast for less than
+/// [`MIN_WINDOW_MS`].
 pub fn window_reading(reports: &[(f64, i32, i32)]) -> Option<Reading> {
     let (fast, all) = fast_intervals(reports);
+    if fast.iter().map(|i| i.ms).sum::<f64>() < MIN_WINDOW_MS {
+        return None;
+    }
     read_rate(&fast, &all, MIN_FAST_INTERVALS)
 }
 
@@ -237,6 +246,9 @@ pub struct Reading {
 /// Fewest counts in the typical fast report from which the delivered rate is
 /// taken. At one or two counts a poll a healthy mouse skips polls.
 pub const MIN_DELIVERED_COUNTS: f64 = 3.0;
+
+/// Said with a clean result when no reading had that many.
+pub const LOSS_NOT_CHECKED: &str = "The reports held too few counts to tell whether some get lost on the way. To check that too, raise the mouse's DPI to 1600 or more for the test, or move faster.";
 
 /// The delivered rate is given in place of the poll rate when the two are
 /// further apart than this share of the poll rate. A few reports resent on
@@ -269,8 +281,10 @@ pub fn delivered_differs(poll_hz: f64, delivered_hz: f64, shortfall: Shortfall) 
 pub enum Shortfall {
     /// The mouse makes its reports on its own, slower clock: some polls find
     /// none, and every report carries one of the mouse's periods whether it
-    /// waited one poll or two. `port_hz` is the rate it is asked at.
-    OwnPace { port_hz: f64 },
+    /// waited one poll or two. `port_hz` is the rate it is asked at, `None`
+    /// when the time stamps are too uneven to show it. The user is told that
+    /// this is no fault, so it is only named when nothing speaks against it.
+    OwnPace { port_hz: Option<f64> },
     /// Reports are lost or held up: the one after a longer interval carries
     /// the movement of the polls that brought nothing. `port_hz` as above.
     Loss { port_hz: f64 },
@@ -287,7 +301,8 @@ impl Shortfall {
     /// The rate (Hz) the mouse is asked at, where the reports show it.
     pub fn port_hz(self) -> Option<f64> {
         match self {
-            Shortfall::OwnPace { port_hz } | Shortfall::Loss { port_hz } => Some(port_hz),
+            Shortfall::OwnPace { port_hz } => port_hz,
+            Shortfall::Loss { port_hz } => Some(port_hz),
             Shortfall::Unclear => None,
         }
     }
@@ -302,6 +317,11 @@ impl Shortfall {
 /// Two intervals at least this far apart in length show whether the counts
 /// follow the interval.
 const UNEVEN_INTERVALS: f64 = 1.5;
+
+/// A mouse with a clock of its own leaves two polls between reports, and a
+/// computer that reads them late makes it seem a little longer. Longer than
+/// this many polls, nothing came.
+const LONGEST_CLOCK_POLLS: f64 = 3.5;
 
 /// Fewest such pairs [`shortfall`] is judged on.
 const MIN_UNEVEN_PAIRS: usize = 8;
@@ -408,6 +428,33 @@ fn port_rate(hz: f64, delivered_hz: f64) -> f64 {
         .unwrap_or(hz)
 }
 
+/// The shortest interval (ms) between Bluetooth connection events.
+const SHORTEST_CONNECTION_MS: f64 = 7.5;
+
+/// Whether something can ask a mouse for reports at `hz`: a USB port, or a
+/// Bluetooth connection.
+fn can_be_asked_at(hz: f64) -> bool {
+    let bluetooth = hz <= 1000.0 / SHORTEST_CONNECTION_MS * (1.0 + MAX_ABOVE_NOMINAL);
+    bluetooth || usb_nominal_rate(hz).is_some()
+}
+
+/// Whether the median of `period_ms` is two polls long, because about half
+/// the reports are missing at random. A good many intervals are then half as
+/// long, and next to none lie in between, as they do with late time stamps.
+/// A clock of the mouse's own at half the port's rate that wobbles across a
+/// poll does the same, but only lost reports leave three polls in a row
+/// empty, one time in eight.
+fn median_is_two_polls(intervals: &[FastInterval], period_ms: f64) -> bool {
+    let count = |from: f64, to: f64| {
+        let within = |i: &&FastInterval| (from * period_ms..to * period_ms).contains(&i.ms);
+        intervals.iter().filter(within).count()
+    };
+    let half = count(0.4, 0.6);
+    half * 10 >= intervals.len()
+        && count(0.6, 0.85) * 4 <= half
+        && count(LONGEST_CLOCK_POLLS / 2.0, f64::MAX) * 20 >= intervals.len()
+}
+
 /// Tell a mouse at its own pace from a link that loses reports, from
 /// intervals of fast movement (per delivery when batched, see
 /// [`per_delivery`]) and their median.
@@ -418,11 +465,13 @@ fn port_rate(hz: f64, delivered_hz: f64) -> f64 {
 /// none ready. As an exponent (counts ~ interval^x) that is 1 and 0. At
 /// 8 kHz, with a few sensor frames to a poll, late reports still give 0.4
 /// and up. A link that loses the movement too also gives 0, but it loses
-/// reports at random, two in a row now and then; a clock never does.
+/// reports at random, two in a row now and then; a clock never does. Nor
+/// does a clock leave the long gaps of a link that drops out: those are few,
+/// but take up much of the time.
 fn shortfall(intervals: &[FastInterval], period_ms: f64) -> Shortfall {
     let n = intervals.len().max(1) as f64;
     let mean = intervals.iter().map(|i| i.ms).sum::<f64>() / n;
-    if (mean / period_ms - 1.0).abs() < NO_SHORTFALL {
+    if (mean / period_ms - 1.0).abs() < NO_SHORTFALL && !median_is_two_polls(intervals, period_ms) {
         return Shortfall::Unclear;
     }
     let Some(exponent) = counts_follow_interval(intervals) else {
@@ -463,8 +512,10 @@ fn shortfall(intervals: &[FastInterval], period_ms: f64) -> Shortfall {
     // a steady clock looks like that too
     let off_poll = |ms: f64| (ms / poll - (ms / poll).round()).abs() > 0.25;
     let blurred = share(&off_poll) > MAX_OFF_POLL;
+    // So does one at about half the port's rate that wobbles across a poll
+    let half_rate = period_ms > 1.5 * poll;
     let missing = || missing_share(intervals).is_none_or(|share| share >= MIN_MISSING);
-    if (held_back || long > 0.7 * at_random) && (!blurred || missing()) {
+    if (held_back || long > 0.7 * at_random) && (!(blurred || half_rate) || missing()) {
         return Shortfall::Loss {
             port_hz: port_rate(1000.0 / poll, 1000.0 / mean),
         };
@@ -472,13 +523,39 @@ fn shortfall(intervals: &[FastInterval], period_ms: f64) -> Shortfall {
     if held_back || long > 0.35 * at_random || together > MIN_TOGETHER {
         return Shortfall::Unclear;
     }
+    // Without the long gaps, is there still a shortfall?
+    let (ordinary, gaps): (Vec<f64>, Vec<f64>) = intervals
+        .iter()
+        .map(|i| i.ms)
+        .partition(|&ms| ms <= LONGEST_CLOCK_POLLS * poll);
+    let usual = ordinary.iter().sum::<f64>() / ordinary.len().max(1) as f64;
+    if gaps.iter().sum::<f64>() > NO_SHORTFALL * mean * n
+        || (usual / period_ms - 1.0).abs() < NO_SHORTFALL
+    {
+        return Shortfall::Unclear;
+    }
     // Its intervals are k or k + 1 polls long: the difference is one poll
     let (mut upper, mut lower): (Vec<f64>, Vec<f64>) =
-        intervals.iter().map(|i| i.ms).partition(|&ms| ms > mean);
-    match (median_in_place(&mut upper), median_in_place(&mut lower)) {
-        (Some(upper), Some(lower)) if upper > lower => Shortfall::OwnPace {
-            port_hz: 1000.0 / (upper - lower),
-        },
+        ordinary.into_iter().partition(|&ms| ms > usual);
+    let port_hz = match (median_in_place(&mut upper), median_in_place(&mut lower)) {
+        (Some(upper), Some(lower)) => port_rate(1000.0 / (upper - lower), 1000.0 / mean),
+        _ => return Shortfall::Unclear,
+    };
+    let off_port = |ms: f64| {
+        let polls = ms * port_hz / 1000.0;
+        (polls - polls.round()).abs() > 0.25
+    };
+    let possible = port_hz * mean >= 1000.0 && can_be_asked_at(port_hz);
+    if possible && share(&off_port) <= MAX_OFF_POLL {
+        return Shortfall::OwnPace {
+            port_hz: Some(port_hz),
+        };
+    }
+    // Read so late that the port's rate does not show, a steady clock still
+    // does. Under that rate it matters what kind of mouse it is
+    let healthy = 1000.0 / mean >= f64::from(USB_MIN_POLLING_HZ);
+    match missing_share(intervals) {
+        Some(share) if healthy && share < MIN_MISSING => Shortfall::OwnPace { port_hz: None },
         _ => Shortfall::Unclear,
     }
 }
@@ -515,6 +592,19 @@ pub fn per_delivery(intervals: &[FastInterval]) -> Vec<FastInterval> {
 /// 4000 Hz.
 const MIN_ALL_TO_FAST: f64 = 0.75;
 
+/// The average interval (ms) of [`MANY_REPORTS`] reports in a row in the
+/// typical stretch of `all_ms`: no shorter than a poll, however unevenly the
+/// computer reads them.
+fn sustained_ms(all_ms: &[f64]) -> Option<f64> {
+    let reports = MANY_REPORTS.min(all_ms.len()).max(1);
+    let mut sums: Vec<f64> = all_ms
+        .windows(reports)
+        .step_by(FEW_REPORTS)
+        .map(|w| w.iter().sum())
+        .collect();
+    Some(median_in_place(&mut sums)? / reports as f64)
+}
+
 /// Whether reports arrive in clumps, too few so far to tell whether those
 /// are the deliveries of a Bluetooth mouse: most of the time passes in a
 /// handful of long intervals while the median is a gap inside a clump, which
@@ -530,17 +620,24 @@ fn undecided_clumps(intervals_ms: &[f64]) -> bool {
         && 2.0 * long.iter().sum::<f64>() > intervals_ms.iter().sum::<f64>()
 }
 
+/// Whether most of the time passes in intervals longer than
+/// [`BATCH_GAP_MS`]. A Bluetooth mouse spends its time between deliveries.
+/// One polled at 1 kHz or more spends it in the short intervals, and its few
+/// long ones are late reports, not deliveries.
+fn waits_for_deliveries(intervals_ms: impl Iterator<Item = f64>) -> bool {
+    let (mut waiting, mut all) = (0.0, 0.0);
+    for ms in intervals_ms {
+        all += ms;
+        waiting += if ms > BATCH_GAP_MS { ms } else { 0.0 };
+    }
+    2.0 * waiting >= all
+}
+
 /// The intervals without the reports a Bluetooth mouse made during an
 /// outage: they arrive back to back right after it, more than one delivery
 /// can hold, and say nothing about how steadily reports arrive.
 pub fn without_catch_up(intervals: &[FastInterval]) -> Vec<FastInterval> {
-    // A Bluetooth mouse spends its time between deliveries. One polled at
-    // 1 kHz or more spends it in the short intervals, and its few long ones
-    // are late reports, not deliveries.
-    let time = |keep: &dyn Fn(f64) -> bool| -> f64 {
-        intervals.iter().map(|i| i.ms).filter(|&ms| keep(ms)).sum()
-    };
-    if 2.0 * time(&|ms| ms > BATCH_GAP_MS) < time(&|_| true) {
+    if !waits_for_deliveries(intervals.iter().map(|i| i.ms)) {
         return intervals.to_vec();
     }
     let mut periods: Vec<f64> = per_delivery(intervals).iter().map(|i| i.ms).collect();
@@ -572,16 +669,18 @@ const MIN_TOGETHER: f64 = 0.05;
 /// Whether every report of a USB mouse arrives, but the computer hands them
 /// over (or gets round to stamping them) in uneven groups. The typical
 /// interval then falls inside a group, or between two, and only the average
-/// is the poll period: it fits a USB rate, which the typical one does not.
-/// The counts of each report are those of one poll all the same; where they
-/// grow with the interval, reports are missing instead. So they are when
-/// half of an 8 kHz mouse's arrive, 4000 a second, unless the typical
-/// interval is no poll at all.
-fn stamped_together(timed: &[FastInterval], period_ms: f64, mean_hz: f64) -> bool {
+/// is the poll period: it fits a USB rate, which the typical one does not,
+/// or is the pace of a mouse with a clock of its own, when `full` reports
+/// show that none is missing. The counts of each report are those of one
+/// poll all the same; where they grow with the interval, reports are missing
+/// instead. So they are when half of an 8 kHz mouse's arrive, 4000 a second,
+/// unless the typical interval is no poll at all.
+fn stamped_together(timed: &[FastInterval], period_ms: f64, mean_hz: f64, full: bool) -> bool {
     let limit = SHORTEST_POLL_MS.min(400.0 / mean_hz);
     let together = timed.iter().filter(|i| i.ms < limit).count();
     let half_missing = || missing_share(timed).is_some_and(|share| HALF_MISSING.contains(&share));
-    usb_nominal_rate(mean_hz).is_some()
+    let own_pace = || full && period_ms < SHORTEST_POLL_MS && none_missing(timed, false);
+    (usb_nominal_rate(mean_hz).is_some() || own_pace())
         && together as f64 > MIN_TOGETHER * timed.len() as f64
         && counts_follow_interval(timed).is_none_or(|power| power <= HELD_BACK_EXPONENT)
         && (period_ms < SHORTEST_POLL_MS || !half_missing())
@@ -591,7 +690,8 @@ fn stamped_together(timed: &[FastInterval], period_ms: f64, mean_hz: f64) -> boo
 /// the intervals (ms) between all motion reports of the same stretch, both
 /// in arrival order. `None` when there are fewer than `min_intervals`, or
 /// they do not show the poll period (yet): the hand moved too slowly (see
-/// [`MIN_ALL_TO_FAST`]), or too few deliveries have been seen.
+/// [`MIN_ALL_TO_FAST`]), too few deliveries have been seen, or the time
+/// stamps are too uneven to name a rate that a mouse can have.
 pub fn read_rate(fast: &[FastInterval], all_ms: &[f64], min_intervals: usize) -> Option<Reading> {
     let fast = without_catch_up(fast);
     if fast.len() < min_intervals.max(1) {
@@ -621,10 +721,18 @@ pub fn read_rate(fast: &[FastInterval], all_ms: &[f64], min_intervals: usize) ->
     }
     let typical = median_in_place(&mut timed.iter().map(|i| i.size).collect::<Vec<_>>())?;
     let mean_hz = timed.len() as f64 * 1000.0 / timed.iter().map(|i| i.ms).sum::<f64>();
-    let delivered_hz = (typical >= MIN_DELIVERED_COUNTS).then_some(mean_hz);
+    let full = typical >= MIN_DELIVERED_COUNTS;
+    let delivered_hz = full.then_some(mean_hz);
+    let sustained = sustained_ms(&all);
     let too_slow = median_in_place(&mut all).is_some_and(|all| all < MIN_ALL_TO_FAST * period_ms);
-    let misread = too_slow || usb_nominal_rate(mean_hz) != usb_nominal_rate(1000.0 / period_ms);
-    if batching.is_none() && misread && stamped_together(&timed, period_ms, mean_hz) {
+    let misread = too_slow
+        || period_ms < SHORTEST_POLL_MS
+        || usb_nominal_rate(mean_hz) != usb_nominal_rate(1000.0 / period_ms);
+    if batching.is_none() && misread && stamped_together(&timed, period_ms, mean_hz, full) {
+        // Too slow here as well, which the single intervals do not show
+        if sustained.is_some_and(|all| all * mean_hz < MIN_ALL_TO_FAST * 1000.0) {
+            return None;
+        }
         return Some(Reading {
             period_ms: 1000.0 / mean_hz,
             batching,
@@ -634,16 +742,48 @@ pub fn read_rate(fast: &[FastInterval], all_ms: &[f64], min_intervals: usize) ->
             in_groups: 1000.0 / mean_hz < MIN_EVENT_PERIOD_MS,
         });
     }
-    if too_slow {
+    let shortfall = shortfall(&timed, period_ms);
+    // Over 1 kHz a mouse can only be asked at a USB rate. With few counts in
+    // a report nothing else tells what the rate is.
+    let hz = 1000.0 / period_ms;
+    let no_usb_rate = hz > 1000.0 * (1.0 + MAX_ABOVE_NOMINAL)
+        && usb_nominal_rate(hz).is_none()
+        && shortfall == Shortfall::Unclear;
+    if too_slow
+        || (batching.is_none()
+            && (period_ms < SHORTEST_POLL_MS || no_usb_rate && delivered_hz.is_none()))
+    {
         return None;
     }
     Some(Reading {
         period_ms,
         batching,
         delivered_hz,
-        shortfall: shortfall(&timed, period_ms),
+        shortfall,
         in_groups: false,
     })
+}
+
+/// Whether next to no report is missing from intervals of fast movement
+/// (see [`missing_share`]), however uneven they are: then the reports are
+/// only passed on late, which is the computer's doing.
+pub fn none_missing(intervals: &[FastInterval], batched: bool) -> bool {
+    let share = if batched {
+        missing_share(&per_delivery(intervals))
+    } else {
+        missing_share(intervals)
+    };
+    share.is_some_and(|share| share < MIN_MISSING)
+}
+
+/// The share of the readings that has to show the mouse's own pace before
+/// a run is said to be at it.
+const OWN_PACE_AGREES: f64 = 0.8;
+
+/// The middle one of `values`: one of them, never the average of two.
+fn middle(mut values: Vec<f64>) -> Option<f64> {
+    values.sort_by(f64::total_cmp);
+    values.get(values.len() / 2).copied()
 }
 
 /// The readings of one run of a monitor that has to say how many reports
@@ -676,7 +816,8 @@ impl DeliveredStats {
             .filter(|&d| delivered_differs(poll_hz, d, self.shortfall()))
     }
 
-    /// What most of the readings that show a cause agree on.
+    /// What most of the readings that show a cause agree on. That the pace
+    /// is the mouse's own, and no fault, takes next to all of them.
     pub fn shortfall(&self) -> Shortfall {
         let (mut own, mut loss) = (Vec::new(), Vec::new());
         for cause in &self.causes {
@@ -686,15 +827,24 @@ impl DeliveredStats {
                 Shortfall::Unclear => {}
             }
         }
-        if (own.len() + loss.len()) * 2 < self.causes.len() {
+        let all = self.causes.len();
+        if own.len() > loss.len() {
+            if own.len() as f64 >= OWN_PACE_AGREES * all as f64 {
+                let ports: Vec<f64> = own.iter().copied().flatten().collect();
+                let agree = |hz: f64| {
+                    let near = |port: &&f64| (**port / hz - 1.0).abs() < MAX_ABOVE_NOMINAL;
+                    let near = ports.iter().filter(near).count() as f64;
+                    near >= OWN_PACE_AGREES * own.len() as f64
+                };
+                let port_hz = middle(ports.clone()).filter(|&hz| agree(hz));
+                return Shortfall::OwnPace { port_hz };
+            }
             return Shortfall::Unclear;
         }
-        let cause = if own.len() > loss.len() {
-            median_in_place(&mut own).map(|port_hz| Shortfall::OwnPace { port_hz })
-        } else {
-            median_in_place(&mut loss).map(|port_hz| Shortfall::Loss { port_hz })
-        };
-        cause.unwrap_or(Shortfall::Unclear)
+        if loss.len() * 2 < all {
+            return Shortfall::Unclear;
+        }
+        middle(loss).map_or(Shortfall::Unclear, |port_hz| Shortfall::Loss { port_hz })
     }
 }
 
@@ -719,14 +869,19 @@ pub fn delivered_note(
         |port: Option<u32>| f64::from(port.map_or(CHOPPY_POLLING_HZ, |_| USB_MIN_POLLING_HZ));
     Some(match shortfall {
         Shortfall::OwnPace { port_hz } => format!(
-            "About {:.0} {} a second arrive, steadily, while the computer asks {} times a second. The mouse sets this pace itself{}",
+            "About {:.0} {} a second arrive, steadily{}. The mouse sets this pace itself{}",
             delivered_hz,
             what,
-            named(port_hz),
-            match usb(port_hz) {
-                _ if delivered_hz.round() < slow(usb(port_hz)) => ", and it is slow: charge the mouse and check the polling rate in its software.",
-                Some(_) => "; it is not a fault. If it is sold as faster, check the rate in its software.",
-                None => "; it is not a fault.",
+            port_hz.map_or(String::new(), |hz| format!(
+                ", while the computer asks {} times a second",
+                named(hz)
+            )),
+            if delivered_hz.round() < slow(port_hz.and_then(usb)) {
+                ", and it is slow: charge the mouse and check the polling rate in its software."
+            } else if port_hz.is_some_and(|hz| usb(hz).is_none()) {
+                "; it is not a fault."
+            } else {
+                "; it is not a fault. If it is sold as faster, check the rate in its software."
             }
         ),
         Shortfall::Loss { port_hz } => format!(
@@ -771,10 +926,19 @@ pub fn loss_advice(port_hz: f64, batched: bool) -> &'static str {
     }
 }
 
-/// What to tell the user about a measured poll rate (Hz): why fewer reports
-/// arrive, why no USB rate fits, or what to do if the mouse should be
-/// faster. `batched`: the rates are deliveries of a Bluetooth mouse.
-pub fn rate_notes(poll_hz: f64, delivered: &DeliveredStats, batched: bool) -> Vec<String> {
+/// What to tell the user about a measured poll rate (Hz): that it changed,
+/// why fewer reports arrive, why no USB rate fits, or what to do if the mouse
+/// should be faster. `batched`: the rates are deliveries of a Bluetooth mouse.
+pub fn rate_notes(
+    poll_hz: f64,
+    delivered: &DeliveredStats,
+    batched: bool,
+    change: Option<RateChange>,
+) -> Vec<String> {
+    // The average of two rates is neither
+    if let Some(change) = change {
+        return vec![change.text()];
+    }
     let apart = delivered.apart_from(poll_hz);
     let arriving = apart.unwrap_or(poll_hz);
     let shortfall = delivered.shortfall();
@@ -789,6 +953,167 @@ pub fn rate_notes(poll_hz: f64, delivered: &DeliveredStats, batched: bool) -> Ve
         notes.extend(no_usb_rate_note(arriving).or_else(hint).map(str::to_string));
     }
     notes
+}
+
+/// Fast movement (ms) and fewest intervals in a stretch of [`RateWatch`]. The
+/// rate has to hold for one or two of these to be seen.
+const STRETCH_MS: f64 = 400.0;
+
+/// The rate changed when two that held differ by this factor. USB rates are
+/// a factor of two apart.
+pub const RATE_CHANGED: f64 = 1.5;
+
+/// A stretch at one rate has no more long gaps than this share.
+const MAX_STUTTERS: f64 = 0.05;
+/// In a stretch at one rate, the average interval, long gaps left out, is
+/// within this share of the typical one...
+const STEADY_MEAN: f64 = 0.1;
+
+/// ... and this share of the intervals are within a quarter of it, or none
+/// are missing (see [`none_missing`]). With half the reports lost at random
+/// only a quarter are two polls long.
+const STEADY_SHARE: f64 = 0.7;
+
+/// The report rate was one for a while and clearly another for a while.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RateChange {
+    pub slow_hz: f64,
+    pub fast_hz: f64,
+}
+
+impl RateChange {
+    /// The two rates as people know them, the lower one first.
+    pub fn rates(&self) -> [u32; 2] {
+        [self.slow_hz, self.fast_hz].map(|hz| usb_nominal_rate(hz).unwrap_or(hz.round() as u32))
+    }
+
+    /// What every test says about it.
+    pub fn text(&self) -> String {
+        let [slow, fast] = self.rates();
+        let how = if slow < CHOPPY_POLLING_HZ {
+            "in visible steps"
+        } else {
+            "less smoothly"
+        };
+        format!(
+            "The report rate changed between {} and {} Hz while you moved; at the lower rate the pointer moves {}. Usual causes are power saving, a low battery, a weak wireless link, or mouse software that switches the rate. Charge the mouse, keep its receiver close, turn off power saving and automatic switching in its software, and test again.",
+            slow, fast, how
+        )
+    }
+}
+
+/// A stretch of fast movement that [`RateWatch`] has read: the interval (ms)
+/// of its reports, if it was one all along.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Stretch {
+    pub period_ms: Option<f64>,
+    pub intervals: usize,
+}
+
+/// Watches whether the report rate changes during a run, as when a mouse
+/// saves power for a while. One typical interval for the whole run would hide
+/// it, or call every report at the lower rate late.
+///
+/// Fast movement is read in stretches of [`STRETCH_MS`]. The rate changed
+/// when two rates [`RATE_CHANGED`] apart each held for two of them. A slow or
+/// turning hand and lost reports do not hold a lower rate: their intervals
+/// are uneven, or their reports hold next to nothing.
+#[derive(Debug, Clone, Default)]
+pub struct RateWatch {
+    /// The last motion report: (time in ms, dx, dy).
+    last: Option<(f64, i32, i32)>,
+    follows: bool,
+    stretch: Vec<FastInterval>,
+    stretch_ms: f64,
+    /// The two longest and the two shortest periods (ms) that held.
+    longest: Vec<f64>,
+    shortest: Vec<f64>,
+}
+
+impl RateWatch {
+    /// Feed one motion report. Reports must arrive in time order.
+    pub fn report(&mut self, t_ms: f64, dx: i32, dy: i32) {
+        if dx == 0 && dy == 0 {
+            return;
+        }
+        let next = (t_ms, dx, dy);
+        let pair = self.last.replace(next).map(|last| [last, next]);
+        let follows = std::mem::take(&mut self.follows);
+        let fast = pair.and_then(|pair| fast_intervals(&pair).0.first().copied());
+        if let Some(interval) = fast {
+            self.follows = true;
+            self.interval(FastInterval {
+                follows,
+                ..interval
+            });
+        }
+    }
+
+    /// Reports were lost before the next one: nothing is timed across.
+    pub fn break_continuity(&mut self) {
+        self.last = None;
+        self.follows = false;
+    }
+
+    /// Feed one interval of fast movement, instead of the reports. Returns
+    /// the stretch when it ends one.
+    pub fn interval(&mut self, interval: FastInterval) -> Option<Stretch> {
+        self.stretch.push(interval);
+        self.stretch_ms += interval.ms;
+        if self.stretch_ms < STRETCH_MS || self.stretch.len() < MIN_FAST_INTERVALS {
+            return None;
+        }
+        let stretch = std::mem::take(&mut self.stretch);
+        self.stretch_ms = 0.0;
+        let held = held_period(&stretch);
+        if let Some((period_ms, full)) = held {
+            self.shortest.push(period_ms);
+            self.shortest.sort_by(f64::total_cmp);
+            self.shortest.truncate(2);
+            // Reports of one or two counts leave out polls by themselves
+            if full {
+                self.longest.push(period_ms);
+                self.longest.sort_by(|a, b| b.total_cmp(a));
+                self.longest.truncate(2);
+            }
+        }
+        Some(Stretch {
+            period_ms: held.map(|(period_ms, _)| period_ms),
+            intervals: stretch.len(),
+        })
+    }
+
+    /// Whether the rate changed so far.
+    pub fn change(&self) -> Option<RateChange> {
+        let (&slow, &fast) = (self.longest.get(1)?, self.shortest.get(1)?);
+        (slow >= RATE_CHANGED * fast).then_some(RateChange {
+            slow_hz: 1000.0 / slow,
+            fast_hz: 1000.0 / fast,
+        })
+    }
+}
+
+/// The interval (ms) at which the reports of a stretch came, if it was the
+/// same all along, and whether they hold enough counts to be sure that none
+/// was left out for want of movement.
+fn held_period(stretch: &[FastInterval]) -> Option<(f64, bool)> {
+    let reading = read_rate(stretch, &[], MIN_FAST_INTERVALS)?;
+    let n = stretch.len() as f64;
+    let period_ms = reading.period_ms;
+    // A stutter does not make it another rate. Many long gaps are no
+    // stutters: the reports come in groups
+    let mut ms: Vec<f64> = stretch.iter().map(|i| i.ms).collect();
+    ms.retain(|&ms| ms <= LONGEST_CLOCK_POLLS * period_ms);
+    if (ms.len() as f64) < (1.0 - MAX_STUTTERS) * n {
+        return None;
+    }
+    let mean = ms.iter().sum::<f64>() / ms.len() as f64;
+    let near = |i: &&FastInterval| (i.ms - period_ms).abs() <= 0.25 * period_ms;
+    let even = || stretch.iter().filter(near).count() as f64 >= STEADY_SHARE * n;
+    let held = reading.batching.is_none()
+        && (mean / period_ms - 1.0).abs() <= STEADY_MEAN
+        && (even() || none_missing(stretch, false));
+    held.then_some((period_ms, reading.delivered_hz.is_some()))
 }
 
 /// Reports that reach the computer this close together (ms) arrived in one
@@ -928,7 +1253,10 @@ pub fn batched_delivery(intervals_ms: &[f64]) -> Option<Batching> {
     }
     let within = intervals_ms.iter().filter(|&&i| i <= BATCH_GAP_MS).count();
     let between = intervals_ms.len() - within;
-    if between == 0 || (within as f64) < MIN_BATCHED_SHARE * intervals_ms.len() as f64 {
+    if between == 0
+        || (within as f64) < MIN_BATCHED_SHARE * intervals_ms.len() as f64
+        || !waits_for_deliveries(intervals_ms.iter().copied())
+    {
         return None;
     }
     let deliveries = deliveries(intervals_ms);
@@ -1381,7 +1709,10 @@ mod tests {
                 let r = window_reading(&polled(port, false, own)).expect("rate");
                 let delivered = r.delivered_apart().expect("apart from the poll rate");
                 assert!((delivered / (port * share) - 1.0).abs() < 0.02, "{:?}", r);
-                let Shortfall::OwnPace { port_hz } = r.shortfall else {
+                let Shortfall::OwnPace {
+                    port_hz: Some(port_hz),
+                } = r.shortfall
+                else {
                     panic!("{} {}: {:?}", port, share, r);
                 };
                 assert!((port_hz / port - 1.0).abs() < 0.05, "{:?}", r);
@@ -1410,6 +1741,162 @@ mod tests {
                 assert!(matches!(r.shortfall, Shortfall::Loss { .. }), "{:?}", r);
             }
         }
+    }
+
+    #[test]
+    fn test_own_pace_is_seen_through_late_stamps() {
+        // 440 reports a second on a 500 Hz port, read 0.25 ms late on
+        // average: single intervals no longer show the port's rate
+        let own = |poll: usize| (poll * 88) / 100 != ((poll + 1) * 88) / 100;
+        for seed in 1..=8 {
+            let mut rng = Lcg(seed);
+            let mut reports = polled(500.0, false, own);
+            for r in &mut reports {
+                r.0 += -0.25 * (1.0 - rng.unit()).ln();
+            }
+            let r = window_reading(&reports).expect("rate");
+            assert!(
+                matches!(r.shortfall, Shortfall::OwnPace { .. }),
+                "{} {:?}",
+                seed,
+                r
+            );
+        }
+    }
+
+    #[test]
+    fn test_long_gaps_are_no_pace_of_the_mouse() {
+        // 50 ms in every 250 without a report, the movement lost with them
+        for port in [500.0, 1000.0, 4000.0] {
+            let up = |poll: usize| (poll as f64 / port) % 0.25 >= 0.05;
+            let r = window_reading(&polled(port, false, up)).expect("rate");
+            assert_eq!(r.shortfall, Shortfall::Unclear, "{:?}", r);
+        }
+    }
+
+    #[test]
+    fn test_half_lost_at_random_is_a_loss() {
+        // The median is two polls, and so is the average
+        for port in [500.0, 1000.0] {
+            let mut rng = Lcg(4);
+            let r = window_reading(&polled(port, true, |_| rng.unit() < 0.48)).expect("rate");
+            let Shortfall::Loss { port_hz } = r.shortfall else {
+                panic!("{}: {:?}", port, r);
+            };
+            assert!((port_hz / port - 1.0).abs() < 0.05, "{:?}", r);
+        }
+        // Every second one missing looks like half the rate, which it is
+        let r = window_reading(&polled(1000.0, true, |k| k % 2 == 0)).expect("rate");
+        assert_eq!((r.poll_hz(), r.shortfall), (500, Shortfall::Unclear));
+    }
+
+    #[test]
+    fn test_a_wobbling_clock_at_half_the_rate_loses_nothing() {
+        // Each report is made just before a poll or just after it, and
+        // waits for the next: intervals of one, two and three polls
+        for port in [250.0, 1000.0, 2000.0, 8000.0] {
+            let mut rng = Lcg(6);
+            let mut late = false;
+            let own = |poll: usize| {
+                if poll.is_multiple_of(2) {
+                    late = rng.unit() < 0.5;
+                }
+                (poll % 2 == 1) == late
+            };
+            let r = window_reading(&polled(port, false, own)).expect("rate");
+            assert_eq!(f64::from(r.poll_hz()), port / 2.0, "{:?}", r);
+            assert_eq!(r.shortfall, Shortfall::Unclear, "{}: {:?}", port, r);
+        }
+    }
+
+    #[test]
+    fn test_a_reading_takes_a_tenth_of_a_second_and_a_possible_rate() {
+        let at = |us: &[u64]| {
+            let mut t = 0;
+            let stamp = |us: &u64| {
+                t += us;
+                (t as f64 / 1000.0, 5, 3)
+            };
+            us.iter().map(stamp).collect::<Vec<_>>()
+        };
+        // 8 kHz for 80 ms, then for longer
+        assert_eq!(window_reading(&at(&[125; 640])), None);
+        assert_eq!(window_hz(&at(&[125; 1000])), Some(8000));
+        // Read in heaps, one report 4 us after the other, for a time that
+        // fits no rate: neither 250000 Hz nor the average is one
+        let heaps: Vec<u64> = (0..600).map(|i| if i % 4 == 0 { 850 } else { 4 }).collect();
+        assert_eq!(window_reading(&at(&heaps)), None);
+        // Now and then a long gap in a fast stream is no delivery
+        let gaps: Vec<u64> = (0..3000)
+            .map(|i| match i {
+                900 | 1800 | 2700 => 2000,
+                _ if i % 8 < 3 => 310,
+                _ => 4,
+            })
+            .collect();
+        let ms: Vec<f64> = gaps.iter().map(|&us| us as f64 / 1000.0).collect();
+        assert_eq!(batched_delivery(&ms), None);
+    }
+
+    /// Reports 5 counts long, `hz` of them a second for so many seconds each.
+    fn at_rates(rates: &[(f64, f64)]) -> Vec<(f64, i32, i32)> {
+        let mut t = 0.0;
+        let mut out = vec![(0.0, 5, 0)];
+        for &(hz, secs) in rates {
+            for _ in 0..(hz * secs).round() as usize {
+                t += 1000.0 / hz;
+                out.push((t, 5, 0));
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn test_rate_watch() {
+        let change = |reports: &[(f64, i32, i32)]| {
+            let mut watch = RateWatch::default();
+            for &(t, dx, dy) in reports {
+                watch.report(t, dx, dy);
+            }
+            watch.change()
+        };
+        assert_eq!(change(&at_rates(&[(1000.0, 10.0)])), None);
+        for (first, second) in [(1000.0, 125.0), (125.0, 1000.0), (4000.0, 2000.0)] {
+            let c = change(&at_rates(&[(first, 1.5), (second, 1.5)])).expect("told");
+            let slow = f64::min(first, second) as u32;
+            let fast = f64::max(first, second) as u32;
+            assert_eq!(c.rates(), [slow, fast]);
+            assert!(c.text().contains(&format!("{} and {} Hz", slow, fast)));
+            assert!(c.text().contains("less smoothly"));
+        }
+        // Slower than a screen shows frames
+        let c = change(&at_rates(&[(1000.0, 3.0), (40.0, 3.0)])).expect("told");
+        assert!(c.text().contains("in visible steps"), "{}", c.text());
+        // Too short to be sure of, or too close
+        assert_eq!(change(&at_rates(&[(1000.0, 4.0), (500.0, 0.6)])), None);
+        assert_eq!(change(&at_rates(&[(133.0, 3.0), (100.0, 3.0)])), None);
+        // A slow hand's reports of one or two counts leave out polls
+        let mut slow = at_rates(&[(1000.0, 3.0), (500.0, 3.0)]);
+        for r in &mut slow[3000..] {
+            r.1 = 2;
+        }
+        assert_eq!(change(&slow), None);
+        // Groups of eight reports, one connection event apart, are no rate
+        let mut groups = at_rates(&[(1000.0, 3.0)]);
+        for k in 0..1600 {
+            let gap = if k % 8 == 0 { 16.0 } else { 2.0 };
+            groups.push((groups[groups.len() - 1].0 + gap, 5, 0));
+        }
+        assert_eq!(change(&groups), None);
+        // Nothing is timed across lost reports
+        let mut watch = RateWatch::default();
+        for k in 0..400 {
+            watch.break_continuity();
+            watch.report(k as f64 * 50.0, 5, 0);
+            watch.report(k as f64 * 50.0 + 1.0, 5, 0);
+        }
+        assert_eq!(watch.shortest.len(), 1);
+        assert!((watch.longest[0] - 1.0).abs() < 1e-6, "{:?}", watch.longest);
     }
 
     #[test]
@@ -1463,7 +1950,15 @@ mod tests {
     #[test]
     fn test_a_slow_pace_is_not_called_fine() {
         let note = |hz, port_hz, batched| {
-            delivered_note(port_hz, hz, Shortfall::OwnPace { port_hz }, batched).unwrap()
+            delivered_note(
+                port_hz,
+                hz,
+                Shortfall::OwnPace {
+                    port_hz: Some(port_hz),
+                },
+                batched,
+            )
+            .unwrap()
         };
         let slow = |text: String| {
             assert_ne!(text.contains("it is slow"), text.contains("not a fault"));
@@ -1491,17 +1986,22 @@ mod tests {
             s
         };
         let steady = |hz| with(hz, Shortfall::Unclear);
-        assert!(rate_notes(1000.0, &steady(998.0), false).is_empty());
-        assert!(rate_notes(1000.0, &DeliveredStats::default(), false).is_empty());
+        assert!(rate_notes(1000.0, &steady(998.0), false, None).is_empty());
+        assert!(rate_notes(1000.0, &DeliveredStats::default(), false, None).is_empty());
         // Slower than a gaming mouse: only the user knows what it should do
-        let office = rate_notes(125.0, &steady(125.0), false);
+        let office = rate_notes(125.0, &steady(125.0), false, None);
         assert_eq!(office, [low_setting_hint(125).unwrap()]);
         // Deliveries of a Bluetooth mouse have no setting, but may be few
-        assert!(rate_notes(133.0, &steady(133.0), true).is_empty());
-        assert!(rate_notes(67.0, &steady(66.0), true)[0].starts_with("Under 110 Hz"));
+        assert!(rate_notes(133.0, &steady(133.0), true, None).is_empty());
+        assert!(rate_notes(67.0, &steady(66.0), true, None)[0].starts_with("Under 110 Hz"));
         // 750 Hz firmware on a 1000 Hz port
-        let own = with(750.0, Shortfall::OwnPace { port_hz: 1000.0 });
-        let notes = rate_notes(992.0, &own, false);
+        let own = with(
+            750.0,
+            Shortfall::OwnPace {
+                port_hz: Some(1000.0),
+            },
+        );
+        let notes = rate_notes(992.0, &own, false, None);
         assert!(notes.len() == 1 && notes[0].contains("750"), "{:?}", notes);
     }
 
@@ -1535,14 +2035,27 @@ mod tests {
         s.update(&reading(None, Shortfall::Unclear)); // too slow: no say
         s.update(&reading(
             Some(740.0),
-            Shortfall::OwnPace { port_hz: 1000.0 },
+            Shortfall::OwnPace {
+                port_hz: Some(1000.0),
+            },
         ));
         s.update(&reading(
             Some(760.0),
-            Shortfall::OwnPace { port_hz: 1000.0 },
+            Shortfall::OwnPace {
+                port_hz: Some(1000.0),
+            },
         ));
         assert_eq!(s.avg_hz(), Some(750.0));
-        assert_eq!(s.shortfall(), Shortfall::OwnPace { port_hz: 1000.0 });
+        assert_eq!(
+            s.shortfall(),
+            Shortfall::OwnPace {
+                port_hz: Some(1000.0)
+            }
+        );
+        // One that differs takes "not a fault" back
+        let mut doubtful = s.clone();
+        doubtful.update(&reading(Some(750.0), Shortfall::Unclear));
+        assert_eq!(doubtful.shortfall(), Shortfall::Unclear);
         for _ in 0..3 {
             s.update(&reading(Some(750.0), Shortfall::Loss { port_hz: 1000.0 }));
         }

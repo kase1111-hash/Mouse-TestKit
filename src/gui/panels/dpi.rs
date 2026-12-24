@@ -13,7 +13,9 @@ use std::cell::RefCell;
 
 use eframe::egui;
 
+use super::clear_button;
 use super::dpi_setting::{cancelled_edit, forget_typed_text, DpiSetting};
+use super::measured_mouse::{self, MeasuredMouse};
 use super::polling::raw_input_required_notice;
 use crate::config::{DPI_DISTANCE_RANGE, DPI_TARGET_RANGE};
 use crate::export::{DpiExport, DpiSampleExport};
@@ -187,8 +189,10 @@ impl NumberField {
 
 pub struct DpiPanel {
     is_running: bool,
-    /// The mouse measured now, or last while none is (`InputDevice::unit`).
-    mouse: Option<String>,
+    /// The mouse measured now, or last while none is.
+    mouse: MeasuredMouse,
+    /// The mouse of the last measurement started.
+    last_measured: MeasuredMouse,
     dpi: DpiSetting,
     target_distance_inches: f32,
     /// Show and edit the distance in centimetres instead of inches.
@@ -225,7 +229,7 @@ pub struct DpiPanel {
 
 struct DpiSample {
     /// The mouse it was taken with.
-    mouse: Option<String>,
+    mouse: MeasuredMouse,
     target_dpi: u32,
     /// The user had said that the mouse is set to `target_dpi`.
     target_given: bool,
@@ -261,7 +265,8 @@ impl DpiPanel {
     pub fn new() -> Self {
         Self {
             is_running: false,
-            mouse: None,
+            mouse: MeasuredMouse::system_pointer(),
+            last_measured: MeasuredMouse::system_pointer(),
             dpi: DpiSetting::default(),
             target_distance_inches: DEFAULT_DISTANCE_INCHES,
             use_cm: false,
@@ -330,18 +335,22 @@ impl DpiPanel {
         self.is_running
     }
 
-    /// The measured input changed to `mouse` (`InputDevice::unit`), or to
-    /// none: a measurement in progress is cancelled, whichever page is
-    /// shown. Another input's counts are never added to it, nor another
-    /// mouse's samples to the ones taken so far. While none is measured (the
-    /// touchpad is used, or a wireless mouse dropped out) the page stays
-    /// about the last one.
-    pub fn input_changed(&mut self, mouse: Option<&str>) {
+    /// The measured input changed to `mouse`: a measurement in progress is
+    /// cancelled, whichever page is shown. Another input's counts are never
+    /// added to it, nor another mouse's samples to the ones taken so far.
+    /// While no mouse is measured (the touchpad is used, or a wireless mouse
+    /// dropped out) the page stays about the last one.
+    pub fn input_changed(&mut self, mouse: &MeasuredMouse) {
         self.cancelled_for_input |= self.is_running;
         self.is_running = false;
-        if let Some(mouse) = mouse {
-            self.mouse = Some(mouse.to_owned());
+        if mouse.unit.is_some() {
+            self.mouse = mouse.clone();
         }
+    }
+
+    /// Why the last measurement, though finished, is not in the table.
+    pub fn not_recorded(&self) -> Option<&str> {
+        self.not_recorded.as_deref()
     }
 
     /// Whether the user said that the mouse is set to the sample's target:
@@ -350,7 +359,7 @@ impl DpiPanel {
         sample.target_given
             || (self.dpi.is_given()
                 && sample.target_dpi == self.dpi.value
-                && sample.mouse == self.mouse)
+                && sample.mouse.is(&self.mouse))
     }
 
     fn verdict_of(&self, sample: &DpiSample) -> DpiVerdict {
@@ -609,8 +618,11 @@ impl DpiPanel {
             }
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button("Clear Results").clicked() {
+                if clear_button(ui, "Clear Results") {
                     self.samples.clear();
+                    self.not_recorded = None;
+                    self.discarded_for_gap = false;
+                    self.cancelled_for_input = false;
                 }
             });
         });
@@ -691,17 +703,34 @@ impl DpiPanel {
                 .inner_margin(15.0)
                 .corner_radius(8.0)
                 .show(ui, |ui| {
+                    let names = measured_mouse::names(self.samples.iter().map(|s| &s.mouse));
+                    let several_mice = names.iter().any(|name| *name != names[0]);
+                    // The mouse of the last run may have no sample yet
+                    let last = self.samples.last().zip(names.last());
+                    if let Some((_, name)) = last.filter(|(s, _)| !s.mouse.is(&self.last_measured))
+                    {
+                        ui.label(format!(
+                            "These results are about {name}, the last mouse with a recorded measurement."
+                        ));
+                        ui.add_space(8.0);
+                    }
                     egui::Grid::new("dpi_results")
-                        .num_columns(4)
+                        .num_columns(4 + usize::from(several_mice))
                         .spacing([20.0, 8.0])
                         .show(ui, |ui| {
+                            if several_mice {
+                                ui.label(egui::RichText::new("Mouse").strong());
+                            }
                             ui.label(egui::RichText::new("Target DPI").strong());
                             ui.label(egui::RichText::new("Measured DPI").strong());
                             ui.label(egui::RichText::new("Deviation (± placement)").strong());
                             ui.label(egui::RichText::new("Rating").strong());
                             ui.end_row();
 
-                            for sample in &self.samples {
+                            for (sample, name) in self.samples.iter().zip(&names) {
+                                if several_mice {
+                                    ui.label(name);
+                                }
                                 let verdict = self.verdict_of(sample);
                                 let assumed = if self.target_is_known(sample) {
                                     ""
@@ -768,22 +797,21 @@ impl DpiPanel {
     /// The DPI the measurements suggest: another common setting they fit,
     /// the target when they are within 10% of it (the rest is hand
     /// placement; one nobody gave is a common setting like the others), else
-    /// what was measured. None while two samples contradict each other, once
+    /// what was measured. None while no majority of the samples agrees, once
     /// that is the mouse's confirmed DPI, and once another mouse is measured.
     fn suggested_dpi(&self) -> Option<DpiSetting> {
         let last = self.samples.last()?;
-        if last.mouse != self.mouse {
+        if !last.mouse.is(&self.mouse) {
             return None;
         }
         let summary = self.compared()?;
         let judged = summary.judged?;
-        let tolerance = if self.target_is_known(last) {
-            10.0
-        } else {
-            STAGE_FIT_PCT
-        };
+        let known = self.target_is_known(last);
+        let tolerance = if known { 10.0 } else { STAGE_FIT_PCT };
         let value = match judged.verdict {
             DpiVerdict::SamplesDisagree => return None,
+            // The hand explains the difference to the DPI the user gave
+            DpiVerdict::TooShort if known => return None,
             DpiVerdict::OtherStage(stage) => stage,
             _ if judged.deviation_pct.abs() <= tolerance => judged.target.round() as u32,
             _ => (summary.typical_dpi.round() as u32).clamp(MIN_TARGET_DPI, MAX_TARGET_DPI),
@@ -814,16 +842,18 @@ impl DpiPanel {
         }
     }
 
-    /// The samples taken with the mouse and settings of the last one.
-    fn latest_samples(&self) -> impl Iterator<Item = &DpiSample> {
-        let last = self.samples.last();
-        self.samples.iter().filter(move |s| {
-            last.is_some_and(|last| {
-                s.mouse == last.mouse
-                    && s.target_dpi == last.target_dpi
-                    && (s.distance_inches - last.distance_inches).abs() < 1e-3
-            })
+    /// Whether `sample` was taken with the mouse and settings of the last
+    /// one: only those are summed up.
+    fn is_counted(&self, sample: &DpiSample) -> bool {
+        self.samples.last().is_some_and(|last| {
+            sample.mouse.is(&last.mouse)
+                && sample.target_dpi == last.target_dpi
+                && (sample.distance_inches - last.distance_inches).abs() < 1e-3
         })
+    }
+
+    fn latest_samples(&self) -> impl Iterator<Item = &DpiSample> {
+        self.samples.iter().filter(|s| self.is_counted(s))
     }
 
     /// These samples summed up, compared with their target.
@@ -860,6 +890,7 @@ impl DpiPanel {
 
     fn start_measurement(&mut self) {
         self.is_running = true;
+        self.last_measured = self.mouse.clone();
         self.cancelled_for_input = false;
         self.spoiled = false;
         self.discarded_for_gap = false;
@@ -911,7 +942,9 @@ impl DpiPanel {
         let judged = summary.judged?;
         let avg_accuracy =
             self.latest_samples().map(|s| s.accuracy).sum::<f32>() / summary.samples as f32;
+        let names = measured_mouse::names(self.samples.iter().map(|s| &s.mouse));
         Some(DpiExport {
+            device: names.last()?.clone(),
             // What the samples were compared with; the setting may have been
             // changed since
             target_dpi: judged.target.round() as u32,
@@ -919,7 +952,10 @@ impl DpiPanel {
             samples: self
                 .samples
                 .iter()
-                .map(|s| DpiSampleExport {
+                .zip(names)
+                .map(|(s, device)| DpiSampleExport {
+                    device,
+                    in_median: self.is_counted(s),
                     target_dpi: s.target_dpi,
                     target_assumed: !self.target_is_known(s),
                     measured_dpi: s.measured_dpi,
@@ -942,6 +978,7 @@ impl DpiPanel {
 
 #[cfg(test)]
 mod tests {
+    use super::super::measured_mouse::tests::mouse;
     use super::*;
     use std::time::Instant;
 
@@ -956,7 +993,7 @@ mod tests {
     /// Rating of a sample over 10 cm.
     fn dpi_rating(measured: f32, target: u32) -> &'static str {
         let sample = DpiSample {
-            mouse: None,
+            mouse: MeasuredMouse::system_pointer(),
             target_dpi: target,
             target_given: true,
             measured_dpi: measured,
@@ -1021,6 +1058,35 @@ mod tests {
         assert_eq!(p.suggested_dpi(), None);
         assert!(p.settings_changed());
         assert!(!p.settings_changed());
+    }
+
+    #[test]
+    fn a_dpi_that_was_not_really_measured_is_not_offered() {
+        // Three samples over 10 cm that all differ, as of a sensor that was
+        // outrun: their median is near the 500 setting by chance
+        let mut p = DpiPanel::new();
+        p.set_dpi_setting(DpiSetting::given(1000));
+        p.set_target_distance(10.0 / CM_PER_INCH);
+        for counts in [1075, 2815, 2030] {
+            measure(&mut p, &[mv(counts, 0)]);
+        }
+        assert_eq!(p.export().unwrap().verdict, "Samples disagree");
+        assert_eq!(p.suggested_dpi(), None);
+        // Four more that are right: most samples agree
+        for counts in [3925, 3950, 3960, 3910] {
+            measure(&mut p, &[mv(counts, 0)]);
+        }
+        assert_eq!(p.export().unwrap().verdict, "Excellent");
+
+        // 12% high over an inch is the hand, not a DPI of 896
+        let mut p = DpiPanel::new();
+        p.set_dpi_setting(DpiSetting::given(800));
+        p.set_target_distance(1.0);
+        for _ in 0..3 {
+            measure(&mut p, &[mv(896, 0)]);
+        }
+        assert_eq!(p.export().unwrap().verdict, "Too short to judge");
+        assert_eq!(p.suggested_dpi(), None);
     }
 
     #[test]
@@ -1208,27 +1274,63 @@ mod tests {
 
     #[test]
     fn samples_of_two_mice_are_not_mixed() {
+        let (a, b) = (mouse("Mouse", "port 1"), mouse("Mouse", "port 2"));
+        let none = MeasuredMouse::system_pointer();
         let mut p = DpiPanel::new();
-        p.input_changed(Some("mouse A"));
+        p.input_changed(&a);
         for _ in 0..3 {
             measure(&mut p, &[mv(4760, 0)]);
         }
         assert_eq!(p.suggested_dpi().unwrap().value, 1200);
         // The offer is about mouse A, also while the touchpad that goes for
         // the button moves the pointer
-        p.input_changed(None);
+        p.input_changed(&none);
         assert_eq!(p.suggested_dpi().unwrap().value, 1200);
-        p.input_changed(Some("mouse B"));
+        p.input_changed(&b);
         assert_eq!(p.suggested_dpi(), None);
-        p.input_changed(None);
+        p.input_changed(&none);
         assert_eq!(p.suggested_dpi(), None);
-        p.input_changed(Some("mouse B"));
+        p.input_changed(&b);
         measure(&mut p, &[mv(1600, 0)]);
         let e = p.export().unwrap();
         assert_eq!((e.median_dpi, e.median_sample_count), (400.0, 1));
         assert!(e.samples_agree);
-        assert_eq!(e.samples.len(), 4);
         assert_eq!(p.suggested_dpi().unwrap().value, 400);
+        // Every sample says whose it is, and which ones the median is of
+        let of: Vec<(&str, bool)> = e
+            .samples
+            .iter()
+            .map(|s| (s.device.as_str(), s.in_median))
+            .collect();
+        let (first, second) = ("Mouse (046D:C077, USB)", "Mouse (046D:C077, USB) #2");
+        assert_eq!(
+            of,
+            [
+                (first, false),
+                (first, false),
+                (first, false),
+                (second, true)
+            ]
+        );
+        assert_eq!(e.device, second);
+    }
+
+    #[test]
+    fn the_table_names_the_mouse_of_each_sample_of_two_mice() {
+        let (a, b) = (mouse("Office Mouse", "1"), mouse("Gaming Mouse", "2"));
+        let mut s = Screen::new();
+        s.panel.input_changed(&a);
+        measure(&mut s.panel, &[mv(3150, 0)]);
+        measure(&mut s.panel, &[mv(3150, 0)]);
+        // One mouse: its name is above the page
+        let shown = s.frame(&[], Vec::new());
+        assert!(!shown.contains("Office Mouse"), "{shown}");
+        s.panel.input_changed(&b);
+        measure(&mut s.panel, &[mv(1600, 0)]);
+        let shown = s.frame(&[], Vec::new());
+        let rows = |name: &str| shown.lines().filter(|l| l.starts_with(name)).count();
+        assert_eq!((rows("Office Mouse"), rows("Gaming Mouse")), (2, 1));
+        assert!(shown.lines().any(|l| l == "Mouse"), "{shown}");
     }
 
     #[test]

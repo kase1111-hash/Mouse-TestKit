@@ -16,16 +16,16 @@ use egui_plot::{Line, Plot, PlotPoints, Points};
 use std::collections::VecDeque;
 use std::time::Instant;
 
-use super::input_changed_notice;
+use super::{clear_button, input_changed_notice};
 use crate::export::{AccelerationExport, AngleSnapExport};
 use crate::input_bridge::{RawInputEvent, RawInputKind};
 use mouse_testkit::analysis::acceleration::{
-    analyze_strokes, select_passes, stroke_sample, within_percent, AccelAnalysis, AccelVerdict,
-    StrokeSample, MIN_STROKES_PER_GROUP, MIN_STROKE_COUNTS,
+    analyze_strokes, distance_advice, select_passes, stroke_sample, within_percent, AccelAnalysis,
+    AccelVerdict, StrokeSample, MIN_STROKES_PER_GROUP, MIN_STROKE_COUNTS,
 };
 use mouse_testkit::analysis::angle_snap::{
-    analyze_shapes, stroke_shape, AngleSnapAnalysis, SnapVerdict, StrokeShape,
-    MIN_NEAR_AXIS_STROKES, TILT_ADVICE,
+    AngleSnapAnalysis, Lines, SnapVerdict, MIN_NEAR_AXIS_STROKES, PAUSE_ADVICE, SPEED_ADVICE,
+    TILT_ADVICE,
 };
 use mouse_testkit::analysis::strokes::{Stroke, StrokeSegmenter};
 use mouse_testkit::analysis::stutter::ClipCheck;
@@ -82,9 +82,7 @@ pub struct AccelPanel {
     /// The run was ended because the measured input changed.
     angle_stopped_for_input: bool,
     angle_segmenter: StrokeSegmenter,
-    angle_shapes: Vec<StrokeShape>,
-    /// Strokes too short to analyse (shown so the user knows why).
-    angle_short_strokes: usize,
+    angle_lines: Lines,
     angle_result: Option<AngleSnapAnalysis>,
     /// Cumulative path for visualisation (plot coordinates: y up).
     angle_points: VecDeque<(f64, f64)>,
@@ -127,8 +125,7 @@ impl AccelPanel {
             angle_raw: true,
             angle_stopped_for_input: false,
             angle_segmenter: StrokeSegmenter::new(STROKE_GAP_S),
-            angle_shapes: Vec::new(),
-            angle_short_strokes: 0,
+            angle_lines: Lines::default(),
             angle_result: None,
             angle_points: VecDeque::new(),
             angle_accumulated_pos: (0.0, 0.0),
@@ -267,7 +264,7 @@ impl AccelPanel {
             } else if ui.button("Start Test").clicked() {
                 self.start_accel(has_bridge);
             }
-            if ui.button("Clear Data").clicked() {
+            if clear_button(ui, "Clear Data") {
                 self.clear_accel();
             }
         });
@@ -286,8 +283,11 @@ impl AccelPanel {
                             .color(egui::Color32::GREEN),
                     );
                     ui.add_space(5.0);
-                    ui.label("Move the mouse across the SAME physical distance each time: between two marks, or against a hard stop at each end.");
-                    ui.label("Pause briefly after every pass. Do about 5 passes slowly, then 5 passes quickly.");
+                    ui.label(format!(
+                        "Move the mouse across the SAME physical distance each time: between two marks {}, or against a hard stop at each end.",
+                        distance_advice(raw)
+                    ));
+                    ui.label("Stop for half a second after every pass. Do about 5 passes slowly, then 5 passes quickly.");
                     ui.label("Press Enter or Esc to stop without moving the mouse.");
                     ui.add_space(10.0);
                     let (dx, dy) = self
@@ -318,11 +318,11 @@ impl AccelPanel {
                     ui.add_space(10.0);
                     ui.label(egui::RichText::new("During the test:").strong());
                     ui.label(format!(
-                        "1. Choose a fixed distance between two marks or hard stops (a pass must be at least {:.0} counts).",
-                        MIN_STROKE_COUNTS
+                        "1. Make two marks {}. A hard stop at each end is even better.",
+                        distance_advice(raw)
                     ));
-                    ui.label("2. Move across it, pause, move back, pause - about 5 times slowly.");
-                    ui.label("3. Repeat about 5 times quickly, then press Enter (or Stop Test).");
+                    ui.label("2. Move across it, stop for half a second, move back, stop again - about 5 passes slowly.");
+                    ui.label("3. Make about 5 more passes quickly, then press Enter (or Stop Test).");
                     ui.label(format!(
                         "At least {} slow and {} fast passes are needed for a verdict.",
                         MIN_STROKES_PER_GROUP, MIN_STROKES_PER_GROUP
@@ -388,6 +388,7 @@ impl AccelPanel {
                         }
                         AccelVerdict::SpeedsTooSimilar
                         | AccelVerdict::PassesDiffer
+                        | AccelVerdict::SmallDifference
                         | AccelVerdict::ReportsFull(_) => egui::Color32::YELLOW,
                     };
                     ui.label(egui::RichText::new(status).size(24.0).strong().color(color));
@@ -607,7 +608,7 @@ impl AccelPanel {
             } else if ui.button("Start Test").clicked() {
                 self.start_angle(has_bridge);
             }
-            if ui.button("Clear Data").clicked() {
+            if clear_button(ui, "Clear Data") {
                 self.clear_angle();
             }
         });
@@ -629,15 +630,11 @@ impl AccelPanel {
                     ui.label(format!(
                         "Draw freehand lines of 5-10 cm that are ALMOST horizontal or vertical ({TILT_ADVICE}), one at a time."
                     ));
-                    ui.label("Pause briefly between lines. Do not use a ruler or a pad edge - a natural hand wobble is what the test looks for.");
-                    ui.add_space(10.0);
-                    let usable = self.angle_shapes.iter().filter(|s| s.is_usable()).count();
                     ui.label(format!(
-                        "Lines recorded: {}   |   close enough to an axis: {}   |   too tilted or too short: {}",
-                        self.angle_shapes.len() + self.angle_short_strokes,
-                        usable,
-                        self.angle_shapes.len() - usable + self.angle_short_strokes
+                        "Always {SPEED_ADVICE} and {PAUSE_ADVICE}. Do not use a ruler or a pad edge - a natural hand wobble is what the test looks for."
                     ));
+                    ui.add_space(10.0);
+                    ui.label(self.angle_lines.progress());
                 });
         } else {
             egui::Frame::new()
@@ -652,7 +649,7 @@ impl AccelPanel {
                     ui.add_space(10.0);
                     ui.label(egui::RichText::new("During the test:").strong());
                     ui.label(format!(
-                        "Draw 5 or more freehand lines of 5-10 cm, {TILT_ADVICE}, pausing between them, then press Stop Test."
+                        "Draw 5 or more freehand lines of 5-10 cm, {TILT_ADVICE}. Always {SPEED_ADVICE} and {PAUSE_ADVICE}. Then press Stop Test."
                     ));
                     ui.label(format!(
                         "Snapping acts only within a few degrees of an axis: steeper lines cannot show it. At least {MIN_NEAR_AXIS_STROKES} usable lines are needed for a verdict."
@@ -690,6 +687,8 @@ impl AccelPanel {
                         SnapVerdict::Snapping => egui::Color32::RED,
                         SnapVerdict::NoneSeen => egui::Color32::GREEN,
                         SnapVerdict::Unclear
+                        | SnapVerdict::NoPauses
+                        | SnapVerdict::TooQuick
                         | SnapVerdict::TooTilted
                         | SnapVerdict::TooFewLines => egui::Color32::YELLOW,
                     };
@@ -738,20 +737,13 @@ impl AccelPanel {
                     self.angle_points.pop_front();
                 }
                 if let Some(stroke) = self.angle_segmenter.feed(t, dx, dy) {
-                    self.record_angle_stroke(&stroke);
+                    self.angle_lines.add(&stroke.deltas);
                 }
             }
             let now = self.secs(Instant::now());
             if let Some(stroke) = self.angle_segmenter.tick(now) {
-                self.record_angle_stroke(&stroke);
+                self.angle_lines.add(&stroke.deltas);
             }
-        }
-    }
-
-    fn record_angle_stroke(&mut self, stroke: &Stroke) {
-        match stroke_shape(&stroke.deltas) {
-            Some(shape) => self.angle_shapes.push(shape),
-            None => self.angle_short_strokes += 1,
         }
     }
 
@@ -760,8 +752,7 @@ impl AccelPanel {
         self.angle_raw = has_bridge;
         self.pointer_remainder = (0.0, 0.0);
         self.angle_segmenter.reset();
-        self.angle_shapes.clear();
-        self.angle_short_strokes = 0;
+        self.angle_lines.clear();
         self.angle_stopped_for_input = false;
         self.angle_result = None;
         self.angle_points.clear();
@@ -771,9 +762,9 @@ impl AccelPanel {
     fn stop_angle(&mut self) {
         self.angle_running = false;
         if let Some(stroke) = self.angle_segmenter.flush() {
-            self.record_angle_stroke(&stroke);
+            self.angle_lines.add(&stroke.deltas);
         }
-        self.angle_result = Some(analyze_shapes(&self.angle_shapes));
+        self.angle_result = Some(self.angle_lines.analyze());
     }
 
     /// The measured input changed: the line being drawn is not judged.
@@ -785,8 +776,7 @@ impl AccelPanel {
 
     fn clear_angle(&mut self) {
         self.angle_segmenter.reset();
-        self.angle_shapes.clear();
-        self.angle_short_strokes = 0;
+        self.angle_lines.clear();
         self.angle_stopped_for_input = false;
         self.angle_result = None;
         self.angle_points.clear();
@@ -853,6 +843,8 @@ impl AccelPanel {
             verdict: result.title().to_string(),
             usable_stroke_count: result.usable_strokes,
             flat_stretch_percent: result.flat_share * 100.0,
+            too_quick_stroke_count: result.too_quick,
+            without_pause_stroke_count: result.without_pause,
         })
     }
 }
@@ -1019,6 +1011,60 @@ mod tests {
         let picked = select_passes(&p.accel_strokes);
         assert_eq!(picked.turned_back, 1);
         assert_eq!(picked.passes.len(), 9);
+    }
+
+    #[test]
+    fn a_pass_runs_from_rest_on_one_mark_to_rest_on_the_other() {
+        // Three slow passes halt halfway, and the fast ones go a fifth too
+        // far and are brought back after a moment
+        let mut p = AccelPanel::new();
+        p.start_accel(true);
+        let mut t = 0.0;
+        let mut go = |counts: i32, per_ms: i32, rest: f64| {
+            let motion: Vec<(f64, i32, i32)> = (0..counts / per_ms.abs())
+                .map(|k| (t + 0.001 * k as f64, per_ms, 0))
+                .collect();
+            t += 0.001 * motion.len() as f64 + rest;
+            p.feed_accel(&motion, t);
+        };
+        for i in 0..10 {
+            let dir = if i % 2 == 0 { 1 } else { -1 };
+            if i >= 5 {
+                go(9600, 40 * dir, 0.35);
+                go(1600, -8 * dir, 0.8);
+            } else if i >= 2 {
+                go(4000, 4 * dir, 0.4);
+                go(4000, 4 * dir, 0.8);
+            } else {
+                go(8000, 4 * dir, 0.8);
+            }
+        }
+        p.stop_accel(t, StopBy::Key);
+        let r = p.accel_result.as_ref().unwrap();
+        assert_eq!(r.verdict, AccelVerdict::NoAcceleration);
+        assert_eq!((r.slow_count, r.fast_count, r.factor), (5, 5, 1.0));
+        // They are part of their pass, not left out
+        assert_eq!(p.export_accel().unwrap().left_out_count, 0);
+    }
+
+    #[test]
+    fn lines_that_were_too_quick_are_counted_and_named() {
+        let mut p = AccelPanel::new();
+        p.start_angle(true);
+        for _ in 0..6 {
+            p.angle_lines.add(&[(150, 4); 8]);
+        }
+        p.stop_angle();
+        let result = p.angle_result.as_ref().unwrap();
+        assert!(result.summary().starts_with("Lines: 6,"));
+        assert!(result.advice().contains("about a second for each line"));
+        let e = p.export_angle().unwrap();
+        assert_eq!(e.verdict, "Inconclusive - your lines were too quick");
+        assert!(!e.conclusive);
+        assert_eq!((e.stroke_count, e.too_quick_stroke_count), (0, 6));
+        // Nothing is carried into the next run
+        p.start_angle(true);
+        assert_eq!(p.angle_lines.count(), 0);
     }
 
     #[test]

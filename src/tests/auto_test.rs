@@ -346,7 +346,10 @@ fn measurements(report: &Report) -> Vec<String> {
     );
     let movement = match m.polling_hz {
         Some(hz) => format!(
-            "{} Hz{}{}, {} fast intervals, {} stutter(s) ({:.2}%), worst gap {:.1} ms",
+            "{}{} Hz{}{}, {} fast intervals, {} stutter(s) ({:.2}%), worst gap {:.1} ms",
+            m.rate_slow_hz
+                .map(|slow| format!("changed between {} and ", slow))
+                .unwrap_or_default(),
             hz,
             m.polling_nominal_hz
                 .map(|n| format!(" (nominal {} Hz)", n))
@@ -360,8 +363,15 @@ fn measurements(report: &Report) -> Vec<String> {
             m.max_interval_ms
         ),
         None => format!(
-            "{} fast intervals (not enough fast movement for a rate)",
-            m.move_intervals
+            "{} fast intervals that show no polling rate{}",
+            m.move_intervals,
+            report
+                .stutter_rate_percent()
+                .map(|rate| format!(
+                    ", {} stutter(s) ({:.2}%), worst gap {:.1} ms",
+                    m.stutter_count, rate, m.max_interval_ms
+                ))
+                .unwrap_or_default()
         ),
     };
     let gaps = report.movement_freezes().map(|freezes| {

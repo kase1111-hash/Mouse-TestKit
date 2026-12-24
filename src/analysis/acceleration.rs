@@ -11,20 +11,28 @@
 //! it look slow. Passes are therefore sorted by their duration. Counts are
 //! the straight-line distance from start to end, so an overshoot that is
 //! brought back to the mark, or the staircase of one-count reports of a slow
-//! slanted pass, adds nothing. Slow and fast passes are compared by medians,
-//! and a difference only counts when it is larger than the differences
-//! between passes made at the same speed.
+//! slanted pass, adds nothing. A pass runs from rest on one mark to rest on
+//! the other: a halt on the way, when the hand goes there and back, or a
+//! correction after a moment, is part of it. Slow and fast passes are
+//! compared by medians, and a difference only counts when it is larger than
+//! the differences between passes made at the same speed.
 
 use crate::analysis::polling::median_in_place;
-use crate::analysis::strokes::Stroke;
+use crate::analysis::strokes::{path_in_steps, Stroke};
 use crate::analysis::stutter::Clipping;
 
-/// Summary of one stroke: what it covered and how long it took.
+/// Summary of one stroke, or of several joined to one pass: what it covered
+/// and how long it took.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct StrokeSample {
-    /// Straight-line distance from its start to its end, in counts.
+    /// Straight-line distance from its start to its end, in counts...
     pub counts: f64,
-    /// Seconds from its first report to its last.
+    /// ... and the way from one to the other (x, y).
+    pub net: (f64, f64),
+    /// Times (s) of its first and last report.
+    pub start: f64,
+    pub end: f64,
+    /// Seconds the mouse was under way, without a rest between two parts.
     pub secs: f64,
     /// Counts in its largest [`FASTEST_REPORTS`] consecutive reports: how
     /// fast it was at its fastest, whatever it lost elsewhere.
@@ -38,6 +46,28 @@ impl StrokeSample {
     pub fn turns_back(&self) -> bool {
         self.counts < MIN_STRAIGHTNESS * self.path
     }
+
+    /// This stroke and the `next` one as one movement, without the rest
+    /// between them.
+    fn join(&self, next: &StrokeSample) -> StrokeSample {
+        let net = (self.net.0 + next.net.0, self.net.1 + next.net.1);
+        StrokeSample {
+            counts: net.0.hypot(net.1),
+            net,
+            start: self.start,
+            end: next.end,
+            secs: self.secs + next.secs,
+            fastest: self.fastest.max(next.fastest),
+            path: self.path + next.path,
+        }
+    }
+
+    /// Cosine of the angle between the ways of two strokes: 1 the same way,
+    /// -1 back.
+    fn alignment(&self, other: &StrokeSample) -> f64 {
+        let dot = self.net.0 * other.net.0 + self.net.1 * other.net.1;
+        dot / (self.counts * other.counts).max(1.0)
+    }
 }
 
 /// What the comparison of slow and fast strokes shows.
@@ -47,8 +77,12 @@ pub enum AccelVerdict {
     /// ones.
     SpeedsTooSimilar,
     /// Inconclusive: fast and slow strokes differ, but no more than strokes
-    /// made at the same speed do.
+    /// made at the same speed do; or they do not, but a third or more of the
+    /// fast ones are far off.
     PassesDiffer,
+    /// Inconclusive: a clear but small difference. The mouse may do that, and
+    /// so does a hand that ends beyond the mark, or short of it, when quick.
+    SmallDifference,
     /// Fast and slow strokes produced the same counts.
     NoAcceleration,
     /// Fast strokes produced more counts: acceleration.
@@ -68,6 +102,7 @@ impl AccelVerdict {
         match self {
             AccelVerdict::SpeedsTooSimilar
             | AccelVerdict::PassesDiffer
+            | AccelVerdict::SmallDifference
             | AccelVerdict::ReportsFull(_) => "inconclusive",
             AccelVerdict::NoAcceleration => "no acceleration",
             AccelVerdict::Acceleration => "acceleration",
@@ -116,6 +151,9 @@ pub const MIN_SPEED_RATIO: f64 = 1.5;
 /// Count ratios above 1 + this are reported as acceleration, below 1 - this
 /// as lost counts.
 pub const ACCEL_TOLERANCE: f64 = 0.15;
+/// Slow and fast strokes that differ by no more than this gave the same
+/// counts, as far as a hand can tell.
+pub const SAME_COUNTS: f64 = 0.05;
 /// From this many strokes per group, one stroke may lie on the wrong side of
 /// the other group: a single pass that went wrong must not hide a fault.
 const ONE_EXCEPTION_FROM: usize = 5;
@@ -126,9 +164,23 @@ const ONE_EXCEPTION_FROM: usize = 5;
 /// as it is, stays well above it.
 pub const MIN_STRAIGHTNESS: f64 = 0.6;
 /// All passes cover the same distance, so a stroke with less than this share
-/// of a full pass is no pass but a small movement between passes, such as
-/// settling on the mark (see [`select_passes`] for the exception).
+/// of a full pass is no pass but a small movement before or after one, such
+/// as a correction at the mark (see [`select_passes`] for the exception).
 pub const MIN_PASS_SHARE: f64 = 0.25;
+/// Such a movement belongs to the pass before or after it when the rest
+/// between them is under this share of the usual rest before a pass...
+const SAME_PASS_REST: f64 = 0.6;
+/// ... and under this many seconds.
+const SAME_PASS_S: f64 = 1.0;
+/// Strokes the same way are the parts of one pass when their sum differs from
+/// the pass before or after them by no more than this factor.
+const SAME_LENGTH: f64 = 1.15;
+/// A hand halts once or twice on a pass. The sum of more strokes than this
+/// can be as long as a pass by chance.
+const MOST_PARTS: usize = 3;
+/// Two strokes run along one line, the same way or back, when the cosine of
+/// the angle between them is at least this (45 degrees).
+const SAME_LINE: f64 = 0.7;
 /// Strokes under this share of a full pass are a hand lying on the mouse:
 /// not worth a mention.
 const TREMBLE_SHARE: f64 = 0.01;
@@ -137,23 +189,6 @@ const FASTEST_REPORTS: usize = 5;
 /// A short stroke is quick when it was this much faster than the slowest
 /// full pass: slower than any pass is a correction.
 const QUICK_FACTOR: f64 = 1.2;
-
-/// Length of the path in steps of at least `step` counts, so that neither
-/// the staircase of one-count reports nor trembling lengthens it.
-fn path_in_steps(deltas: &[(i32, i32)], step: f64) -> f64 {
-    let (mut pos, mut last) = ((0i64, 0i64), (0i64, 0i64));
-    let mut length = 0.0;
-    let off = |a: (i64, i64), b: (i64, i64)| ((a.0 - b.0) as f64).hypot((a.1 - b.1) as f64);
-    for &(dx, dy) in deltas {
-        pos = (pos.0 + dx as i64, pos.1 + dy as i64);
-        let moved = off(pos, last);
-        if moved >= step {
-            length += moved;
-            last = pos;
-        }
-    }
-    length + off(pos, last)
-}
 
 /// Measure a stroke, or `None` when it is too small to be a movement (under
 /// [`MIN_STROKE_COUNTS`]).
@@ -174,6 +209,9 @@ pub fn stroke_sample(stroke: &Stroke) -> Option<StrokeSample> {
         .fold(0.0, f64::max);
     Some(StrokeSample {
         counts: nx.hypot(ny),
+        net: (nx, ny),
+        start: stroke.start,
+        end: stroke.end,
         // A stroke shorter than a millisecond counts as one, to avoid
         // dividing by zero
         secs: stroke.duration().max(0.001),
@@ -214,10 +252,11 @@ fn full_pass_counts(strokes: &[StrokeSample]) -> f64 {
 
 /// Sort out which strokes of a run (in the order they were made) are passes.
 ///
-/// Strokes under [`MIN_PASS_SHARE`] of a full pass are left out, except when
-/// they were passes: quick ones on which the sensor lost most of its counts,
-/// or slow ones under a strong pointer acceleration. Those follow each other,
-/// while small corrections come one after each full pass and are slow.
+/// Strokes under [`MIN_PASS_SHARE`] of a full pass are corrections at a mark
+/// and are added to the pass they belong to, except when they were passes:
+/// quick ones on which the sensor lost most of its counts, or slow ones under
+/// a strong pointer acceleration. Those follow each other, while corrections
+/// come one after each full pass and are slow.
 pub fn select_passes(strokes: &[StrokeSample]) -> Passes {
     let straight: Vec<StrokeSample> = strokes
         .iter()
@@ -250,23 +289,111 @@ pub fn select_passes(strokes: &[StrokeSample]) -> Passes {
         }
     }
     let keep_candidates = after_a_pass * 2 < candidates;
+    let is_pass = |s: &StrokeSample| is_full(s) || (keep_candidates && is_candidate(s));
 
-    let mut out = Passes {
+    let mut parts: Vec<Part> = straight
+        .iter()
+        .filter(|s| worth_a_mention(s))
+        .map(|s| Part {
+            stroke: *s,
+            is_pass: is_pass(s),
+        })
+        .collect();
+    let before_passes = (1..parts.len()).filter(|&i| parts[i].is_pass);
+    let usual_rest = median(before_passes.map(|i| rest_before(&parts, i)));
+    let short_rest = SAME_PASS_S.min(SAME_PASS_REST * usual_rest);
+    join_corrections(&mut parts, short_rest, is_full);
+    let left_out = || parts.iter().filter(|p| !p.is_pass);
+    Passes {
+        passes: join_halts(&parts),
+        short: left_out().count(),
+        quick: left_out().filter(|p| is_quick(&p.stroke)).count(),
         turned_back: strokes
             .iter()
             .filter(|s| s.turns_back() && s.path >= 2.0 * MIN_PASS_SHARE * full)
             .count(),
-        ..Passes::default()
+    }
+}
+
+/// A stroke, or several joined to one, and whether it is a pass.
+struct Part {
+    stroke: StrokeSample,
+    is_pass: bool,
+}
+
+/// Rest before part `i` (from 1), in seconds.
+fn rest_before(parts: &[Part], i: usize) -> f64 {
+    parts[i].stroke.start - parts[i - 1].stroke.end
+}
+
+/// Join part `i` to the one before it. A correction does not make a fast
+/// pass slow: the time is that of the pass alone.
+fn join_part(parts: &mut Vec<Part>, i: usize) {
+    let next = parts.remove(i);
+    let part = &mut parts[i - 1];
+    let mut stroke = part.stroke.join(&next.stroke);
+    if part.is_pass != next.is_pass {
+        let pass = if part.is_pass { &*part } else { &next };
+        stroke.secs = pass.stroke.secs;
+    }
+    part.stroke = stroke;
+    part.is_pass |= next.is_pass;
+}
+
+/// Add each short stroke to the pass it is within `short_rest` of, the
+/// closest pairs first. Several short ones can add up to a pass: `is_full`.
+fn join_corrections(
+    parts: &mut Vec<Part>,
+    short_rest: f64,
+    is_full: impl Fn(&StrokeSample) -> bool,
+) {
+    loop {
+        let closest = (1..parts.len())
+            .filter(|&i| !(parts[i - 1].is_pass && parts[i].is_pass))
+            .filter(|&i| rest_before(parts, i) <= short_rest)
+            .min_by(|&a, &b| rest_before(parts, a).total_cmp(&rest_before(parts, b)));
+        let Some(i) = closest else {
+            return;
+        };
+        join_part(parts, i);
+        let part = &mut parts[i - 1];
+        part.is_pass |= is_full(&part.stroke);
+    }
+}
+
+/// The passes among `parts`, with those that halted on the way in one piece.
+/// A hand that goes there and back turns after each pass, so the strokes
+/// between two turns are one pass if together they are as long as the pass
+/// before or after them. Otherwise they are passes made one way, with the
+/// mouse lifted back in between, or the first is the way from the Start
+/// button to the mark.
+fn join_halts(parts: &[Part]) -> Vec<StrokeSample> {
+    let runs: Vec<Vec<StrokeSample>> = parts
+        .chunk_by(|a, b| a.is_pass && b.is_pass && a.stroke.alignment(&b.stroke) > SAME_LINE)
+        .filter(|run| run[0].is_pass)
+        .map(|run| run.iter().map(|p| p.stroke).collect())
+        .collect();
+    let joined: Vec<StrokeSample> = runs
+        .iter()
+        .map(|run| run[1..].iter().fold(run[0], |all, s| all.join(s)))
+        .collect();
+    let as_long_as = |i: usize, neighbour: Option<&StrokeSample>| {
+        neighbour.is_some_and(|pass| {
+            let share = joined[i].counts / pass.counts;
+            (1.0 / SAME_LENGTH..=SAME_LENGTH).contains(&share)
+        })
     };
-    for s in straight {
-        if is_full(&s) || (keep_candidates && is_candidate(&s)) {
-            out.passes.push(s);
-        } else if worth_a_mention(&s) {
-            out.short += 1;
-            out.quick += usize::from(is_quick(&s));
+    let mut passes = Vec::new();
+    for (i, run) in runs.iter().enumerate() {
+        let before = i.checked_sub(1).and_then(|k| joined.get(k));
+        let fits = as_long_as(i, before) || as_long_as(i, joined.get(i + 1));
+        if run.len() <= MOST_PARTS && fits {
+            passes.push(joined[i]);
+        } else {
+            passes.extend(run);
         }
     }
-    out
+    passes
 }
 
 fn median(values: impl Iterator<Item = f64>) -> f64 {
@@ -356,14 +483,23 @@ pub fn compare_passes(
     let spread_percent =
         spread(&slow_counts, slow_median_counts).max(spread(&fast_counts, fast_median_counts));
 
+    let off = (factor - 1.0).abs();
+    // Equal medians say little when many fast passes, each on its own, would
+    // be acceleration or lost counts
+    let far_off = |c: f64| (c / slow_median_counts.max(1.0) - 1.0).abs() > ACCEL_TOLERANCE;
+    let fast_far_off = fast_counts.iter().filter(|&&c| far_off(c)).count();
     let verdict = if speed_ratio < MIN_SPEED_RATIO {
         AccelVerdict::SpeedsTooSimilar
-    } else if (factor - 1.0).abs() <= ACCEL_TOLERANCE {
+    } else if off <= SAME_COUNTS && fast_far_off * 3 < fast.len() {
         AccelVerdict::NoAcceleration
-    } else if factor > 1.0 && groups_apart(&slow_counts, &fast_counts) {
-        AccelVerdict::Acceleration
     } else if let (true, Some(clipping)) = (factor < 1.0, clipping) {
         AccelVerdict::ReportsFull(clipping)
+    } else if off <= ACCEL_TOLERANCE && off * 100.0 > spread_percent {
+        AccelVerdict::SmallDifference
+    } else if off <= ACCEL_TOLERANCE {
+        AccelVerdict::PassesDiffer
+    } else if factor > 1.0 && groups_apart(&slow_counts, &fast_counts) {
+        AccelVerdict::Acceleration
     } else if factor < 1.0 && groups_apart(&fast_counts, &slow_counts) {
         AccelVerdict::LosesCounts
     } else {
@@ -392,6 +528,17 @@ pub fn compare_passes(
     })
 }
 
+/// How far apart the two marks (or hard stops) should be: a hand misses them
+/// by the same millimetres however long the pass. `raw`: raw counts are
+/// measured, not the on-screen pointer, which must stay inside the window.
+pub fn distance_advice(raw: bool) -> &'static str {
+    if raw {
+        "about 20 cm (8 in) apart, or as far as your mousepad allows"
+    } else {
+        "as far apart as the pointer can move inside this window"
+    }
+}
+
 /// A percentage for a "within N%" sentence: whole, rounded up, at least 1.
 pub fn within_percent(percent: f64) -> f64 {
     // (0.04% is still "within 1%", and 2.0000001% is "within 2%")
@@ -399,6 +546,25 @@ pub fn within_percent(percent: f64) -> f64 {
 }
 
 impl AccelAnalysis {
+    /// What the median fast pass gave, against the median slow one.
+    fn typical_counts(&self) -> String {
+        if (self.factor - 1.0).abs() <= SAME_COUNTS {
+            "typically gave the same counts as the slow ones".to_string()
+        } else {
+            format!("typically gave {} counts", self.more_or_fewer())
+        }
+    }
+
+    /// "12% more" or "12% fewer": the fast passes against the slow ones.
+    fn more_or_fewer(&self) -> String {
+        let off = (self.factor - 1.0) * 100.0;
+        format!(
+            "{:.0}% {}",
+            off.abs(),
+            if off > 0.0 { "more" } else { "fewer" }
+        )
+    }
+
     /// Headline of the result. `raw`: raw counts were measured, not the
     /// on-screen pointer.
     pub fn title(&self, raw: bool) -> String {
@@ -407,6 +573,10 @@ impl AccelAnalysis {
             AccelVerdict::PassesDiffer => format!(
                 "Inconclusive - your passes differ by up to {:.0}%",
                 self.spread_percent
+            ),
+            AccelVerdict::SmallDifference => format!(
+                "Inconclusive - fast passes gave {} counts",
+                self.more_or_fewer()
             ),
             AccelVerdict::NoAcceleration if raw => {
                 "No Sensor/Firmware Acceleration Seen".to_string()
@@ -432,19 +602,42 @@ impl AccelAnalysis {
                 self.speed_ratio, MIN_SPEED_RATIO
             ),
             AccelVerdict::PassesDiffer => format!(
-                "The fast passes typically gave {:.0}% {} counts, but passes made at the same speed already differ by up to {:.0}%, so this may only be your hand. Move between two marks or against a hard stop, and repeat.",
-                off.abs(),
-                if off > 0.0 { "more" } else { "fewer" },
-                self.spread_percent
+                "The fast passes {}, but passes made at the same speed already differ by up to {:.0}%, so {}. Repeat with two marks {}. The longer the distance, the less your hand matters, and a hard stop at each end is best.",
+                self.typical_counts(),
+                self.spread_percent,
+                if off.abs() <= SAME_COUNTS * 100.0 {
+                    "a change with speed could be hidden"
+                } else {
+                    "this may only be your hand"
+                },
+                distance_advice(raw)
+            ),
+            AccelVerdict::SmallDifference => format!(
+                "The fast passes gave {} counts, while passes made at the same speed agree within {:.0}%. {} Repeat against a hard stop at each end, {}. If the difference stays, it is not your hand: {}.",
+                self.more_or_fewer(),
+                within_percent(self.spread_percent),
+                match (off > 0.0, raw) {
+                    (true, true) => "Either the mouse accelerates slightly, or you ended beyond the mark when you moved fast.",
+                    (true, false) => "Either the pointer is accelerated slightly, or you ended beyond the mark when you moved fast.",
+                    (false, true) => "Either the sensor loses a few counts at speed, or you stopped short of the mark when you moved fast.",
+                    (false, false) => "Either the pointer hit the screen edge, the sensor loses a few counts at speed, or you stopped short of the mark when you moved fast.",
+                },
+                distance_advice(raw),
+                match (off > 0.0, raw) {
+                    (true, true) => "look for an acceleration or smoothing option in the mouse's own software",
+                    (true, false) => "look for pointer acceleration in your OS and mouse software",
+                    (false, true) => "try another mousepad or surface",
+                    (false, false) => "keep the pointer away from the screen edge, and try another mousepad or surface",
+                }
             ),
             AccelVerdict::NoAcceleration => {
                 let mut text = format!(
                     "Slow and fast passes gave the same counts within {:.0}%, up to the speed of your fast passes.",
                     within_percent(off.abs())
                 );
-                if self.spread_percent > ACCEL_TOLERANCE * 100.0 {
+                if self.spread_percent > 2.0 * SAME_COUNTS * 100.0 {
                     text += &format!(
-                        " But passes made at the same speed differ by up to {:.0}%, so a small difference would not show: use two marks or a hard stop to be sure.",
+                        " But passes made at the same speed differ by up to {:.0}%, so a small difference would not show. To be sure, repeat over a longer distance or against a hard stop at each end.",
                         self.spread_percent
                     );
                 }
@@ -468,8 +661,8 @@ impl AccelAnalysis {
                 -off
             ),
             AccelVerdict::ReportsFull(clipping) => format!(
-                "The fast passes gave {:.0}% fewer counts, but the mouse sent its largest possible report ({} counts) {} times: at this DPI it cannot report movement this fast, whatever the sensor does. Lower the DPI, raise the polling rate or make the fast passes slower, and repeat.",
-                -off, clipping.limit, clipping.pinned
+                "The fast passes {}, but the mouse sent its largest possible report ({} counts) {} times: at this DPI it cannot report movement this fast, whatever the sensor does. Lower the DPI, raise the polling rate or make the fast passes slower, and repeat.",
+                self.typical_counts(), clipping.limit, clipping.pinned
             ),
         }
     }
@@ -488,7 +681,7 @@ impl Passes {
         let mut notes = Vec::new();
         if self.short > 0 {
             notes.push(format!(
-                "{} left out: under {:.0}% of a full pass, usually a small correction after a pass.",
+                "{} left out: under {:.0}% of a full pass, usually the hand settling between two passes.",
                 were(self.short, "short movement"),
                 MIN_PASS_SHARE * 100.0
             ));
@@ -525,30 +718,58 @@ mod tests {
     fn pass(counts: f64, secs: f64, fastest: f64) -> StrokeSample {
         StrokeSample {
             counts,
+            net: (counts, 0.0),
+            start: 0.0,
+            end: secs,
             secs,
             fastest,
             path: counts * 1.05,
         }
     }
 
+    /// `sample` begins `rest` seconds after the last of `run`, the other way
+    /// round when `back`.
+    fn add(run: &mut Vec<StrokeSample>, rest: f64, sample: StrokeSample, back: bool) {
+        let start = run.last().map_or(0.0, |s| s.end) + rest;
+        run.push(StrokeSample {
+            net: (if back { -1.0 } else { 1.0 } * sample.counts, 0.0),
+            start,
+            end: start + sample.secs,
+            ..sample
+        });
+    }
+
+    /// The samples as passes there and back, with a long rest after each.
+    fn there_and_back(samples: &[StrokeSample]) -> Vec<StrokeSample> {
+        let mut run = Vec::new();
+        for (i, &s) in samples.iter().enumerate() {
+            add(&mut run, 2.0, s, i % 2 == 1);
+        }
+        run
+    }
+
+    fn analyze(samples: &[StrokeSample]) -> Option<AccelAnalysis> {
+        analyze_strokes(&there_and_back(samples), None)
+    }
+
     fn verdict(samples: &[StrokeSample]) -> AccelVerdict {
-        analyze_strokes(samples, None).unwrap().verdict
+        analyze(samples).unwrap().verdict
     }
 
     #[test]
     fn test_not_enough_strokes() {
         let s = strokes(&[(800.0, 500.0), (810.0, 2000.0), (790.0, 600.0)]);
-        assert!(analyze_strokes(&s, None).is_none());
+        assert!(analyze(&s).is_none());
     }
 
     #[test]
     fn test_tiny_strokes_are_ignored() {
         let mut s = strokes(&[(800.0, 500.0), (810.0, 2000.0), (790.0, 600.0)]);
         s.extend(strokes(&[(5.0, 100.0), (9.0, 300.0), (3.0, 50.0)]));
-        assert!(analyze_strokes(&s, None).is_none());
+        assert!(analyze(&s).is_none());
         // Under 1% of a pass it is only a hand resting on the mouse
-        assert_eq!(select_passes(&s).passes.len(), 3);
-        assert_eq!(select_passes(&s).short, 1);
+        let picked = select_passes(&there_and_back(&s));
+        assert_eq!((picked.passes.len(), picked.short), (3, 1));
     }
 
     #[test]
@@ -561,7 +782,7 @@ mod tests {
             (812.0, 2000.0),
             (795.0, 2200.0),
         ]);
-        let a = analyze_strokes(&s, None).unwrap();
+        let a = analyze(&s).unwrap();
         assert_eq!(a.verdict, AccelVerdict::NoAcceleration);
         assert!((a.factor - 1.0).abs() < 0.05);
         assert_eq!(a.slow_count, 3);
@@ -583,7 +804,7 @@ mod tests {
             (1250.0, 2000.0),
             (1180.0, 2200.0),
         ]);
-        let a = analyze_strokes(&s, None).unwrap();
+        let a = analyze(&s).unwrap();
         assert_eq!(a.verdict, AccelVerdict::Acceleration);
         assert!(a.factor > 1.4);
     }
@@ -598,7 +819,7 @@ mod tests {
             (620.0, 2000.0),
             (590.0, 2200.0),
         ]);
-        let a = analyze_strokes(&s, None).unwrap();
+        let a = analyze(&s).unwrap();
         // Lost counts, not acceleration
         assert_eq!(a.verdict, AccelVerdict::LosesCounts);
         assert!(a.factor < 0.85);
@@ -609,7 +830,7 @@ mod tests {
             pinned: 40,
             fast_reports: 90,
         };
-        let a = analyze_strokes(&s, Some(clipping)).unwrap();
+        let a = analyze_strokes(&there_and_back(&s), Some(clipping)).unwrap();
         assert_eq!(a.verdict, AccelVerdict::ReportsFull(clipping));
         assert_eq!(a.verdict.label(), "inconclusive");
         let text = a.advice(true);
@@ -624,49 +845,307 @@ mod tests {
         // - slower than the slow passes, if speed were taken from the counts.
         let mut s: Vec<StrokeSample> = (0..5).map(|_| pass(800.0, 2.0, 8.0)).collect();
         s.extend((0..5).map(|i| pass(80.0 + 5.0 * i as f64, 0.3, 25.0)));
-        let a = analyze_strokes(&s, None).unwrap();
+        let a = analyze(&s).unwrap();
         assert_eq!(a.verdict, AccelVerdict::LosesCounts);
         assert!(a.factor < 0.15, "{}", a.factor);
         assert!(a.speed_ratio > 6.0);
         // The same with a slow correction after every pass
-        let settled: Vec<StrokeSample> =
-            s.iter().flat_map(|&p| [p, pass(20.0, 0.15, 6.0)]).collect();
-        assert_eq!(verdict(&settled), AccelVerdict::LosesCounts);
-        assert_eq!(select_passes(&settled).short, 10);
+        let mut settled = Vec::new();
+        for (i, &p) in s.iter().enumerate() {
+            add(&mut settled, 1.0, p, i % 2 == 1);
+            add(&mut settled, 0.4, pass(20.0, 0.15, 6.0), i % 2 == 0);
+        }
+        let a = analyze_strokes(&settled, None).unwrap();
+        assert_eq!(a.verdict, AccelVerdict::LosesCounts, "{a:?}");
+        assert_eq!((a.slow_count, a.fast_count), (5, 5));
     }
 
     #[test]
-    fn test_corrections_after_passes_are_left_out() {
-        // Settling on the mark after every pass: 20 strokes, 10 passes
-        let settle = |secs: f64, fastest: f64| {
-            let mut s = Vec::new();
+    fn test_corrections_belong_to_their_pass() {
+        // Every pass ends beyond the mark, the fast ones by far, and is
+        // brought back after a moment: from mark to mark it is 12 600 counts
+        let corrected = |secs: f64, fastest: f64, after: f64| {
+            let mut run = Vec::new();
             for i in 0..10 {
-                let (t, v) = if i < 5 { (2.0, 12.0) } else { (0.4, 60.0) };
-                s.push(pass(12_600.0, t, v));
-                s.push(pass(120.0 + 10.0 * i as f64, secs, fastest));
+                let (t, v, over) = if i < 5 {
+                    (2.0, 12.0, 200.0)
+                } else {
+                    (0.4, 60.0, 2_500.0)
+                };
+                add(&mut run, 1.0, pass(12_600.0 + over, t, v), i % 2 == 1);
+                add(&mut run, after, pass(over, secs, fastest), i % 2 == 0);
             }
-            s
+            run
         };
-        let s = settle(0.15, 8.0);
-        let a = analyze_strokes(&s, None).unwrap();
-        assert_eq!(a.verdict, AccelVerdict::NoAcceleration);
-        assert_eq!((a.slow_count, a.fast_count), (5, 5));
-        // ... of which only those over 1% of a pass are worth a word
-        let picked = select_passes(&s);
-        assert_eq!((picked.passes.len(), picked.short), (10, 9));
-        assert!(picked.left_out_note().unwrap().contains("9 short"));
         // Quick or slow, one after each full pass is a correction
-        for s in [settle(0.1, 18.0), settle(3.0, 5.0)] {
+        for (secs, fastest, after) in [(0.15, 8.0, 0.3), (0.1, 18.0, 0.3), (3.0, 5.0, 0.55)] {
+            let s = corrected(secs, fastest, after);
             let a = analyze_strokes(&s, None).unwrap();
-            assert_eq!(a.verdict, AccelVerdict::NoAcceleration, "{:?}", a);
+            assert_eq!(a.verdict, AccelVerdict::NoAcceleration, "{a:?}");
+            assert_eq!((a.slow_count, a.fast_count), (5, 5));
+            // It adds nothing to the time either
+            assert_eq!((a.factor, a.fast_median_secs), (1.0, 0.4));
+            let picked = select_passes(&s);
+            assert_eq!((picked.passes.len(), picked.short), (10, 0));
+            assert_eq!(picked.left_out_note(), None);
         }
+        // After as long a rest as before a pass it is none of either
+        let picked = select_passes(&corrected(0.15, 8.0, 1.0));
+        assert_eq!((picked.passes.len(), picked.short), (10, 10));
+        // Nor is the way from the Start button to the mark
+        let mut s = vec![pass(3_000.0, 0.8, 10.0)];
+        for i in 0..10 {
+            let (t, v) = if i < 5 { (2.0, 12.0) } else { (0.4, 60.0) };
+            add(&mut s, 0.8, pass(12_600.0, t, v), i % 2 == 1);
+        }
+        let picked = select_passes(&s);
+        assert_eq!((picked.passes.len(), picked.short), (10, 1));
+        assert!(picked.passes.iter().all(|p| p.counts == 12_600.0));
+        // ... not even a long one, before slow passes that give less counts
+        let mut s = vec![pass(3_600.0, 0.8, 10.0)];
+        for i in 0..8 {
+            let (counts, t, v) = if i < 4 {
+                (10_000.0, 2.0, 12.0)
+            } else {
+                (12_600.0, 0.4, 60.0)
+            };
+            add(&mut s, 0.8, pass(counts, t, v), i % 2 == 1);
+        }
+        assert_eq!(select_passes(&s).passes.len(), 9);
         // Even when no pass was fast enough for a verdict
-        let same_speed: Vec<StrokeSample> = (0..6)
-            .flat_map(|_| [pass(12_600.0, 2.0, 12.0), pass(300.0, 0.1, 18.0)])
-            .collect();
-        assert_eq!(verdict(&same_speed), AccelVerdict::SpeedsTooSimilar);
+        let mut same_speed = Vec::new();
+        for i in 0..6 {
+            add(&mut same_speed, 1.5, pass(12_600.0, 2.0, 12.0), i % 2 == 1);
+            add(&mut same_speed, 1.5, pass(300.0, 0.1, 18.0), i % 2 == 0);
+        }
+        let a = analyze_strokes(&same_speed, None).unwrap();
+        assert_eq!(a.verdict, AccelVerdict::SpeedsTooSimilar);
         let note = select_passes(&same_speed).left_out_note().unwrap();
+        assert!(note.contains("6 short movements were left out"), "{note}");
         assert!(note.contains("6 of them were as quick as a pass"), "{note}");
+    }
+
+    #[test]
+    fn test_a_pass_that_halts_on_the_way_is_one_pass() {
+        // Slow passes there and back; some rest for a moment on the way
+        for halted in 0..=5 {
+            for share in [0.1, 0.3, 0.5, 0.8] {
+                let mut run = Vec::new();
+                for i in 0..5 {
+                    let back = i % 2 == 1;
+                    if i < halted {
+                        add(&mut run, 0.8, pass(800.0 * share, 1.0, 8.0), back);
+                        add(&mut run, 0.4, pass(800.0 * (1.0 - share), 1.0, 8.0), back);
+                    } else {
+                        add(&mut run, 0.8, pass(800.0, 2.0, 8.0), back);
+                    }
+                }
+                for i in 5..10 {
+                    add(&mut run, 0.8, pass(800.0, 0.3, 50.0), i % 2 == 1);
+                }
+                // A stray movement aside changes nothing
+                add(&mut run, 1.5, pass(300.0, 1.0, 10.0), false);
+                let stray = run.last_mut().unwrap();
+                stray.net = (0.0, 300.0);
+                let context = format!("{halted} halted at {share}");
+                let picked = select_passes(&run);
+                assert_eq!(picked.passes.len(), 11, "{context}");
+                let a = analyze_strokes(&run, None).unwrap();
+                assert_eq!(a.verdict, AccelVerdict::NoAcceleration, "{context}");
+                assert_eq!(a.factor, 1.0, "{context}");
+            }
+        }
+        // The fewest passes, and the very first of them halts once or twice,
+        // as long as the hand rests between two passes
+        for parts in [2, 3] {
+            let mut run = Vec::new();
+            let part = 2_400.0 / parts as f64;
+            for _ in 0..parts {
+                add(&mut run, 0.8, pass(part, 2.0 / parts as f64, 25.0), false);
+            }
+            for i in 1..6 {
+                let secs = if i < 3 { 2.0 } else { 0.3 };
+                add(&mut run, 0.8, pass(2_400.0, secs, 25.0), i % 2 == 1);
+            }
+            let a = analyze_strokes(&run, None).unwrap();
+            assert_eq!((a.slow_count, a.fast_count), (3, 3), "{parts} parts");
+            assert_eq!((a.factor, a.slow_median_secs), (1.0, 2.0));
+        }
+        // The last slow pass halts and ends beyond the mark, before fast
+        // passes that give other counts: it is as long as the one before it
+        for fast in [400.0, 1_600.0] {
+            let mut run = Vec::new();
+            for i in 0..4 {
+                add(&mut run, 0.8, pass(800.0, 2.0, 8.0), i % 2 == 1);
+            }
+            add(&mut run, 0.8, pass(500.0, 1.2, 8.0), false);
+            add(&mut run, 0.4, pass(370.0, 0.8, 8.0), false);
+            for i in 5..10 {
+                add(&mut run, 0.8, pass(fast, 0.3, fast / 16.0), i % 2 == 1);
+            }
+            let a = analyze_strokes(&run, None).unwrap();
+            assert_eq!((a.slow_count, a.fast_count), (5, 5), "{a:?}");
+            assert_eq!(a.factor, fast / 800.0);
+        }
+    }
+
+    #[test]
+    fn test_passes_made_one_way_are_not_joined() {
+        // The mouse can be lifted back to the start after each pass, after
+        // the slow ones, the fast ones or all: nobody asks for one or the
+        // other. (counts, secs, how many, there and back)
+        type Series = (f64, f64, usize, bool);
+        let run = |slow: Series, fast: Series| {
+            let mut run = Vec::new();
+            // The side of the pad the mouse is on
+            let mut far = false;
+            for (counts, secs, n, turns) in [slow, fast] {
+                // Lifted, it is on the near side again
+                far &= turns;
+                for _ in 0..n {
+                    add(&mut run, 0.9, pass(counts, secs, counts / 40.0), far);
+                    far = turns && !far;
+                }
+            }
+            let a = analyze_strokes(&run, None).unwrap();
+            assert_eq!((a.slow_count, a.fast_count), (slow.2, fast.2), "{a:?}");
+            assert!((a.factor - fast.0 / slow.0).abs() < 1e-9, "{a:?}");
+            a.verdict
+        };
+        for (slow_turns, fast_turns) in [(true, false), (false, true), (false, false)] {
+            // The sensor keeps under half of the counts at speed. (Four slow
+            // passes end on the near side: a turn before the first fast one,
+            // and four of the fast ones add up to a slow one)
+            for n in [4, 5] {
+                for keeps in [0.25, 0.3, 0.45, 0.5] {
+                    let slow = (8_000.0, 1.5, n, slow_turns);
+                    let fast = (8_000.0 * keeps, 0.3, n, fast_turns);
+                    assert_eq!(run(slow, fast), AccelVerdict::LosesCounts);
+                }
+            }
+            for more in [2.0, 4.0] {
+                let slow = (2_000.0, 1.5, 5, slow_turns);
+                let fast = (2_000.0 * more, 0.3, 5, fast_turns);
+                assert_eq!(run(slow, fast), AccelVerdict::Acceleration);
+            }
+        }
+    }
+
+    #[test]
+    fn test_a_correction_adds_no_time_to_a_pass_that_lost_counts() {
+        // Of a fast pass the sensor keeps a seventh, of the slow correction
+        // after it everything
+        let mut run = Vec::new();
+        for i in 0..5 {
+            add(&mut run, 0.9, pass(12_450.0, 1.5, 100.0), i % 2 == 1);
+        }
+        for i in 5..10 {
+            add(&mut run, 0.9, pass(1_800.0, 0.3, 200.0), i % 2 == 1);
+            if i > 6 {
+                add(&mut run, 0.3, pass(900.0, 0.4, 40.0), i % 2 == 0);
+            }
+        }
+        let a = analyze_strokes(&run, None).unwrap();
+        assert_eq!(a.verdict, AccelVerdict::LosesCounts, "{a:?}");
+        assert_eq!((a.slow_count, a.fast_count), (5, 5));
+        assert_eq!(a.fast_median_secs, 0.3);
+    }
+
+    #[test]
+    fn test_equal_medians_of_uneven_fast_passes_are_no_clean_result() {
+        let run = |fast: [f64; 5]| {
+            let mut s: Vec<StrokeSample> = (0..5).map(|_| pass(800.0, 2.0, 8.0)).collect();
+            s.extend(fast.map(|counts| pass(counts, 0.3, 40.0)));
+            compare_passes(&s, None).unwrap()
+        };
+        // One that went wrong does not decide
+        let a = run([800.0, 795.0, 100.0, 805.0, 800.0]);
+        assert_eq!(a.verdict, AccelVerdict::NoAcceleration);
+        assert!(a.advice(true).contains("repeat over a longer distance"));
+        // Two of five may be a sensor that lost track
+        let a = run([800.0, 795.0, 100.0, 805.0, 120.0]);
+        assert_eq!(a.verdict, AccelVerdict::PassesDiffer);
+        for raw in [true, false] {
+            let text = a.advice(raw);
+            assert!(text.contains("typically gave the same counts"), "{text}");
+            assert!(text.contains("differ by up to 89%"), "{text}");
+            assert!(text.contains(distance_advice(raw)), "{text}");
+        }
+    }
+
+    #[test]
+    fn test_fast_passes_that_lost_counts_are_not_joined() {
+        // A sensor that stops at speed leaves a sixth to a third of a pass,
+        // which looks like a correction or like half of a halted pass
+        let mut run = Vec::new();
+        for i in 0..5 {
+            add(&mut run, 0.9, pass(12_500.0, 1.4, 150.0), i % 2 == 1);
+        }
+        let left = [2_000.0, 5_600.0, 2_500.0, 3_600.0, 2_100.0];
+        for (i, counts) in left.into_iter().enumerate() {
+            add(&mut run, 0.7, pass(counts, 0.3, 450.0), i % 2 == 0);
+        }
+        let picked = select_passes(&run);
+        assert!(picked.passes.iter().all(|p| p.secs < 1.5), "{picked:?}");
+        assert_eq!(picked.passes.len() + picked.short, 10);
+        let note = picked.left_out_note().unwrap();
+        assert!(note.contains("lost most of their counts"), "{note}");
+    }
+
+    #[test]
+    fn test_a_small_clear_difference_is_left_open() {
+        let run = |fast: f64, scatter: f64| {
+            let around = |counts: f64, secs: f64, v: f64| {
+                [-1.0, -0.4, 0.0, 0.4, 1.0]
+                    .map(|k| pass(counts * (1.0 + k * scatter / 200.0), secs, v))
+            };
+            let mut s = around(800.0, 2.0, 8.0).to_vec();
+            s.extend(around(800.0 * fast, 0.4, 40.0));
+            analyze(&s).unwrap()
+        };
+        for (fast, says) in [
+            (1.08, "8% more"),
+            (1.13, "13% more"),
+            (0.92, "8% fewer"),
+            (0.87, "13% fewer"),
+        ] {
+            let a = run(fast, 2.0);
+            assert_eq!(a.verdict, AccelVerdict::SmallDifference, "{a:?}");
+            assert!(!a.verdict.is_conclusive());
+            assert_eq!(a.verdict.label(), "inconclusive");
+            for raw in [true, false] {
+                assert!(a.title(raw).contains(says), "{}", a.title(raw));
+                let text = a.advice(raw);
+                assert!(text.contains(says) && text.contains("agree within 2%"));
+                assert!(text.contains("Repeat against a hard stop"), "{text}");
+            }
+            // As large as the scatter: the hand
+            let a = run(fast, 20.0);
+            assert_eq!(a.verdict, AccelVerdict::PassesDiffer, "{a:?}");
+        }
+        // Up to 5% a hand cannot tell
+        for fast in [0.96, 1.0, 1.04] {
+            assert_eq!(run(fast, 2.0).verdict, AccelVerdict::NoAcceleration);
+        }
+        for (fast, verdict) in [
+            (1.2, AccelVerdict::Acceleration),
+            (0.8, AccelVerdict::LosesCounts),
+        ] {
+            assert_eq!(run(fast, 2.0).verdict, verdict);
+        }
+        // Reports at their limit explain missing counts better
+        let clipping = Clipping {
+            limit: 127,
+            pinned: 40,
+            fast_reports: 90,
+        };
+        let s = strokes(&[(800.0, 400.0), (800.0, 400.0), (800.0, 400.0)]);
+        let mut s = there_and_back(&s);
+        for i in 3..6 {
+            add(&mut s, 2.0, pass(720.0, 0.3, 127.0), i % 2 == 1);
+        }
+        let a = analyze_strokes(&s, Some(clipping)).unwrap();
+        assert_eq!(a.verdict, AccelVerdict::ReportsFull(clipping));
     }
 
     #[test]
@@ -674,7 +1153,7 @@ mod tests {
         // Slow passes at a fifth of the counts are passes, not corrections
         let mut s: Vec<StrokeSample> = (0..5).map(|_| pass(400.0, 2.0, 3.0)).collect();
         s.extend((0..5).map(|_| pass(2_000.0, 0.4, 60.0)));
-        let a = analyze_strokes(&s, None).unwrap();
+        let a = analyze(&s).unwrap();
         assert_eq!(a.verdict, AccelVerdict::Acceleration);
         assert!((a.factor - 5.0).abs() < 1e-9);
     }
@@ -695,7 +1174,7 @@ mod tests {
             (1000.0, 2300.0),
             (1040.0, 2400.0),
         ]);
-        let a = analyze_strokes(&s, None).unwrap();
+        let a = analyze(&s).unwrap();
         assert!(a.factor > 1.15);
         assert_eq!(a.verdict, AccelVerdict::PassesDiffer);
         assert_eq!(a.verdict.label(), "inconclusive");
@@ -716,7 +1195,7 @@ mod tests {
         // group and call the difference scatter
         let mut s: Vec<StrokeSample> = (0..4).map(|_| pass(800.0, 2.0, 8.0)).collect();
         s.extend((0..9).map(|i| pass(1040.0 + i as f64, 0.4 + 0.01 * i as f64, 40.0)));
-        let a = analyze_strokes(&s, None).unwrap();
+        let a = analyze(&s).unwrap();
         assert_eq!((a.slow_count, a.fast_count), (4, 9));
         assert_eq!(a.verdict, AccelVerdict::Acceleration);
     }
@@ -741,12 +1220,12 @@ mod tests {
         .map(|&(counts, velocity)| pass(counts, counts / velocity, velocity / 200.0))
         .collect();
         s.push(pass(3_000.0, 0.75, 20.0));
-        let a = analyze_strokes(&s, None).unwrap();
+        let a = analyze(&s).unwrap();
         assert_eq!(a.verdict, AccelVerdict::NoAcceleration, "{}", a.factor);
         assert!((a.factor - 1.0).abs() < 0.02);
         // A long stray movement does not make every pass look short
         s.push(pass(90_000.0, 1.0, 400.0));
-        let a = analyze_strokes(&s, None).unwrap();
+        let a = analyze(&s).unwrap();
         assert_eq!(a.verdict, AccelVerdict::NoAcceleration, "{}", a.factor);
         assert_eq!(a.slow_count + a.fast_count, 11);
 
@@ -754,7 +1233,7 @@ mod tests {
         let mut s = strokes(&[(800.0, 400.0); 10]);
         s.extend(strokes(&[(800.0, 2_000.0); 6]));
         s.extend(strokes(&[(1_600.0, 1_900.0); 2]));
-        let a = analyze_strokes(&s, None).unwrap();
+        let a = analyze(&s).unwrap();
         assert_eq!(a.verdict, AccelVerdict::NoAcceleration, "{}", a.factor);
         assert!(a.advice(true).contains("differ by up to 100%"));
     }
@@ -816,7 +1295,7 @@ mod tests {
             (850.0, 1040.0),
             (950.0, 1050.0),
         ]);
-        let a = analyze_strokes(&s, None).unwrap();
+        let a = analyze(&s).unwrap();
         assert_eq!(a.verdict, AccelVerdict::SpeedsTooSimilar);
         assert!(!a.verdict.is_conclusive());
         assert!(a.confidence_percent < 50.0);
@@ -836,8 +1315,8 @@ mod tests {
         let mut many = few.clone();
         many.extend(few.clone());
         many.extend(few.clone());
-        let a_few = analyze_strokes(&few, None).unwrap();
-        let a_many = analyze_strokes(&many, None).unwrap();
+        let a_few = analyze(&few).unwrap();
+        let a_many = analyze(&many).unwrap();
         assert!(a_many.confidence_percent > a_few.confidence_percent);
         assert!(a_many.confidence_percent <= 100.0);
     }

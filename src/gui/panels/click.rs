@@ -3,8 +3,8 @@ use std::time::Instant;
 
 use super::area_clicks::{nothing_counted_note, AreaClicks};
 use super::dpi_setting::DpiSetting;
-use super::input_changed_notice;
 use super::polling::{input_lost_notice, raw_input_required_notice};
+use super::{clear_button, input_changed_notice};
 use crate::export::{
     ClickButtonExport, ClickResponseExport, ClickStickyExport, LiftOffExport, StickyButtonExport,
 };
@@ -322,7 +322,7 @@ impl ClickPanel {
                 self.reset_response(true, has_bridge);
             }
 
-            if ui.button("Reset").clicked() {
+            if clear_button(ui, "Reset") {
                 self.reset_response(false, has_bridge);
             }
         });
@@ -576,7 +576,7 @@ impl ClickPanel {
                 self.reset_sticky(true, has_bridge);
             }
 
-            if ui.button("Reset").clicked() {
+            if clear_button(ui, "Reset") {
                 self.reset_sticky(false, has_bridge);
             }
         });
@@ -948,7 +948,7 @@ impl ClickPanel {
                 self.start_liftoff();
             }
 
-            if ui.button("Reset").clicked() {
+            if clear_button(ui, "Reset") {
                 self.reset_liftoff();
             }
         });

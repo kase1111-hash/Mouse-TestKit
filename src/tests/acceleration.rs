@@ -13,8 +13,8 @@ use super::standard::{after_device_lost, TestOutcome, CUT_SHORT_VERDICT};
 use crate::terminal;
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind};
 use mouse_testkit::analysis::acceleration::{
-    compare_passes, stroke_sample, within_percent, AccelAnalysis, AccelVerdict, StrokeSample,
-    MIN_PASS_SHARE, MIN_STROKES_PER_GROUP,
+    compare_passes, distance_advice, stroke_sample, within_percent, AccelAnalysis, AccelVerdict,
+    StrokeSample, MIN_PASS_SHARE, MIN_STROKES_PER_GROUP,
 };
 use mouse_testkit::analysis::strokes::{Stroke, StrokeSegmenter};
 use mouse_testkit::analysis::stutter::ClipCheck;
@@ -39,7 +39,8 @@ pub fn run() -> TestOutcome {
     println!("It reads raw counts, before the OS applies pointer acceleration, so OS");
     println!("acceleration (Windows 'Enhance pointer precision', libinput) is NOT covered.");
     println!("\nInstructions:");
-    println!("  1. Mark a start and an end on the mousepad, or use a hard stop at each end");
+    println!("  1. Make a START and an END mark on the mousepad (or use a hard stop at each),");
+    println!("     {}", distance_advice(true));
     println!("  2. Put the mouse on the START mark and press SPACE");
     println!("  3. Move it to the END mark and press SPACE again: that is one pass");
     println!("  4. Make about 5 SLOW passes and 5 QUICK ones, in any order (at least");
@@ -224,6 +225,7 @@ fn print_result(result: &AccelAnalysis, cut_short: bool) {
         AccelVerdict::Acceleration | AccelVerdict::LosesCounts => "⚠",
         AccelVerdict::SpeedsTooSimilar
         | AccelVerdict::PassesDiffer
+        | AccelVerdict::SmallDifference
         | AccelVerdict::ReportsFull(_) => "?",
     };
     println!("\n{mark} {}", result.title(true));
@@ -241,6 +243,7 @@ fn verdict_outcome(verdict: AccelVerdict) -> TestOutcome {
         AccelVerdict::Acceleration | AccelVerdict::LosesCounts => TestOutcome::PossibleIssue,
         AccelVerdict::SpeedsTooSimilar
         | AccelVerdict::PassesDiffer
+        | AccelVerdict::SmallDifference
         | AccelVerdict::ReportsFull(_) => TestOutcome::Inconclusive,
     }
 }
@@ -321,6 +324,9 @@ impl PassRecorder {
         let path: f64 = self.strokes.iter().map(|s| s.path).sum();
         let whole = StrokeSample {
             counts,
+            net: (self.pos.0 as f64, self.pos.1 as f64),
+            start: self.strokes.first().map_or(0.0, |s| s.start),
+            end: self.strokes.last().map_or(0.0, |s| s.end),
             secs: self
                 .strokes
                 .iter()
@@ -437,6 +443,11 @@ mod tests {
         for (fast_counts, verdict, outcome) in [
             (1600, AccelVerdict::NoAcceleration, TestOutcome::NoIssues),
             (2400, AccelVerdict::Acceleration, TestOutcome::PossibleIssue),
+            (
+                1800,
+                AccelVerdict::SmallDifference,
+                TestOutcome::Inconclusive,
+            ),
             (900, AccelVerdict::LosesCounts, TestOutcome::PossibleIssue),
         ] {
             let result = compare_passes(&make(fast_counts), None).unwrap();

@@ -23,6 +23,7 @@ mod double_click;
 mod dpi;
 mod dpi_setting;
 mod jitter;
+mod measured_mouse;
 mod polling;
 mod scroll;
 mod stutter;
@@ -34,21 +35,43 @@ pub use double_click::DoubleClickPanel;
 pub use dpi::{DpiPanel, DEFAULT_DISTANCE_INCHES};
 pub use dpi_setting::{forget_typed_text, DpiSetting};
 pub use jitter::JitterPanel;
+pub use measured_mouse::MeasuredMouse;
 pub use polling::PollingPanel;
 pub use scroll::ScrollPanel;
 pub use stutter::StutterPanel;
 
+use eframe::egui;
+
 /// Tell the user that a run ended by itself because the measured input
 /// changed. For the tests that also run on the window-system pointer: there
 /// a mouse that starts to be read ends a run too.
-fn input_changed_notice(ui: &mut eframe::egui::Ui) {
-    use eframe::egui;
+fn input_changed_notice(ui: &mut egui::Ui) {
     ui.label(
         egui::RichText::new(
             "The run stopped: the measured input changed (the mouse was unplugged, its receiver or link dropped out, it was read for the first time, or another input was chosen). What was measured before that is kept. Press Start to measure again.",
         )
         .color(egui::Color32::LIGHT_RED),
     );
+}
+
+/// A button that throws away the results of the page's last run, which the
+/// app must then forget as well (see [`take_cleared`]).
+fn clear_button(ui: &mut egui::Ui, text: &str) -> bool {
+    let clicked = ui.button(text).clicked();
+    if clicked {
+        ui.data_mut(|data| data.insert_temp(cleared_id(), true));
+    }
+    clicked
+}
+
+fn cleared_id() -> egui::Id {
+    egui::Id::new("page_cleared")
+}
+
+/// Whether the page shown was cleared since the last call.
+pub fn take_cleared(ctx: &egui::Context) -> bool {
+    ctx.data_mut(|data| data.remove_temp(cleared_id()))
+        .unwrap_or(false)
 }
 
 /// Headless rendering smoke tests.
@@ -61,7 +84,6 @@ fn input_changed_notice(ui: &mut eframe::egui::Ui) {
 mod smoke_tests {
     use super::*;
     use crate::input_bridge::{RawButton, RawInputEvent, RawInputKind};
-    use eframe::egui;
     use std::time::{Duration, Instant};
 
     fn ctx() -> egui::Context {

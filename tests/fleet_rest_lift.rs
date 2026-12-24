@@ -20,7 +20,9 @@ const HANDS: [Hand; 3] = [GENTLE, BRISK, VIGOROUS];
 const REST_S: f64 = 12.0;
 
 /// DPI settings people use, from office mice to the highest on offer.
-const DPIS: [f64; 7] = [400.0, 800.0, 1600.0, 3200.0, 6400.0, 12_000.0, 26_000.0];
+const DPIS: [f64; 9] = [
+    400.0, 800.0, 1600.0, 3200.0, 6400.0, 12_000.0, 26_000.0, 30_000.0, 45_000.0,
+];
 
 fn cfg(dpi: Option<f64>) -> Config {
     Config {
@@ -255,10 +257,9 @@ fn ordinary_noise_at_rest_is_not_a_fault_at_any_dpi() {
 
 #[test]
 fn ordinary_noise_at_an_unknown_dpi_is_not_a_fault() {
-    // Up to the DPI nearly everyone uses; above it the step may say that it
-    // needs the DPI
+    // The step may say that it needs the DPI, and nothing worse
     for (what, still) in healthy_at_rest() {
-        for dpi in DPIS.into_iter().filter(|&d| d <= 3200.0) {
+        for dpi in DPIS {
             for seed in 1..=6 {
                 let r = rest_only(None, &at_rest(dpi, still, seed * 6151));
                 assert_eq!(

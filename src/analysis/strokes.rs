@@ -6,6 +6,22 @@
 //! rather than individual reports, because a single report at 1000 Hz is
 //! only one or two counts and carries almost no shape or speed information.
 
+/// Length of a path in steps of at least `step` counts, so that neither the
+/// staircase of one-count reports nor trembling lengthens it.
+pub fn path_in_steps(deltas: &[(i32, i32)], step: f64) -> f64 {
+    let (mut pos, mut last) = ((0i64, 0i64), (0i64, 0i64));
+    let mut length = 0.0;
+    for &(dx, dy) in deltas {
+        pos = (pos.0 + dx as i64, pos.1 + dy as i64);
+        let moved = distance(pos, last);
+        if moved >= step {
+            length += moved;
+            last = pos;
+        }
+    }
+    length + distance(pos, last)
+}
+
 /// A run of continuous movement.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Stroke {
@@ -92,6 +108,9 @@ struct Recording {
     anchor: (i64, i64),
     anchor_t: f64,
     anchor_reports: usize,
+    /// How far (counts) the mouse may get and still only settle after the
+    /// stroke before this; zero for a movement that began after a silence.
+    settling: f64,
 }
 
 fn distance(a: (i64, i64), b: (i64, i64)) -> f64 {
@@ -113,6 +132,7 @@ impl Recording {
             anchor: (0, 0),
             anchor_t: t,
             anchor_reports: 0,
+            settling: 0.0,
         };
         r.push(t, dx, dy, gap_s);
         r
@@ -143,7 +163,8 @@ impl Recording {
 
     /// End the stroke where the mouse came to rest. What it did since starts
     /// the next recording.
-    fn split_at_rest(mut self, gap_s: f64) -> (Stroke, Option<Recording>) {
+    fn split_at_rest(mut self, gap_s: f64) -> (Option<Stroke>, Option<Recording>) {
+        let settling = self.settling.max(self.rest_radius(gap_s));
         let deltas = self.stroke.deltas.split_off(self.anchor_reports);
         let times = self.times.split_off(self.anchor_reports);
         self.stroke.end = self.anchor_t;
@@ -154,12 +175,19 @@ impl Recording {
                 None => rest = Some(Recording::new(t, dx, dy, gap_s)),
             }
         }
+        if let Some(r) = &mut rest {
+            r.settling = settling;
+        }
         (self.finish(gap_s), rest)
     }
 
     /// The finished stroke, without the trembling of a hand that rested on
-    /// the mouse before it set off.
-    fn finish(mut self, gap_s: f64) -> Stroke {
+    /// the mouse before it set off. None if the mouse only settled after the
+    /// stroke before: the last counts of a soft stop are no stroke.
+    fn finish(mut self, gap_s: f64) -> Option<Stroke> {
+        if self.extent <= self.settling {
+            return None;
+        }
         let radius = self.rest_radius(gap_s);
         let (mut pos, mut anchor) = ((0i64, 0i64), (0i64, 0i64));
         let mut anchor_t = self.stroke.start;
@@ -181,7 +209,7 @@ impl Recording {
             self.stroke.deltas.drain(..cut);
             self.stroke.start = self.times[cut];
         }
-        self.stroke
+        Some(self.stroke)
     }
 }
 
@@ -208,7 +236,7 @@ impl StrokeSegmenter {
         };
         if t - cur.stroke.end > gap_s {
             self.current = Some(Recording::new(t, dx, dy, gap_s));
-            return Some(cur.finish(gap_s));
+            return cur.finish(gap_s);
         }
         cur.push(t, dx, dy, gap_s);
         self.current = Some(cur);
@@ -236,7 +264,7 @@ impl StrokeSegmenter {
             .take_if(|cur| now - cur.anchor_t > self.gap_s)?;
         let (stroke, rest) = cur.split_at_rest(self.gap_s);
         self.current = rest;
-        Some(stroke)
+        stroke
     }
 
     /// The stroke currently being recorded, if any.
@@ -246,7 +274,7 @@ impl StrokeSegmenter {
 
     /// Force-finish and return whatever stroke is in progress.
     pub fn flush(&mut self) -> Option<Stroke> {
-        self.current.take().map(|cur| cur.finish(self.gap_s))
+        self.current.take()?.finish(self.gap_s)
     }
 
     pub fn reset(&mut self) {
@@ -384,6 +412,30 @@ mod tests {
                 assert!((s.duration() - 0.5).abs() < 0.1, "{}", s.duration());
                 let mm = s.net_displacement().0 / counts_per_mm;
                 assert!((mm - 200.0).abs() < 2.0, "{mm}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_a_soft_stop_is_no_stroke_of_its_own() {
+        // 90 mm in a second, slowing down smoothly: the last counts take
+        // longer than the program waits after the mouse has all but stopped
+        for dpi in [400.0, 1600.0, 26_000.0] {
+            let counts = 90.0 / 25.4 * dpi;
+            let mut seg = StrokeSegmenter::new(0.25);
+            let mut strokes = Vec::new();
+            for i in 0..3 {
+                strokes.extend(follow(&mut seg, 1.6 * i as f64, 1.6, 1000.0, |t| {
+                    let s = t.min(1.0);
+                    let way = s * s * s * (10.0 - 15.0 * s + 6.0 * s * s);
+                    (counts * way, 0.0)
+                }));
+            }
+            strokes.extend(seg.flush());
+            assert_eq!(strokes.len(), 3, "{dpi} DPI");
+            for s in &strokes {
+                let share = s.net_displacement().0 / counts;
+                assert!((share - 1.0).abs() < 0.01, "{dpi} DPI: {share}");
             }
         }
     }

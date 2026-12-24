@@ -36,6 +36,9 @@ pub const NOISE_MM: f64 = 0.1;
 /// under 5 counts.
 pub const FAULT_COUNTS: f64 = 5.0;
 pub const FAULT_MM: f64 = 0.6;
+/// No mouse on sale is set higher. Without its DPI a mouse is only blamed for
+/// what would be too much even there.
+pub const HIGHEST_DPI: f64 = 50_000.0;
 /// Drift of this many units outside its busiest second is a fault.
 pub const FAST_DRIFT: f64 = 20.0;
 /// Trembling limit in pointer units (without raw input), about a pixel each.
@@ -141,6 +144,14 @@ impl Scale {
     }
 }
 
+/// The DPI, rounded up, from which trembling by `reach` counts is within the
+/// noise limit.
+fn normal_from_dpi(reach: f64) -> f64 {
+    let dpi = reach / mm_to_counts(NOISE_MM, 1.0);
+    let step = if dpi < 10_000.0 { 100.0 } else { 1000.0 };
+    (dpi / step).ceil() * step
+}
+
 /// `value` with up to `digits` decimals, without trailing zeros.
 fn trimmed(value: f64, digits: usize) -> String {
     let s = format!("{:.*}", digits, value);
@@ -240,11 +251,11 @@ pub enum RestKind {
     Drift { fast: bool, net: f64, secs: f64 },
     /// Trembling beyond the noise limit.
     Jitter { strong: bool },
-    /// Trembling that is a fault at the usual DPI settings and normal at a
-    /// very high one: the DPI was not given, so it cannot be told which.
+    /// Trembling that is too much at a usual DPI setting and normal at a high
+    /// one: the DPI was not given, so it cannot be told which.
     JitterUnlessHighDpi,
-    /// Slow one-way creep that dies away or follows a hand: at a very high DPI
-    /// a mouse pad springing back looks like that, and the DPI was not given.
+    /// One-way creep that dies away or follows a hand: at a very high DPI a
+    /// mouse pad springing back looks like that, and the DPI was not given.
     DriftUnlessHighDpi { net: f64 },
     /// The cursor was thrown `count` times, up to `largest` units, more
     /// abruptly than a hand moves a mouse.
@@ -435,14 +446,16 @@ fn drift(creep: Creep, scale: Scale) -> RestKind {
         outside_busiest,
         ..
     } = creep;
+    let fast_at = |dpi: f64| {
+        net >= Scale::Dpi(dpi).limits().1
+            || (outside_busiest >= FAST_DRIFT && counts_to_mm(net, dpi) >= NOISE_MM)
+    };
     let fast = match scale {
-        Scale::Dpi(dpi) => {
-            let mm = counts_to_mm(net, dpi);
-            if mm < SETTLING_MM {
-                return RestKind::Settling;
-            }
-            net >= scale.limits().1 || (outside_busiest >= FAST_DRIFT && mm >= NOISE_MM)
-        }
+        Scale::Dpi(dpi) if counts_to_mm(net, dpi) < SETTLING_MM => return RestKind::Settling,
+        Scale::Dpi(dpi) => fast_at(dpi),
+        // A pad springing back slows down; creep that goes on does not come
+        // from there at any DPI
+        Scale::AssumedDpi if creep.slowing => fast_at(HIGHEST_DPI),
         Scale::AssumedDpi | Scale::PointerUnits => outside_busiest >= FAST_DRIFT,
     };
     if scale == Scale::AssumedDpi && !fast && creep.slowing {
@@ -650,17 +663,24 @@ pub fn judge(
         } else if let Some(creep) = creep(&kept_nets, judged_reach) {
             by_hand.fill(false);
             // After a hand the pad has only just begun to spring back
-            let slowing = true;
+            let after_a_hand = left > 0 || bump + 1 < secs;
+            let slowing = creep.slowing || after_a_hand;
             drift(Creep { slowing, ..creep }, scale)
         } else if judged_reach <= noise {
             RestKind::Noise
         } else {
             by_hand.fill(false);
-            match scale {
-                Scale::AssumedDpi if judged_reach < fault => RestKind::JitterUnlessHighDpi,
-                _ => RestKind::Jitter {
+            // Blamed at an unknown DPI only for what is too much at any
+            let (normal, fault) = match scale {
+                Scale::AssumedDpi => Scale::Dpi(HIGHEST_DPI).limits(),
+                _ => (noise, fault),
+            };
+            if judged_reach <= normal {
+                RestKind::JitterUnlessHighDpi
+            } else {
+                RestKind::Jitter {
                     strong: judged_reach >= fault,
-                },
+                }
             }
         }
     };
@@ -852,11 +872,6 @@ impl RestJudgement {
                 )
             }
             RestKind::Jitter { strong } => {
-                let touched = if self.scale == Scale::AssumedDpi {
-                    "If your hand was on the mouse, or the mouse is set far above 3200 DPI (where this can be normal), re-run without touching it and with the DPI entered."
-                } else {
-                    touched
-                };
                 let advice = if cannot_lift {
                     "Clean the ball and its bearings; a pointing stick needs a few seconds after use to settle. If it goes on, the sensor is noisy.".to_string()
                 } else if strong {
@@ -883,9 +898,10 @@ impl RestJudgement {
                 POINTING_STICK
             ),
             RestKind::JitterUnlessHighDpi => format!(
-                "The cursor trembled up to {} from where it was, in {} separate seconds while untouched. The mouse's DPI was not given, so it cannot be told whether that is too much: up to about 3200 DPI it means a noisy sensor or {}, at a much higher DPI it is normal. Enter the mouse's DPI and run again.",
+                "The cursor trembled up to {} from where it was, in {} separate seconds while untouched. The mouse's DPI was not given, so it cannot be told whether that is too much: it is normal for a mouse set to {:.0} DPI or more, and at a lower setting it means a noisy sensor or {}. Enter the mouse's DPI and run again.",
                 judged,
                 self.moving_seconds,
+                normal_from_dpi(self.judged_reach),
                 if cannot_lift {
                     "a dirty ball"
                 } else {
@@ -1250,6 +1266,26 @@ mod tests {
         let j = judge(&recording(&moves), 5, 3, Scale::Dpi(12_000.0));
         assert_eq!(j.kind, RestKind::Settling, "{:?}", j);
         assert_eq!(j.kind.rank(), 0);
+
+        // 0.03 mm at 45000 DPI: many counts, but no fault without the DPI
+        let mut moves = Vec::new();
+        let mut last = 0;
+        for i in 1..5000 {
+            let t = i as f64 / 1000.0;
+            let at = (0.03 * (1.0 - (-t / 2.0).exp()) / 25.4 * 45_000.0) as i32;
+            if at != last {
+                moves.push((t, at - last, 0));
+                last = at;
+            }
+        }
+        assert!(last > 45, "{last}");
+        let j = judge(&recording(&moves), 5, 3, Scale::AssumedDpi);
+        assert!(
+            matches!(j.kind, RestKind::DriftUnlessHighDpi { .. }),
+            "{:?}",
+            j
+        );
+        assert!(j.movement_text(false).contains("Enter the mouse's DPI"));
     }
 
     #[test]
@@ -1262,12 +1298,26 @@ mod tests {
         let j = judge(&recording(&moves), 5, 3, Scale::AssumedDpi);
         assert_eq!(j.kind, RestKind::JitterUnlessHighDpi);
         assert!(j.movement_text(false).contains("Enter the mouse's DPI"));
-        // 30 counts are a millimetre at 800 DPI
+        // 30 counts are a millimetre at 800 DPI, and ordinary noise from
+        // 8000 DPI
         assert_eq!(kind(&hops(30), KNOWN), RestKind::Jitter { strong: true });
+        let j = judge(&recording(&hops(30)), 5, 3, Scale::AssumedDpi);
+        assert_eq!(j.kind, RestKind::JitterUnlessHighDpi);
+        let text = j.movement_text(false);
+        let from = normal_from_dpi(j.judged_reach);
+        assert!((8000.0..9000.0).contains(&from), "{from}");
+        assert!(text.contains(&format!("set to {from:.0} DPI or more")));
+        assert_eq!(kind(&hops(30), Scale::Dpi(from)), RestKind::Noise);
         assert_eq!(
-            kind(&hops(30), Scale::AssumedDpi),
-            RestKind::Jitter { strong: true }
+            kind(&hops(30), Scale::Dpi(from - 200.0)),
+            RestKind::Jitter { strong: false }
         );
+        // What is too much at any DPI needs none to be named
+        for (size, strong) in [(300, false), (1500, true)] {
+            for scale in [Scale::AssumedDpi, Scale::Dpi(HIGHEST_DPI)] {
+                assert_eq!(kind(&hops(size), scale), RestKind::Jitter { strong });
+            }
+        }
         assert_eq!(
             kind(&hops(8), Scale::PointerUnits),
             RestKind::Jitter { strong: false }

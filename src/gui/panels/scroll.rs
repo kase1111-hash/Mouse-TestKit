@@ -15,6 +15,7 @@ use std::collections::VecDeque;
 use std::time::Instant;
 
 use super::auto_test::WheelAccumulator;
+use super::clear_button;
 use crate::export::ScrollExport;
 use crate::input_bridge::{RawInputEvent, RawInputKind};
 use mouse_testkit::analysis::scroll::{WheelCheck, WheelVerdict, LOST_NOTCHES};
@@ -141,7 +142,7 @@ impl ScrollPanel {
                 self.run_raw = has_bridge;
             }
 
-            if ui.button("Reset").clicked() {
+            if clear_button(ui, "Reset") {
                 self.is_running = false;
                 self.reset();
             }

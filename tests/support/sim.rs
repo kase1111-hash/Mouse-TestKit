@@ -99,6 +99,8 @@ pub struct Mouse {
     pub keeps_excess: bool,
     /// Sensor or firmware rate at which the position is updated (Hz).
     pub sensor_hz: f64,
+    /// Standard deviation of the moments it does so around an even beat (us).
+    pub wobble_us: f64,
     /// Standard deviation of the computer's time stamps (us). Stamps are
     /// only ever late, never early.
     pub stamp_noise_us: f64,
@@ -113,6 +115,7 @@ impl Mouse {
             limit: 32767,
             keeps_excess: true,
             sensor_hz: 20_000.0,
+            wobble_us: 0.0,
             stamp_noise_us: 15.0,
         }
     }
@@ -145,6 +148,11 @@ impl Mouse {
 
     pub fn sensor(mut self, hz: f64) -> Self {
         self.sensor_hz = hz;
+        self
+    }
+
+    pub fn wobble_us(mut self, us: f64) -> Self {
+        self.wobble_us = us;
         self
     }
 
@@ -275,10 +283,27 @@ impl<'a> Sensor<'a> {
         s
     }
 
+    /// The time of the sensor's last frame before `t`.
+    fn frame(&self, t: f64) -> f64 {
+        let hz = self.mouse.sensor_hz;
+        let beat = (t * hz).floor();
+        if self.mouse.wobble_us == 0.0 {
+            return beat / hz;
+        }
+        let at = |k: f64| {
+            let off = Rng(k as i64 as u64).normal().clamp(-3.0, 3.0);
+            k / hz + off * self.mouse.wobble_us * 1e-6
+        };
+        [beat + 1.0, beat, beat - 1.0]
+            .map(at)
+            .into_iter()
+            .find(|&frame| frame <= t)
+            .unwrap_or(at(beat - 2.0))
+    }
+
     /// Whole counts at the sensor's last frame before `t`.
     fn at(&self, t: f64) -> (i64, i64) {
-        let hz = self.mouse.sensor_hz;
-        let (x, y) = (self.path)((t * hz).floor() / hz);
+        let (x, y) = (self.path)(self.frame(t));
         // Off the count boundary, as a hand never starts exactly on one
         (
             (self.mouse.counts(x) + 0.37).floor() as i64,
@@ -729,5 +754,11 @@ pub fn fleet() -> Vec<Mouse> {
     // Sensors or firmware slower than the poll rate
     fleet.push(Mouse::usb("1 kHz port, 500 Hz firmware", 1600.0, 1000.0).sensor(500.0));
     fleet.push(Mouse::usb("1 kHz port, 750 Hz firmware", 1600.0, 1000.0).sensor(750.0));
+    // ... whose timer drifts and wobbles across the polls
+    fleet.push(
+        Mouse::usb("2 kHz port, 1 kHz firmware, uneven", 1600.0, 2000.0)
+            .sensor(999.7)
+            .wobble_us(120.0),
+    );
     fleet
 }

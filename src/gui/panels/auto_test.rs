@@ -198,13 +198,18 @@ impl AutoTestPanel {
         self.device = Some(device);
     }
 
+    /// Whether the device can be lifted, as the user said on this page.
+    pub fn liftable(&self) -> bool {
+        !self.no_lift
+    }
+
     /// Settings of the next run.
     fn next_config(&self, has_bridge: bool) -> Config {
         Config {
             timing_reliable: has_bridge,
             dpi: self.dpi.known(),
             include_scroll: !self.no_wheel,
-            include_lift: !self.no_lift,
+            include_lift: self.liftable(),
             device: self.device.clone(),
             ..Config::default()
         }
@@ -721,6 +726,10 @@ impl AutoTestPanel {
                                 (
                                     "Movement: polling rate",
                                     match (m.polling_hz, m.polling_nominal_hz) {
+                                        (Some(h), _) if m.rate_slow_hz.is_some() => {
+                                            let slow = m.rate_slow_hz.unwrap_or(h);
+                                            format!("changed between {} and {} Hz", slow, h)
+                                        }
                                         (Some(h), Some(n)) => {
                                             format!("{} Hz (nominal {} Hz)", h, n)
                                         }
@@ -744,9 +753,9 @@ impl AutoTestPanel {
                                 (
                                     "Movement: unstable intervals",
                                     or_not_tested(
-                                        report.stutter_rate_percent().map(|_| {
-                                            format!("{:.1}%", m.unstable_interval_percent)
-                                        }),
+                                        report
+                                            .unstable_interval_percent()
+                                            .map(|rate| format!("{:.1}%", rate)),
                                     ),
                                 ),
                                 (

@@ -12,6 +12,7 @@ use egui_plot::{HLine, Line, Plot, PlotPoints};
 use std::collections::VecDeque;
 use std::time::Instant;
 
+use super::clear_button;
 use super::polling::{input_lost_notice, raw_input_required_notice};
 use crate::export::StutterExport;
 use crate::input_bridge::{RawInputEvent, RawInputKind};
@@ -35,7 +36,9 @@ fn rating_color(rating: StutterRating) -> egui::Color32 {
         StutterRating::Inconclusive | StutterRating::Unexplained => egui::Color32::YELLOW,
         StutterRating::Excellent => egui::Color32::GREEN,
         StutterRating::Good => egui::Color32::LIGHT_GREEN,
-        StutterRating::Fair | StutterRating::Lossy => egui::Color32::YELLOW,
+        StutterRating::Fair | StutterRating::Lossy | StutterRating::RateChanged => {
+            egui::Color32::YELLOW
+        }
         StutterRating::Poor => egui::Color32::RED,
     }
 }
@@ -59,6 +62,9 @@ pub struct StutterPanel {
     last_saved_threshold: f64,
     /// The mouse's DPI, if the user set it (see `StutterDetector::set_dpi`).
     dpi: Option<f64>,
+    /// False for a trackball or pointing stick (see
+    /// `StutterDetector::set_liftable`).
+    liftable: bool,
     /// The run was ended because raw input stopped (see
     /// [`super::polling::input_lost_notice`]).
     stopped_for_input: bool,
@@ -76,6 +82,7 @@ impl StutterPanel {
             threshold_multiplier: DEFAULT_STUTTER_MULTIPLIER,
             last_saved_threshold: DEFAULT_STUTTER_MULTIPLIER,
             dpi: None,
+            liftable: true,
             stopped_for_input: false,
         }
     }
@@ -90,6 +97,11 @@ impl StutterPanel {
     pub fn set_dpi(&mut self, dpi: Option<f64>) {
         self.dpi = dpi;
         self.detector.set_dpi(dpi);
+    }
+
+    pub fn set_liftable(&mut self, liftable: bool) {
+        self.liftable = liftable;
+        self.detector.set_liftable(liftable);
     }
 
     /// Get the current threshold multiplier
@@ -155,7 +167,7 @@ impl StutterPanel {
                 self.start();
             }
 
-            if ui.button("Reset").clicked() {
+            if clear_button(ui, "Reset") {
                 self.reset();
             }
 
@@ -465,6 +477,7 @@ impl StutterPanel {
     fn clear(&mut self) {
         self.detector = StutterDetector::new(self.threshold_multiplier);
         self.detector.set_dpi(self.dpi);
+        self.detector.set_liftable(self.liftable);
         self.stopped_for_input = false;
         self.deltas.clear();
         self.epoch = Instant::now();
@@ -494,6 +507,7 @@ impl StutterPanel {
             max_delta_ms: self.detector.judged_max_ms().unwrap_or(0.0),
             polling_rate_hz: self.detector.polling_hz().unwrap_or(0.0),
             delivered_hz: self.detector.delivered().avg_hz(),
+            changed_between_hz: self.detector.rate_change().map(|c| c.rates()),
             threshold_multiplier: self.threshold_multiplier,
             stutter_rate_percent: self.detector.stutter_rate_percent(),
             deltas: self.deltas.iter().cloned().collect(),

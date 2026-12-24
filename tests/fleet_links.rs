@@ -6,7 +6,10 @@
 mod sim;
 
 use mouse_testkit::analysis::diagnostics::{Config, Finding, Phase, Report, Severity, Verdict};
-use mouse_testkit::analysis::polling::{window_reading, Shortfall};
+use mouse_testkit::analysis::polling::{
+    rate_notes, usb_nominal_rate, window_reading, DeliveredStats, PollingStats, RateChange,
+    RateWatch, Shortfall,
+};
 use mouse_testkit::analysis::stutter::{StutterDetector, StutterRating};
 use sim::*;
 use std::f64::consts::TAU;
@@ -97,7 +100,10 @@ impl Judged {
         !self.auto.findings.iter().any(fault)
             && !matches!(
                 self.page.rating(),
-                StutterRating::Fair | StutterRating::Lossy | StutterRating::Poor
+                StutterRating::Fair
+                    | StutterRating::Lossy
+                    | StutterRating::RateChanged
+                    | StutterRating::Poor
             )
     }
 
@@ -112,6 +118,71 @@ impl Judged {
             self.page.lost_percent(),
             self.page.recent_stutters().count(),
             self.page.notes()
+        )
+    }
+}
+
+/// The same movement on the Polling page: a reading of the last second ten
+/// times a second.
+struct Polled {
+    stats: PollingStats,
+    delivered: DeliveredStats,
+    batched: bool,
+    change: Option<RateChange>,
+}
+
+fn poll(motion: &[Motion]) -> Polled {
+    let mut p = Polled {
+        stats: PollingStats::new(),
+        delivered: DeliveredStats::default(),
+        batched: false,
+        change: None,
+    };
+    let end = motion.last().map_or(0.0, |m| m.t);
+    for tick in 1..=(end * 10.0) as usize + 1 {
+        let now = tick as f64 / 10.0;
+        let from = motion.partition_point(|m| m.t < now - 1.0);
+        let to = motion.partition_point(|m| m.t <= now);
+        let window: Vec<(f64, i32, i32)> = motion[from..to]
+            .iter()
+            .map(|m| (m.t * 1000.0, m.dx, m.dy))
+            .collect();
+        if let Some(reading) = window_reading(&window) {
+            p.stats.update(reading.poll_hz());
+            p.delivered.update(&reading);
+            p.batched |= reading.batching.is_some();
+        }
+    }
+    let mut rate = RateWatch::default();
+    for m in motion {
+        rate.report(m.t * 1000.0, m.dx, m.dy);
+    }
+    p.change = rate.change();
+    p
+}
+
+impl Polled {
+    fn notes(&self) -> Vec<String> {
+        if self.stats.samples == 0 {
+            return Vec::new();
+        }
+        rate_notes(
+            self.stats.avg_hz,
+            &self.delivered,
+            self.batched,
+            self.change,
+        )
+    }
+
+    fn told(&self) -> String {
+        let s = &self.stats;
+        format!(
+            "polling page min {} max {} avg {:.0} Hz, {} readings, {:#?}",
+            s.min_hz,
+            s.max_hz,
+            s.avg_hz,
+            s.samples,
+            self.notes()
         )
     }
 }
@@ -270,6 +341,31 @@ fn read_late(motion: &[Motion], late_us: f64, rng: &mut Rng) -> Vec<Motion> {
         Motion { t, ..*m }
     };
     motion.iter().map(read).collect()
+}
+
+/// A mouse made for `fast` reports a second that sends only `slow` of them
+/// while `is_slow`: the counts wait for the next one.
+fn throttled(
+    motion: &[Motion],
+    fast: f64,
+    slow: f64,
+    is_slow: &dyn Fn(f64) -> bool,
+) -> Vec<Motion> {
+    let every = (fast / slow).round() as usize;
+    let (mut dx, mut dy) = (0, 0);
+    let mut out = Vec::new();
+    for m in motion {
+        dx += m.dx;
+        dy += m.dy;
+        let poll = (m.t * fast) as usize;
+        if !is_slow(m.t) || poll.is_multiple_of(every) {
+            if dx != 0 || dy != 0 {
+                out.push(Motion { t: m.t, dx, dy });
+            }
+            (dx, dy) = (0, 0);
+        }
+    }
+    out
 }
 
 /// Handed over by the computer once every `ms`.
@@ -439,7 +535,7 @@ fn hands_that_brake_flick_and_bump_are_not_faults() {
 #[test]
 fn a_trackball_struck_and_stopped_is_not_a_fault() {
     let mut wrong = Vec::new();
-    for hz in [250.0, 1000.0, 4000.0] {
+    for hz in [125.0, 250.0, 1000.0, 4000.0] {
         let m = Mouse::usb("trackball", 800.0, hz);
         for seed in 0..4 {
             // 0.7 m/s after 3 ms, and still again after 4 ms
@@ -481,6 +577,16 @@ fn a_trackball_struck_and_stopped_is_not_a_fault() {
                 wrong.push(format!("{} Hz: {}: {}", hz, f.title, f.detail));
             }
             assert!(auto.metrics.movement_gaps > 10);
+            // The Stutter page knows the DPI, and that this is no mouse
+            let mut page = StutterDetector::default();
+            page.set_dpi(Some(m.dpi));
+            page.set_liftable(false);
+            for m in &motion {
+                page.feed(m.t, m.dx, m.dy);
+            }
+            if page.freezes() > 0 || page.rating() == StutterRating::Fair {
+                wrong.push(format!("{} Hz page: {:?}", hz, page.notes()));
+            }
         }
     }
     report_all(wrong);
@@ -650,6 +756,45 @@ fn a_slower_clock_read_late_loses_no_reports() {
                 noise_us,
                 j.told()
             ));
+        }
+    }
+    report_all(wrong);
+}
+
+/// A clock at half the rate of its port drifts past the polls and wobbles:
+/// some intervals are one poll long and some three, but every report comes.
+#[test]
+fn a_wobbling_clock_at_half_the_rate_loses_no_reports() {
+    let mut wrong = Vec::new();
+    let usb = |port: f64, wobble_us: f64| {
+        Mouse::usb("own pace", 1600.0, port)
+            .sensor(port / 2.0 * 0.9997)
+            .wobble_us(wobble_us)
+    };
+    for m in [
+        usb(500.0, 250.0),
+        usb(1000.0, 250.0),
+        usb(2000.0, 120.0),
+        usb(4000.0, 60.0),
+        usb(8000.0, 60.0),
+    ] {
+        for seed in [1, 2] {
+            let motion = healthy(&m, &BRISK.circles(), &mut Rng(seed));
+            let j = judge_steady(&m, true, &motion);
+            let p = poll(&motion);
+            let half = usb_nominal_rate(m.link.rate_hz() / 2.0);
+            if !j.is_clean()
+                || j.auto.metrics.polling_nominal_hz != half
+                || p.notes().iter().any(|note| note.contains("Only about"))
+            {
+                wrong.push(format!(
+                    "{} Hz seed {}: {}\n{}",
+                    m.link.rate_hz(),
+                    seed,
+                    j.told(),
+                    p.told()
+                ));
+            }
         }
     }
     report_all(wrong);
@@ -973,6 +1118,204 @@ fn both_front_ends_agree_on_noticeable_stutters() {
     report_all(wrong);
 }
 
+/// Dropouts of 20-90 ms take up much of the time and leave the reports in
+/// between steady, as a clock of the mouse's own does.
+#[test]
+fn short_dropouts_are_never_called_no_fault() {
+    let mut wrong = Vec::new();
+    for hz in [250.0, 500.0, 1000.0, 4000.0, 8000.0] {
+        for (every_s, ms) in [
+            (0.3, 20.0),
+            (0.3, 40.0),
+            (0.5, 60.0),
+            (0.5, 90.0),
+            (1.0, 60.0),
+        ] {
+            for how in [LinkState::Loses, LinkState::Holds] {
+                let m = Mouse::usb("loose cable", 1600.0, hz);
+                let secs = if is_fast(&m) { 5.0 } else { STEP_SECS };
+                let link = outages(every_s, ms, how);
+                let mut rng = Rng(7);
+                let motion = reports(&m, 0.0, secs, &BRISK.circles(), &link, &mut rng);
+                let j = judge(&m, true, &motion);
+                let p = poll(&motion);
+                let notes = j.page.notes().into_iter().map(|(note, _)| note);
+                let mut told = j.movement().into_iter().chain(notes).chain(p.notes());
+                if told.any(|text| text.contains("sets this pace itself"))
+                    || j.auto.metrics.own_pace
+                {
+                    wrong.push(format!(
+                        "{} Hz, {} ms every {} s, {:?}: {}\n{}",
+                        hz,
+                        ms,
+                        every_s,
+                        how,
+                        j.told(),
+                        p.told()
+                    ));
+                }
+            }
+        }
+    }
+    report_all(wrong);
+}
+
+/// A pace said to be the mouse's own is slower than a rate its port has.
+#[test]
+fn an_own_pace_names_no_impossible_rate() {
+    let mut wrong = Vec::new();
+    for (port, ratio, noise_us) in [
+        (1000.0, 0.75, 15.0),
+        (4000.0, 0.86, 80.0),
+        (8000.0, 0.86, 40.0),
+        (8000.0, 0.6, 40.0),
+    ] {
+        let m = Mouse::usb("own pace", 3200.0, port).noise_us(noise_us);
+        let m = m.sensor(port * ratio);
+        let motion = healthy(&m, &BRISK.circles(), &mut Rng(1));
+        let j = judge_steady(&m, true, &motion);
+        let p = poll(&motion[..motion.len() / 3]);
+        let notes = j.page.notes().into_iter().map(|(note, _)| note);
+        let asks = format!("the computer asks {} times", port);
+        for text in j.movement().into_iter().chain(notes).chain(p.notes()) {
+            if text.contains("the computer asks") && !text.contains(&asks) {
+                wrong.push(format!("{} Hz x {}: {}", port, ratio, text));
+            }
+        }
+    }
+    // A Bluetooth mouse with many reports a delivery, read late
+    let m = Mouse::bluetooth("Bluetooth", 1600.0, 11.25, 1000.0).noise_us(1000.0);
+    let motion = healthy(&m, &BRISK.circles(), &mut Rng(1));
+    let j = judge(&m, true, &motion);
+    let notes = j.page.notes().into_iter().map(|(note, _)| note);
+    let texts = j.movement().into_iter().chain(notes);
+    wrong.extend(texts.filter(|text| text.contains("sets this pace itself")));
+    report_all(wrong);
+}
+
+/// With few counts in a report, what the faster stretches show counts, and
+/// when there are none a clean result says what it could not check.
+#[test]
+fn lost_reports_at_few_counts_are_found_or_not_ruled_out() {
+    let mut wrong = Vec::new();
+    for (hz, dpi, hand) in [
+        (8000.0, 800.0, BRISK),
+        (8000.0, 1600.0, GENTLE),
+        (4000.0, 800.0, GENTLE),
+        (8000.0, 400.0, VIGOROUS),
+    ] {
+        for (miss, seed) in [(0.0, 1), (0.25, 1), (0.25, 2), (0.4, 3)] {
+            let m = Mouse::receiver("lossy", dpi, hz, miss);
+            let motion = healthy(&m, &hand.circles(), &mut Rng(seed));
+            let j = judge(&m, true, &motion);
+            let page = j.page.rating() == StutterRating::Lossy;
+            let claims = j.found("Steady movement").or(j.found("late reports"));
+            let open = |text: &str| text.contains("too few counts to tell whether some get lost");
+            let honest = |text: &str| open(text) || j.auto.metrics.delivered_hz.is_some();
+            let right = if miss == 0.0 {
+                j.is_clean()
+            } else {
+                j.alarmed() || (!page && claims.is_none_or(honest))
+            };
+            if !right {
+                wrong.push(format!(
+                    "{} Hz, {} DPI, {}, {} lost: {}",
+                    hz,
+                    dpi,
+                    hand.name,
+                    miss,
+                    j.told()
+                ));
+            }
+        }
+    }
+    report_all(wrong);
+}
+
+/// Stalls of 20-50 ms are what is wrong, not the speed of the hand, also
+/// when they and few counts a report leave no one report rate to name.
+#[test]
+fn stalls_at_few_counts_read_late_are_told_by_both() {
+    let mut wrong = Vec::new();
+    let mut undecided = 0;
+    for (hz, dpi, hand) in [
+        (8000.0, 800.0, BRISK),
+        (8000.0, 1600.0, GENTLE),
+        (4000.0, 800.0, GENTLE),
+    ] {
+        for (every_s, ms) in [(1.0, 50.0), (0.3, 20.0)] {
+            for late_us in [150.0, 300.0] {
+                let m = Mouse::usb("loose cable", dpi, hz);
+                let link = outages(every_s, ms, LinkState::Holds);
+                let mut rng = Rng(8);
+                let motion = reports(&m, 0.0, 7.0, &hand.circles(), &link, &mut rng);
+                let j = judge(&m, true, &read_late(&motion, late_us, &mut rng));
+                let open = j.found("Polling rate not clear");
+                undecided += usize::from(open.is_some());
+                if j.found("stutters").is_none()
+                    || j.auto.stutter_rate_percent().is_none()
+                    || j.found("Not enough fast movement").is_some()
+                    || open.is_some_and(|text| text.contains("stutter checks"))
+                    || !matches!(j.page.rating(), StutterRating::Fair | StutterRating::Poor)
+                {
+                    wrong.push(format!(
+                        "{} Hz, {} DPI, {} ms every {} s, {} us late: {}",
+                        hz,
+                        dpi,
+                        ms,
+                        every_s,
+                        late_us,
+                        j.told()
+                    ));
+                }
+            }
+        }
+    }
+    report_all(wrong);
+    assert!(undecided > 0, "no run left the rate open");
+}
+
+/// When half are lost at random, the typical interval is two polls long.
+#[test]
+fn half_the_reports_lost_is_not_half_the_rate() {
+    let mut wrong = Vec::new();
+    for hz in [250.0, 500.0, 1000.0, 2000.0] {
+        for (miss, seed) in [(0.48, 1), (0.5, 2), (0.5, 3), (0.5, 4), (0.52, 5)] {
+            let m = Mouse::receiver("lossy", 1600.0, hz, miss);
+            let motion = healthy(&m, &BRISK.circles(), &mut Rng(seed));
+            let j = judge(&m, true, &motion);
+            let half = format!("running at {} Hz", hz / 2.0);
+            let lost = j.found("Reports are being lost").unwrap_or_default();
+            if j.movement().iter().any(|text| text.contains(&half))
+                || !lost.contains(&format!("of {} reports", hz))
+            {
+                wrong.push(format!("{} Hz, {} lost: {}", hz, miss, j.told()));
+            }
+        }
+    }
+    report_all(wrong);
+}
+
+/// A computer that reads the reports a fraction of a poll late is no fault
+/// of the mouse.
+#[test]
+fn a_healthy_mouse_read_late_has_no_unsteady_rate() {
+    let mut wrong = Vec::new();
+    for hz in [500.0, 1000.0, 2000.0] {
+        for late_us in [200.0, 230.0, 300.0] {
+            let m = Mouse::usb("wired", 1600.0, hz);
+            let mut rng = Rng(11);
+            let motion = healthy(&m, &BRISK.circles(), &mut rng);
+            let motion = read_late(&motion, late_us, &mut rng);
+            let j = judge(&m, true, &motion);
+            if !j.is_clean() {
+                wrong.push(format!("{} Hz, {} us late: {}", hz, late_us, j.told()));
+            }
+        }
+    }
+    report_all(wrong);
+}
+
 /// What was measured is said, not that every report came: a few lost ones
 /// do not show in the intervals.
 #[test]
@@ -1001,7 +1344,7 @@ fn both_front_ends_agree_on_stutters() {
                 j.found("Occasional stutters").is_some() || j.found("Frequent stutters").is_some();
             let right = match j.page.rating() {
                 StutterRating::Fair | StutterRating::Poor => auto,
-                StutterRating::Lossy => j.alarmed(),
+                StutterRating::Lossy | StutterRating::RateChanged => j.alarmed(),
                 _ => !auto,
             };
             if !right {
@@ -1091,6 +1434,240 @@ fn too_slow_for_8_khz_says_what_to_do() {
     assert!(detail.contains("1600"), "{}", detail);
 }
 
+/// The rate is that of a mouse, or none is shown, however late a busy
+/// computer reads the reports.
+#[test]
+fn the_polling_page_shows_only_rates_a_mouse_can_have() {
+    let mut wrong = Vec::new();
+    for (hz, dpi, late_us, grouped_ms) in [
+        (8000.0, 1600.0, 200.0, 0.0),
+        (8000.0, 1600.0, 300.0, 0.0),
+        (8000.0, 1600.0, 0.0, 1.0),
+        (8000.0, 800.0, 200.0, 0.0),
+        (4000.0, 800.0, 0.0, 1.0),
+    ] {
+        for hand in [GENTLE, BRISK, VIGOROUS] {
+            let m = Mouse::usb("fast", dpi, hz);
+            let mut rng = Rng(4);
+            let mut motion = reports(&m, 0.0, 5.0, &hand.circles(), &always_up, &mut rng);
+            if late_us > 0.0 {
+                motion = read_late(&motion, late_us, &mut rng);
+            }
+            if grouped_ms > 0.0 {
+                motion = handed_over(&motion, grouped_ms);
+            }
+            let p = poll(&motion);
+            let s = &p.stats;
+            let right = |shown: f64| (shown / hz - 1.0).abs() < 0.2;
+            let fits = right(s.min_hz.into())
+                && right(s.max_hz.into())
+                && usb_nominal_rate(s.avg_hz) == Some(hz as u32);
+            if s.samples > 0 && !(fits && p.notes().is_empty()) {
+                wrong.push(format!(
+                    "{} Hz, {} DPI, {}, {} us late, every {} ms: {}",
+                    hz,
+                    dpi,
+                    hand.name,
+                    late_us,
+                    grouped_ms,
+                    p.told()
+                ));
+            }
+            // At 1600 DPI there is enough to read
+            if s.samples == 0 && dpi >= 1600.0 && hand.name != GENTLE.name {
+                wrong.push(format!("{} Hz, {}: no reading", hz, hand.name));
+            }
+        }
+    }
+    report_all(wrong);
+}
+
+/// Unevenly stamped, too: pairs of 2-count reports with nothing in between
+/// are 4000 a second.
+#[test]
+fn eight_khz_moved_slowly_and_read_late_is_no_4_khz() {
+    let mut wrong = Vec::new();
+    let small = Hand {
+        name: "wrist",
+        radius_mm: 15.0,
+        turns_per_s: 2.5,
+    };
+    for (dpi, hand) in [(800.0, GENTLE), (800.0, small), (400.0, BRISK)] {
+        for late_us in [60.0, 100.0, 200.0] {
+            let m = Mouse::usb("8 kHz", dpi, 8000.0);
+            let mut rng = Rng(8);
+            let motion = reports(&m, 0.0, 6.0, &hand.circles(), &always_up, &mut rng);
+            let motion = read_late(&motion, late_us, &mut rng);
+            let mut page = StutterDetector::default();
+            for m in &motion {
+                page.feed(m.t, m.dx, m.dy);
+            }
+            let p = poll(&motion);
+            let slow = p.stats.samples > 0 && p.stats.min_hz < 6500;
+            if slow || page.polling_hz().is_some_and(|hz| hz < 6500.0) {
+                wrong.push(format!(
+                    "{} DPI {}, {} us late: page {:?}, {}",
+                    dpi,
+                    hand.name,
+                    late_us,
+                    page.polling_hz(),
+                    p.told()
+                ));
+            }
+        }
+    }
+    report_all(wrong);
+}
+
+// ── A rate that changes ────────────────────────────────────────────────
+
+/// Power saving, a slow wake-up or a throttled receiver: every test names
+/// the change and both rates, and none calls the slow reports late.
+#[test]
+fn a_report_rate_that_changes_is_told_alike_by_every_test() {
+    let mut wrong = Vec::new();
+    for (fast, slow, slow_secs, every) in [
+        (1000.0, 500.0, 1.0, 2.0),
+        (1000.0, 500.0, 3.0, 6.0),
+        (1000.0, 125.0, 1.5, 12.0),
+        (1000.0, 125.0, 6.0, 12.0),
+        (500.0, 125.0, 3.0, 6.0),
+        (4000.0, 1000.0, 2.0, 4.0),
+        (8000.0, 1000.0, 3.0, 6.0),
+        (8000.0, 4000.0, 2.0, 4.0),
+    ] {
+        let m = Mouse::usb("throttled", 1600.0, fast);
+        let motion = healthy(&m, &BRISK.circles(), &mut Rng(2));
+        let motion = throttled(&motion, fast, slow, &|t| t % every < slow_secs);
+        let j = judge(&m, true, &motion);
+        let p = poll(&motion);
+        let text = format!("changed between {} and {} Hz", slow, fast);
+        let auto = j.found("report rate changed").unwrap_or_default();
+        let rates = (j.auto.metrics.rate_slow_hz, j.auto.metrics.rate_fast_hz);
+        let blamed = ["stutters", "Unstable", "being lost", "own pace"];
+        if !auto.contains(&text)
+            || rates != (Some(slow as u32), Some(fast as u32))
+            || blamed.iter().any(|title| j.found(title).is_some())
+            || j.page.rating() != StutterRating::RateChanged
+            || !j.page.notes().iter().any(|(note, _)| note == auto)
+            || p.notes() != [auto]
+        {
+            wrong.push(format!(
+                "{}/{} Hz, {} of {} s: {}\n{}",
+                fast,
+                slow,
+                slow_secs,
+                every,
+                j.told(),
+                p.told()
+            ));
+        }
+    }
+    report_all(wrong);
+}
+
+/// A failing link that sends 20 or 40 reports a second for some seconds:
+/// more than "less smooth", and nothing is shown that was not measured.
+#[test]
+fn a_rate_that_drops_below_that_of_a_screen_is_told_as_such() {
+    for (slow, secs) in [(40.0, 4.0), (20.0, 5.0)] {
+        let m = Mouse::usb("failing link", 1600.0, 1000.0);
+        let motion = healthy(&m, &BRISK.circles(), &mut Rng(2));
+        let motion = throttled(&motion, 1000.0, slow, &|t| t > 5.0 && t < 5.0 + secs);
+        let j = judge(&m, true, &motion);
+        let auto = j.found("report rate changed").unwrap_or_default();
+        assert!(auto.contains("moves in visible steps"), "{}", j.told());
+        let page = j.page.notes();
+        assert!(page.iter().any(|(note, _)| note == auto), "{}", j.told());
+        assert_eq!(poll(&motion).notes(), [auto]);
+        assert!(j.auto.stutter_rate_percent().is_some());
+        assert_eq!(j.auto.unstable_interval_percent(), None);
+        // All of the fast movement is counted, not only the slow part
+        let counted = j.auto.metrics.move_intervals;
+        assert!(counted > 4000, "{}", counted);
+    }
+}
+
+/// Stutters are found next to a change of the rate.
+#[test]
+fn a_changing_rate_hides_no_stutters() {
+    let mut wrong = Vec::new();
+    for (fast, slow) in [(1000.0, 500.0), (1000.0, 125.0), (8000.0, 1000.0)] {
+        let m = Mouse::usb("throttled", 1600.0, fast);
+        // 4 % of the time, longer than any poll
+        let link = outages(1.0, 40.0, LinkState::Holds);
+        let motion = reports(&m, 0.0, STEP_SECS, &BRISK.circles(), &link, &mut Rng(2));
+        let motion = throttled(&motion, fast, slow, &|t| t % 6.0 < 3.0);
+        let j = judge(&m, true, &motion);
+        let stutters = j
+            .found("Occasional stutters")
+            .or(j.found("Frequent stutters"));
+        let page = matches!(j.page.rating(), StutterRating::Fair | StutterRating::Poor);
+        if stutters.is_none() || !page || j.found("report rate changed").is_none() {
+            wrong.push(format!("{}/{} Hz: {}", fast, slow, j.told()));
+        }
+    }
+    report_all(wrong);
+}
+
+/// A hand that slows down, stops or turns, lost reports and another DPI in
+/// the middle of the run do not change the rate.
+#[test]
+fn a_steady_rate_is_not_said_to_change() {
+    let mut wrong = Vec::new();
+    let mut check = |what: String, motion: &[Motion]| {
+        let mut page = StutterDetector::default();
+        for m in motion {
+            page.feed(m.t, m.dx, m.dy);
+        }
+        let p = poll(motion);
+        if page.rate_change().is_some() || p.change.is_some() {
+            wrong.push(format!("{}: {:?}, {}", what, page.rate_change(), p.told()));
+        }
+    };
+    for hz in [125.0, 1000.0, 8000.0] {
+        for dpi in [800.0, 3200.0] {
+            let m = Mouse::usb("steady", dpi, hz);
+            let run = |path: &dyn Fn(f64) -> (f64, f64), rng: u64| {
+                reports(&m, 0.0, 10.0, path, &always_up, &mut Rng(rng))
+            };
+            // From 60 cm/s down to 2 and up again
+            let circle = BRISK.circles();
+            let slowing = |t: f64| circle(0.52 * t + 0.48 / 0.8 * (0.8 * t).sin());
+            check(
+                format!("{} Hz, {} DPI, slowing", hz, dpi),
+                &run(&slowing, 1),
+            );
+            let zigzag = side_to_side(80.0, 0.2, 0.0);
+            check(format!("{} Hz, {} DPI, zigzag", hz, dpi), &run(&zigzag, 2));
+            let pauses = stopping(BRISK, 0.8, 0.08, 0.05);
+            check(format!("{} Hz, {} DPI, pauses", hz, dpi), &run(&pauses, 3));
+        }
+        for miss in [0.1, 0.3, 0.5] {
+            let m = Mouse::receiver("lossy", 1600.0, hz, miss);
+            let circle = BRISK.circles();
+            let motion = reports(&m, 0.0, 10.0, &circle, &always_up, &mut Rng(5));
+            check(format!("{} Hz, {} lost", hz, miss), &motion);
+            // Lossy for a while only
+            let steady = Mouse::usb("steady", 1600.0, hz);
+            let half = reports(&steady, 0.0, 5.0, &circle, &always_up, &mut Rng(5));
+            let rest = motion.iter().filter(|m| m.t > 5.0).copied();
+            let motion: Vec<Motion> = half.into_iter().chain(rest).collect();
+            check(format!("{} Hz, {} lost later", hz, miss), &motion);
+        }
+        let mut motion = Vec::new();
+        for (part, dpi) in [400.0, 3200.0, 800.0, 6400.0].into_iter().enumerate() {
+            let m = Mouse::usb("DPI button", dpi, hz);
+            let from = part as f64 * 2.5;
+            let circle = BRISK.circles();
+            let mut rng = Rng(6 + part as u64);
+            motion.extend(reports(&m, from, from + 2.5, &circle, &always_up, &mut rng));
+        }
+        check(format!("{} Hz, DPI button", hz), &motion);
+    }
+    report_all(wrong);
+}
+
 // ── Freezes ────────────────────────────────────────────────────────────
 
 const FREEZE_MICE: [&str; 9] = [
@@ -1118,7 +1695,10 @@ fn freezes_are_found(ms: f64, every_s: f64, how: LinkState, dpi_known: bool, may
         let open = may_be_open && j.auto.verdict == Verdict::Inconclusive;
         let auto = j.found("Movement froze").is_some() || open;
         let page = match j.page.rating() {
-            StutterRating::Fair | StutterRating::Lossy | StutterRating::Poor => true,
+            StutterRating::Fair
+            | StutterRating::Lossy
+            | StutterRating::RateChanged
+            | StutterRating::Poor => true,
             StutterRating::Unexplained => may_be_open,
             // The page only counts gaps up to 1 s
             _ => ms > 1000.0,
