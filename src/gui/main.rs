@@ -87,13 +87,18 @@ fn create_mouse_icon() -> egui::IconData {
     }
 }
 
+/// The size the window opens with (at most that of the screen), and the
+/// smallest it can be made.
+const WINDOW_SIZE: [f32; 2] = [900.0, 640.0];
+const MIN_WINDOW_SIZE: [f32; 2] = [640.0, 480.0];
+
 fn main() -> eframe::Result<()> {
     let icon = create_mouse_icon();
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([900.0, 640.0])
-            .with_min_inner_size([640.0, 480.0])
+            .with_inner_size(WINDOW_SIZE)
+            .with_min_inner_size(MIN_WINDOW_SIZE)
             .with_title("Mouse TRAP")
             .with_icon(std::sync::Arc::new(icon)),
         ..Default::default()

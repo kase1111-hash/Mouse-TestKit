@@ -66,6 +66,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   which mice it cannot list
 
 ### Fixed
+- **The export buttons could not be reached in a low window**: at the size the
+  program opens with, the last tests of the sidebar, JSON, CSV and About were
+  below the edge of the window, and in a somewhat higher one they were drawn
+  over each other. The export now always stays in view, the list of tests above
+  it scrolls, and a finished Auto Diagnostics run can be saved from its own page
+- The Dashboard's third column of tests was cut off in that window: the cards
+  now take as many columns as fit, and pages too wide for the window scroll
+  sideways
 - **Healthy mice were warned about**:
   - a mouse whose own clock is slower than its port (750 Hz on a 1 kHz port)
     was "unstable", and Bluetooth mice on slow connections stuttered. That the

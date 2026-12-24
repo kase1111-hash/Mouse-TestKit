@@ -17,6 +17,7 @@ use std::time::Instant;
 
 use super::accel::take_whole_points;
 use super::dpi_setting::DpiSetting;
+use crate::export::ExportFormat;
 use crate::input_bridge::{RawInputEvent, RawInputKind};
 use crate::theme::ThemeColors;
 use mouse_testkit::analysis::diagnostics::{
@@ -52,6 +53,8 @@ pub struct AutoTestPanel {
     no_lift: bool,
     /// What the next run measures, for its report (`Config::device`).
     device: Option<DeviceInfo>,
+    /// The user asked on this page to save the results.
+    export: Option<ExportFormat>,
 }
 
 /// Which input feeds the engine this frame.
@@ -178,7 +181,13 @@ impl AutoTestPanel {
             no_wheel: false,
             no_lift: false,
             device: None,
+            export: None,
         }
+    }
+
+    /// The kind of file the user asked to save the results as, once.
+    pub fn take_export(&mut self) -> Option<ExportFormat> {
+        self.export.take()
     }
 
     /// The mouse's DPI, for judging distances in mm. Until the user has
@@ -416,6 +425,16 @@ impl AutoTestPanel {
                     .clicked()
                 {
                     self.start(has_bridge);
+                }
+                if self.engine.report().is_some() {
+                    for format in [ExportFormat::Json, ExportFormat::Csv] {
+                        let save = ui
+                            .button(format!("Save as {}", format.name()))
+                            .on_hover_text("Save the results of every test to a file");
+                        if save.clicked() {
+                            self.export = Some(format);
+                        }
+                    }
                 }
                 ui.add_space(10.0);
                 ui.label(
@@ -1263,6 +1282,29 @@ mod tests {
         ] {
             assert!(text_center(&out, &text).is_some(), "not shown: {text}");
         }
+    }
+
+    #[test]
+    fn a_finished_run_can_be_saved_from_its_own_page() {
+        let ctx = egui::Context::default();
+        let mut panel = AutoTestPanel::new();
+        let out = run_frame(&ctx, &mut panel, Vec::new());
+        assert!(text_center(&out, "Save as JSON").is_none(), "nothing yet");
+        panel.start_for_test(false);
+        let out = run_frame(&ctx, &mut panel, Vec::new());
+        assert!(text_center(&out, "Save as JSON").is_none(), "running");
+        panel.engine.abort();
+        for (label, format) in [
+            ("Save as JSON", ExportFormat::Json),
+            ("Save as CSV", ExportFormat::Csv),
+        ] {
+            let out = run_frame(&ctx, &mut panel, Vec::new());
+            let button = text_center(&out, label).expect(label);
+            click_at(&ctx, &mut panel, button, egui::PointerButton::Primary);
+            assert_eq!(panel.take_export(), Some(format));
+            assert_eq!(panel.take_export(), None, "asked once");
+        }
+        assert!(!panel.is_running());
     }
 
     #[test]

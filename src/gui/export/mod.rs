@@ -9,6 +9,22 @@ use mouse_testkit::analysis::diagnostics::Report as AutoDiagnosticsReport;
 use mouse_testkit::device::DeviceInfo;
 use serde::Serialize;
 
+/// The kinds of file the results can be saved as.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExportFormat {
+    Json,
+    Csv,
+}
+
+impl ExportFormat {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Json => "JSON",
+            Self::Csv => "CSV",
+        }
+    }
+}
+
 /// Complete export of all test results.
 ///
 /// Contains optional results from each test type. Tests that haven't been

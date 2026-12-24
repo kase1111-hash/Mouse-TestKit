@@ -7,7 +7,7 @@ use eframe::egui;
 use std::time::{Duration, Instant};
 
 use crate::config::{mouse_key, Config};
-use crate::export::{ExportInfo, TestResultsExport, TestRun, TestWithoutResult};
+use crate::export::{ExportFormat, ExportInfo, TestResultsExport, TestRun, TestWithoutResult};
 use crate::input_bridge::{DeviceChoice, InputBridge, InputDevice, RawInputEvent};
 use crate::panels::{
     forget_typed_text, take_cleared, AccelPanel, AutoTestPanel, ClickPanel, DoubleClickPanel,
@@ -21,9 +21,12 @@ const CONFIG_SAVE_DEBOUNCE: Duration = Duration::from_millis(750);
 /// Repaint interval while idle, so the raw-input channel keeps being drained
 /// even when the pointer is outside the window.
 const IDLE_REPAINT_INTERVAL: Duration = Duration::from_millis(250);
+/// Width of a Dashboard card with its margins, and the space between cards.
+const CARD_WIDTH: f32 = 232.0;
+const CARD_GAP: f32 = 16.0;
 
 /// Represents the currently active test or view in the application.
-#[derive(PartialEq, Clone, Copy)]
+#[derive(Debug, PartialEq, Clone, Copy)]
 pub enum ActiveTest {
     Dashboard,
     AutoTest,
@@ -456,6 +459,14 @@ impl MouseTestKitApp {
         results
     }
 
+    /// Ask where to save the results of every test, and save them.
+    fn export(&mut self, format: ExportFormat) {
+        match format {
+            ExportFormat::Json => self.export_json(),
+            ExportFormat::Csv => self.export_csv(),
+        }
+    }
+
     fn export_json(&mut self) {
         let results = self.collect_results();
         match results.to_json() {
@@ -504,229 +515,187 @@ impl MouseTestKitApp {
                     .stroke(egui::Stroke::new(1.0, ThemeColors::border())),
             )
             .show(ui, |ui| {
-                ui.add_space(20.0);
+                egui::Panel::bottom("sidebar_export")
+                    .resizable(false)
+                    .frame(egui::Frame::new().inner_margin(egui::Margin::symmetric(16, 12)))
+                    .show(ui, |ui| self.render_export(ui));
 
-                // Logo/Title with mouse head icon
-                ui.vertical_centered(|ui| {
-                    // Draw mouse head icon (1 big circle + 2 ear circles)
-                    let icon_size = 40.0;
-                    let (rect, _) = ui.allocate_exact_size(
-                        egui::vec2(icon_size, icon_size),
-                        egui::Sense::hover(),
-                    );
-                    let painter = ui.painter();
-                    let center = rect.center();
+                // What does not fit above it scrolls
+                egui::ScrollArea::vertical()
+                    .auto_shrink(false)
+                    .show(ui, |ui| {
+                        ui.add_space(20.0);
 
-                    // Main head circle
-                    let head_radius = 14.0;
-                    painter.circle_filled(center, head_radius, ThemeColors::accent());
+                        // Logo/Title with mouse head icon
+                        ui.vertical_centered(|ui| {
+                            // Draw mouse head icon (1 big circle + 2 ear circles)
+                            let icon_size = 40.0;
+                            let (rect, _) = ui.allocate_exact_size(
+                                egui::vec2(icon_size, icon_size),
+                                egui::Sense::hover(),
+                            );
+                            let painter = ui.painter();
+                            let center = rect.center();
 
-                    // Left ear
-                    let ear_radius = 7.0;
-                    let ear_offset_x = 12.0;
-                    let ear_offset_y = -10.0;
-                    painter.circle_filled(
-                        egui::pos2(center.x - ear_offset_x, center.y + ear_offset_y),
-                        ear_radius,
-                        ThemeColors::accent(),
-                    );
+                            // Main head circle
+                            let head_radius = 14.0;
+                            painter.circle_filled(center, head_radius, ThemeColors::accent());
 
-                    // Right ear
-                    painter.circle_filled(
-                        egui::pos2(center.x + ear_offset_x, center.y + ear_offset_y),
-                        ear_radius,
-                        ThemeColors::accent(),
-                    );
-                });
+                            // Left ear
+                            let ear_radius = 7.0;
+                            let ear_offset_x = 12.0;
+                            let ear_offset_y = -10.0;
+                            painter.circle_filled(
+                                egui::pos2(center.x - ear_offset_x, center.y + ear_offset_y),
+                                ear_radius,
+                                ThemeColors::accent(),
+                            );
 
-                ui.add_space(24.0);
+                            // Right ear
+                            painter.circle_filled(
+                                egui::pos2(center.x + ear_offset_x, center.y + ear_offset_y),
+                                ear_radius,
+                                ThemeColors::accent(),
+                            );
+                        });
 
-                // Separator with gradient look
-                ui.horizontal(|ui| {
-                    ui.add_space(20.0);
-                    let rect = ui.available_rect_before_wrap();
-                    let painter = ui.painter();
-                    painter.line_segment(
-                        [
-                            egui::pos2(rect.left(), rect.top()),
-                            egui::pos2(rect.right() - 20.0, rect.top()),
-                        ],
-                        egui::Stroke::new(1.0, ThemeColors::border()),
-                    );
-                    ui.add_space(ui.available_width());
-                });
+                        ui.add_space(24.0);
 
-                ui.add_space(16.0);
+                        // Separator with gradient look
+                        ui.horizontal(|ui| {
+                            ui.add_space(20.0);
+                            let rect = ui.available_rect_before_wrap();
+                            let painter = ui.painter();
+                            painter.line_segment(
+                                [
+                                    egui::pos2(rect.left(), rect.top()),
+                                    egui::pos2(rect.right() - 20.0, rect.top()),
+                                ],
+                                egui::Stroke::new(1.0, ThemeColors::border()),
+                            );
+                            ui.add_space(ui.available_width());
+                        });
 
-                // Navigation section
-                ui.horizontal(|ui| {
-                    ui.add_space(16.0);
-                    ui.label(
-                        egui::RichText::new("NAVIGATION")
-                            .size(10.0)
-                            .strong()
-                            .color(ThemeColors::text_muted()),
-                    );
-                });
-                ui.add_space(8.0);
-
-                self.nav_button(ui, "Dashboard", ActiveTest::Dashboard, true);
-                self.nav_button(ui, "Auto Diagnostics", ActiveTest::AutoTest, false);
-
-                ui.add_space(16.0);
-                ui.horizontal(|ui| {
-                    ui.add_space(16.0);
-                    ui.label(
-                        egui::RichText::new("CORE TESTS")
-                            .size(10.0)
-                            .strong()
-                            .color(ThemeColors::text_muted()),
-                    );
-                });
-                ui.add_space(8.0);
-
-                self.nav_button(ui, "Polling Rate", ActiveTest::PollingRate, false);
-                self.nav_button(ui, "Stutter Detection", ActiveTest::Stutter, false);
-                self.nav_button(ui, "Click Response", ActiveTest::ClickResponse, false);
-                self.nav_button(ui, "Click Stickiness", ActiveTest::ClickSticky, false);
-                self.nav_button(ui, "Lift-Off Jump", ActiveTest::LiftOff, false);
-                self.nav_button(ui, "Scroll Wheel", ActiveTest::ScrollWheel, false);
-
-                ui.add_space(16.0);
-                ui.horizontal(|ui| {
-                    ui.add_space(16.0);
-                    ui.label(
-                        egui::RichText::new("ADVANCED TESTS")
-                            .size(10.0)
-                            .strong()
-                            .color(ThemeColors::text_muted()),
-                    );
-                });
-                ui.add_space(8.0);
-
-                self.nav_button(ui, "DPI Accuracy", ActiveTest::Dpi, false);
-                self.nav_button(ui, "Angle Snapping", ActiveTest::AngleSnap, false);
-                self.nav_button(ui, "Acceleration", ActiveTest::Acceleration, false);
-                self.nav_button(ui, "Double-Click", ActiveTest::DoubleClick, false);
-                self.nav_button(ui, "Jitter Test", ActiveTest::Jitter, false);
-
-                ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
-                    ui.add_space(16.0);
-
-                    // Bottom buttons row
-                    ui.horizontal(|ui| {
                         ui.add_space(16.0);
 
-                        let about_btn = egui::Button::new(
-                            egui::RichText::new("About")
-                                .size(12.0)
-                                .color(ThemeColors::text_secondary()),
-                        )
-                        .fill(ThemeColors::bg_glass())
-                        .stroke(egui::Stroke::new(1.0, ThemeColors::border()))
-                        .corner_radius(8.0)
-                        .min_size(egui::vec2(60.0, 32.0));
-
-                        if ui.add(about_btn).clicked() {
-                            self.show_about = true;
-                        }
-                    });
-
-                    ui.add_space(8.0);
-
-                    // Export buttons row. Disabled during Auto Diagnostics: the
-                    // file dialog blocks the window while the step timer runs.
-                    let export_enabled = !self.auto_test_panel.is_running();
-                    ui.horizontal(|ui| {
-                        ui.add_space(16.0);
-
-                        let json_btn = egui::Button::new(
-                            egui::RichText::new("JSON")
-                                .size(11.0)
-                                .color(ThemeColors::accent()),
-                        )
-                        .fill(ThemeColors::accent_dim())
-                        .stroke(egui::Stroke::new(1.0, ThemeColors::accent()))
-                        .corner_radius(6.0)
-                        .min_size(egui::vec2(50.0, 28.0));
-
-                        if ui
-                            .add_enabled(export_enabled, json_btn)
-                            .on_hover_text("Export all results to JSON")
-                            .on_disabled_hover_text("Finish or abort Auto Diagnostics first")
-                            .clicked()
-                        {
-                            self.export_json();
-                        }
-
-                        let csv_btn = egui::Button::new(
-                            egui::RichText::new("CSV")
-                                .size(11.0)
-                                .color(ThemeColors::accent()),
-                        )
-                        .fill(ThemeColors::accent_dim())
-                        .stroke(egui::Stroke::new(1.0, ThemeColors::accent()))
-                        .corner_radius(6.0)
-                        .min_size(egui::vec2(50.0, 28.0));
-
-                        if ui
-                            .add_enabled(export_enabled, csv_btn)
-                            .on_hover_text("Export all results to CSV")
-                            .on_disabled_hover_text("Finish or abort Auto Diagnostics first")
-                            .clicked()
-                        {
-                            self.export_csv();
-                        }
-                    });
-
-                    // Export status message
-                    if let Some(ref status) = self.export_status {
-                        ui.add_space(4.0);
+                        // Navigation section
                         ui.horizontal(|ui| {
                             ui.add_space(16.0);
-                            ui.label(egui::RichText::new(status).size(10.0).color(
-                                if status.starts_with("Error") {
-                                    egui::Color32::RED
-                                } else {
-                                    ThemeColors::success()
-                                },
-                            ));
+                            ui.label(
+                                egui::RichText::new("NAVIGATION")
+                                    .size(10.0)
+                                    .strong()
+                                    .color(ThemeColors::text_muted()),
+                            );
                         });
-                    }
+                        ui.add_space(8.0);
 
-                    ui.add_space(8.0);
+                        self.nav_button(ui, "Dashboard", ActiveTest::Dashboard, true);
+                        self.nav_button(ui, "Auto Diagnostics", ActiveTest::AutoTest, false);
 
-                    // Separator
-                    ui.horizontal(|ui| {
-                        ui.add_space(20.0);
-                        let rect = ui.available_rect_before_wrap();
-                        let painter = ui.painter();
-                        painter.line_segment(
-                            [
-                                egui::pos2(rect.left(), rect.top()),
-                                egui::pos2(rect.right() - 20.0, rect.top()),
-                            ],
-                            egui::Stroke::new(1.0, ThemeColors::border()),
-                        );
-                        ui.add_space(ui.available_width());
-                    });
-
-                    ui.add_space(4.0);
-
-                    // Export section header
-                    ui.horizontal(|ui| {
                         ui.add_space(16.0);
-                        ui.label(
-                            egui::RichText::new("EXPORT RESULTS")
-                                .size(10.0)
-                                .strong()
-                                .color(ThemeColors::text_muted()),
-                        );
-                    });
+                        ui.horizontal(|ui| {
+                            ui.add_space(16.0);
+                            ui.label(
+                                egui::RichText::new("CORE TESTS")
+                                    .size(10.0)
+                                    .strong()
+                                    .color(ThemeColors::text_muted()),
+                            );
+                        });
+                        ui.add_space(8.0);
 
-                    ui.add_space(8.0);
-                });
+                        self.nav_button(ui, "Polling Rate", ActiveTest::PollingRate, false);
+                        self.nav_button(ui, "Stutter Detection", ActiveTest::Stutter, false);
+                        self.nav_button(ui, "Click Response", ActiveTest::ClickResponse, false);
+                        self.nav_button(ui, "Click Stickiness", ActiveTest::ClickSticky, false);
+                        self.nav_button(ui, "Lift-Off Jump", ActiveTest::LiftOff, false);
+                        self.nav_button(ui, "Scroll Wheel", ActiveTest::ScrollWheel, false);
+
+                        ui.add_space(16.0);
+                        ui.horizontal(|ui| {
+                            ui.add_space(16.0);
+                            ui.label(
+                                egui::RichText::new("ADVANCED TESTS")
+                                    .size(10.0)
+                                    .strong()
+                                    .color(ThemeColors::text_muted()),
+                            );
+                        });
+                        ui.add_space(8.0);
+
+                        self.nav_button(ui, "DPI Accuracy", ActiveTest::Dpi, false);
+                        self.nav_button(ui, "Angle Snapping", ActiveTest::AngleSnap, false);
+                        self.nav_button(ui, "Acceleration", ActiveTest::Acceleration, false);
+                        self.nav_button(ui, "Double-Click", ActiveTest::DoubleClick, false);
+                        self.nav_button(ui, "Jitter Test", ActiveTest::Jitter, false);
+                    });
             });
+    }
+
+    /// The end of the sidebar: always in view, however low the window.
+    fn render_export(&mut self, ui: &mut egui::Ui) {
+        ui.label(
+            egui::RichText::new("EXPORT RESULTS")
+                .size(10.0)
+                .strong()
+                .color(ThemeColors::text_muted()),
+        );
+        ui.add_space(4.0);
+
+        // Disabled during Auto Diagnostics: the file dialog blocks the window
+        // while the step timer runs.
+        let export_enabled = !self.auto_test_panel.is_running();
+        ui.horizontal(|ui| {
+            for (format, hint) in [
+                (ExportFormat::Json, "Export all results to JSON"),
+                (ExportFormat::Csv, "Export all results to CSV"),
+            ] {
+                let button = egui::Button::new(
+                    egui::RichText::new(format.name())
+                        .size(11.0)
+                        .color(ThemeColors::accent()),
+                )
+                .fill(ThemeColors::accent_dim())
+                .stroke(egui::Stroke::new(1.0, ThemeColors::accent()))
+                .corner_radius(6.0)
+                .min_size(egui::vec2(50.0, 28.0));
+                if ui
+                    .add_enabled(export_enabled, button)
+                    .on_hover_text(hint)
+                    .on_disabled_hover_text("Finish or abort Auto Diagnostics first")
+                    .clicked()
+                {
+                    self.export(format);
+                }
+            }
+        });
+
+        // Where the file went. A path has no spaces to break at, and wraps
+        // anywhere.
+        if let Some(status) = &self.export_status {
+            let color = if status.starts_with("Error") {
+                egui::Color32::RED
+            } else {
+                ThemeColors::success()
+            };
+            ui.add_space(4.0);
+            ui.label(egui::RichText::new(status).size(10.0).color(color));
+        }
+        ui.add_space(4.0);
+
+        let about = egui::Button::new(
+            egui::RichText::new("About")
+                .size(12.0)
+                .color(ThemeColors::text_secondary()),
+        )
+        .fill(ThemeColors::bg_glass())
+        .stroke(egui::Stroke::new(1.0, ThemeColors::border()))
+        .corner_radius(8.0)
+        .min_size(egui::vec2(60.0, 28.0));
+        if ui.add(about).clicked() {
+            self.show_about = true;
+        }
     }
 
     fn nav_button(&mut self, ui: &mut egui::Ui, label: &str, test: ActiveTest, _is_home: bool) {
@@ -844,55 +813,57 @@ impl MouseTestKitApp {
         ui.label(theme::subheading_style("QUICK START"));
         ui.add_space(12.0);
 
+        const CARDS: [(&str, &str, &str, ActiveTest); 6] = [
+            (
+                "Polling Rate",
+                "Measure your mouse's polling rate in Hz",
+                "⚡",
+                ActiveTest::PollingRate,
+            ),
+            (
+                "Stutter Test",
+                "Detect movement irregularities",
+                "📊",
+                ActiveTest::Stutter,
+            ),
+            (
+                "Click Response",
+                "Measure hold time and clicks per second",
+                "🖱",
+                ActiveTest::ClickResponse,
+            ),
+            (
+                "Jitter Test",
+                "Measure sensor noise at rest",
+                "〰",
+                ActiveTest::Jitter,
+            ),
+            (
+                "DPI Accuracy",
+                "Verify your DPI settings",
+                "🎯",
+                ActiveTest::Dpi,
+            ),
+            (
+                "Double-Click",
+                "Detect switch issues",
+                "👆",
+                ActiveTest::DoubleClick,
+            ),
+        ];
+        // As many next to each other as fit, up to three
+        let fit = (ui.available_width() + CARD_GAP) / (CARD_WIDTH + CARD_GAP);
+        let columns = (fit as usize).clamp(1, 3);
         egui::Grid::new("quick_start_grid")
-            .num_columns(3)
-            .spacing([16.0, 16.0])
+            .spacing([CARD_GAP, CARD_GAP])
+            .striped(false)
             .show(ui, |ui| {
-                self.test_card(
-                    ui,
-                    "Polling Rate",
-                    "Measure your mouse's polling rate in Hz",
-                    "⚡",
-                    ActiveTest::PollingRate,
-                );
-                self.test_card(
-                    ui,
-                    "Stutter Test",
-                    "Detect movement irregularities",
-                    "📊",
-                    ActiveTest::Stutter,
-                );
-                self.test_card(
-                    ui,
-                    "Click Response",
-                    "Measure hold time and clicks per second",
-                    "🖱",
-                    ActiveTest::ClickResponse,
-                );
-                ui.end_row();
-
-                self.test_card(
-                    ui,
-                    "Jitter Test",
-                    "Measure sensor noise at rest",
-                    "〰",
-                    ActiveTest::Jitter,
-                );
-                self.test_card(
-                    ui,
-                    "DPI Accuracy",
-                    "Verify your DPI settings",
-                    "🎯",
-                    ActiveTest::Dpi,
-                );
-                self.test_card(
-                    ui,
-                    "Double-Click",
-                    "Detect switch issues",
-                    "👆",
-                    ActiveTest::DoubleClick,
-                );
-                ui.end_row();
+                for row in CARDS.chunks(columns) {
+                    for &(title, description, icon, test) in row {
+                        self.test_card(ui, title, description, icon, test);
+                    }
+                    ui.end_row();
+                }
             });
 
         ui.add_space(32.0);
@@ -1563,13 +1534,16 @@ impl eframe::App for MouseTestKitApp {
                     });
                     ui.add_space(4.0);
                 }
-                egui::ScrollArea::vertical().show(ui, |ui| match self.active_test {
+                egui::ScrollArea::both().show(ui, |ui| match self.active_test {
                     ActiveTest::Dashboard => self.render_dashboard(ui),
                     ActiveTest::AutoTest => {
                         self.auto_test_panel.set_dpi(dpi);
                         self.auto_test_panel.set_device(self.measured_mouse().info);
                         self.auto_test_panel.ui(ui, ctx, has_bridge);
                         self.dpi_panel.set_dpi_setting(self.auto_test_panel.dpi());
+                        if let Some(format) = self.auto_test_panel.take_export() {
+                            self.export(format);
+                        }
                     }
                     ActiveTest::PollingRate => {
                         self.polling_panel.ui(ui, ctx, raw_events, has_bridge)
@@ -1997,8 +1971,13 @@ mod tests {
         ctx: egui::Context,
         app: MouseTestKitApp,
         sender: std::sync::mpsc::SyncSender<BridgeMessage>,
+        /// Its size
+        size: egui::Vec2,
         /// The texts of the last frame and where they were
         texts: Vec<(String, egui::Pos2)>,
+        /// Those that could not be seen in full, and the part of the window
+        /// they belong in
+        cut_off: Vec<(String, egui::Rect, egui::Rect)>,
     }
 
     impl Window {
@@ -2008,7 +1987,10 @@ mod tests {
                 ctx: egui::Context::default(),
                 app: MouseTestKitApp::with_parts(config, Some(bridge)),
                 sender,
+                // High enough to draw every page in full
+                size: egui::vec2(1280.0, 4000.0),
                 texts: Vec::new(),
+                cut_off: Vec::new(),
             }
         }
 
@@ -2034,22 +2016,19 @@ mod tests {
 
         /// One frame of `page`: the text shown.
         fn frame(&mut self, page: ActiveTest, events: Vec<egui::Event>) -> String {
-            fn collect(shape: &egui::Shape, out: &mut Vec<(String, egui::Pos2)>) {
+            fn collect(shape: &egui::Shape, out: &mut Vec<(String, egui::Rect)>) {
                 match shape {
                     egui::Shape::Text(t) => {
-                        let middle = t.visual_bounding_rect().center();
-                        out.push((t.galley.text().to_string(), middle));
+                        out.push((t.galley.text().to_string(), t.visual_bounding_rect()));
                     }
                     egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| collect(s, out)),
                     _ => {}
                 }
             }
             self.app.active_test = page;
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, self.size);
             let input = egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(
-                    egui::Pos2::ZERO,
-                    egui::vec2(1280.0, 4000.0),
-                )),
+                screen_rect: Some(screen),
                 events,
                 ..Default::default()
             };
@@ -2058,8 +2037,17 @@ mod tests {
                 eframe::App::ui(app, ui, &mut eframe::Frame::_new_kittest());
             });
             self.texts.clear();
+            self.cut_off.clear();
             for clipped in &output.shapes {
-                collect(&clipped.shape, &mut self.texts);
+                let mut texts = Vec::new();
+                collect(&clipped.shape, &mut texts);
+                let seen = clipped.clip_rect.intersect(screen);
+                for (text, rect) in texts {
+                    self.texts.push((text.clone(), rect.center()));
+                    if !text.is_empty() && !seen.contains_rect(rect.shrink(1.0)) {
+                        self.cut_off.push((text, rect, seen));
+                    }
+                }
             }
             let texts: Vec<&str> = self.texts.iter().map(|(text, _)| text.as_str()).collect();
             texts.join("\n")
@@ -2431,6 +2419,88 @@ mod tests {
         assert!(shown.contains(judged), "{shown}");
         w.give_dpi(400);
         assert!(w.use_mouse(2, ActiveTest::Stutter).contains(judged));
+    }
+
+    /// The smallest window, the one the program opens with, and maximized
+    /// ones on a small laptop and on a full HD screen scaled to 125%.
+    const WINDOW_SIZES: [[f32; 2]; 4] = [
+        crate::MIN_WINDOW_SIZE,
+        crate::WINDOW_SIZE,
+        [1366.0, 700.0],
+        [1536.0, 810.0],
+    ];
+
+    #[test]
+    fn every_window_size_shows_the_export_buttons() {
+        for size in WINDOW_SIZES {
+            let mut w = Window::with_two_mice(Config::default());
+            w.size = size.into();
+            w.app.export_status = Some(format!(
+                "Exported to C:\\Users\\someone\\Documents\\{}.json",
+                "mouse-results-".repeat(4)
+            ));
+            w.use_mouse(1, ActiveTest::AutoTest);
+            // A finished run, which can be saved from its page as well
+            w.app.auto_test_panel.start_for_test(true);
+            for secs in 1..=120 {
+                w.app.auto_test_panel.tick_for_test(f64::from(secs));
+            }
+            w.frame(ActiveTest::AutoTest, Vec::new());
+            let status = w.app.export_status.clone().unwrap();
+            for text in [
+                "EXPORT RESULTS",
+                "JSON",
+                "CSV",
+                "About",
+                status.as_str(),
+                "Save as JSON",
+            ] {
+                assert!(w.texts.iter().any(|(t, _)| t == text), "{size:?}: {text}");
+                let cut = w.cut_off.iter().find(|(t, ..)| t == text);
+                assert!(cut.is_none(), "{size:?}: {cut:?}");
+            }
+            // The list of tests ends above them, and its last one can be
+            // scrolled to
+            let export = w.texts.iter().find(|(t, _)| t == "EXPORT RESULTS");
+            let export_y = export.unwrap().1.y;
+            let last = |w: &Window| {
+                let (_, rect, seen) = w.cut_off.iter().find(|(t, ..)| t == "Jitter Test")?;
+                assert!(seen.bottom() < export_y, "{size:?}: {seen:?}");
+                Some(rect.top())
+            };
+            let hidden = last(&w).is_some();
+            let wheel = egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(0.0, -2000.0),
+                phase: egui::TouchPhase::Move,
+                modifiers: egui::Modifiers::NONE,
+            };
+            let over = egui::Event::PointerMoved(egui::pos2(100.0, 150.0));
+            w.frame(ActiveTest::AutoTest, vec![over, wheel]);
+            for _ in 0..60 {
+                w.frame(ActiveTest::AutoTest, Vec::new());
+            }
+            assert_eq!(last(&w), None, "{size:?}, hidden before: {hidden}");
+        }
+    }
+
+    #[test]
+    fn no_page_is_cut_off_at_the_side() {
+        for size in &WINDOW_SIZES[1..] {
+            for page in std::iter::once(ActiveTest::Dashboard)
+                .chain(TEST_PAGES.into_iter().map(|(page, _)| page))
+            {
+                let mut w = Window::with_two_mice(Config::default());
+                w.size = (*size).into();
+                w.use_mouse(1, page);
+                for (text, rect, seen) in &w.cut_off {
+                    assert!(
+                        rect.right() <= seen.right() + 1.0,
+                        "{page:?} at {size:?}: {text:?} {rect:?} {seen:?}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
