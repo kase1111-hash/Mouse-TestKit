@@ -203,7 +203,10 @@ raw input thread must never wait. `BridgeMessage::Named` changes only the
 `DeviceInfo`. Tell mice apart by `InputDevice::unit`, never by name, and pass
 `InputBridge::renamed` on to everything that keeps a `DeviceInfo`
 (`MouseTestKitApp::mouse_renamed`). A receiver's registers are only read, never
-written, and an answer that is missing or odd means "not known".
+written, and an answer that is missing or odd means "not known". Other programs
+ask it at the same time and see all answers, and an error does not say whose
+question it is about: a slot is empty only when no value follows the error, and
+the list counts only when it reads the same twice in a row.
 
 ### Error Handling
 

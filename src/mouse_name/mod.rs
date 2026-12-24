@@ -17,7 +17,7 @@ pub mod receiver;
 pub mod windows;
 
 use crate::device::{shown_name, Connection, DeviceInfo};
-use receiver::{name_behind, Paired};
+use receiver::{name_behind, names_a_mouse, Paired};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -55,37 +55,41 @@ pub fn name_from(plain: &DeviceInfo, facts: &Facts) -> Named {
         };
         return Named {
             info: plain.with_name(&name),
-            settled: facts.paired.is_some() || !family.can_be_asked(),
+            settled: !family.can_be_asked() || facts.paired.as_deref().is_some_and(names_a_mouse),
         };
     }
-    let by_maker = |name: &Option<String>| {
-        let name = name.as_deref()?;
-        Some(with_maker(facts.manufacturer.as_deref(), name))
+    let by_maker = |name: &String| with_maker(facts.manufacturer.as_deref(), name);
+    let (listed, other) = match plain.connection {
+        Connection::Bluetooth => (&facts.bluetooth_name, &facts.bluetooth_model),
+        _ => (&None, &facts.bus_description),
     };
-    let product = by_maker(&facts.product);
-    let candidates = match plain.connection {
-        Connection::Bluetooth => [
-            facts.bluetooth_name.clone(),
-            product,
-            by_maker(&facts.bluetooth_model),
-        ],
-        _ => [product, by_maker(&facts.bus_description), None],
-    };
-    let name = candidates.into_iter().flatten().find(|n| says_which(n));
+    // Judged without the maker, who would make an empty or meaningless one
+    // look like a name and hide the next
+    let own = [&facts.product, other].into_iter().flatten();
+    let known = (listed.clone().filter(|name| says_which(name)))
+        .or_else(|| own.clone().find(|name| says_which(name)).map(by_maker));
+    // A USB mouse says the same every time, and is not to be bothered while
+    // it is tested. The Bluetooth list fills in on its own.
+    let settled = known.is_some() || plain.connection != Connection::Bluetooth;
+    // "USB Mouse" will do together with its maker, or just "Mouse"
+    let name = known.or_else(|| {
+        let generic = own.clone().find(|name| shown_name(name).is_some());
+        Some(by_maker(generic.unwrap_or(&plain.name))).filter(|name| says_which(name))
+    });
     Named {
-        // A USB mouse says the same every time, and is not to be bothered
-        // while it is tested. The Bluetooth list fills in on its own.
-        settled: name.is_some() || plain.connection != Connection::Bluetooth,
         info: name.map_or_else(|| plain.clone(), |name| plain.with_name(&name)),
+        settled,
     }
 }
 
 /// `product` with its maker in front, unless it names the maker itself.
 fn with_maker(maker: Option<&str>, product: &str) -> String {
     let maker = maker.and_then(shown_name).unwrap_or_default();
+    // "HP, Inc" is the maker of the "HP USB Optical Mouse"
     let brand = maker.split(' ').next().unwrap_or("").to_lowercase();
+    let brand = brand.trim_matches(|c: char| !c.is_alphanumeric());
     let is_word = maker.chars().filter(|c| c.is_alphabetic()).count() >= 2;
-    if !is_word || !says_which(&maker) || product.to_lowercase().contains(&brand) {
+    if !is_word || !says_which(&maker) || product.to_lowercase().contains(brand) {
         product.to_string()
     } else {
         format!("{maker} {product}")
@@ -360,8 +364,8 @@ mod tests {
             assert_eq!(label(&low_energy(), &facts), (model, true));
         }
         facts.bluetooth_model = None;
-        let plain = "Mouse (046D:B034, Bluetooth)".to_string();
-        assert_eq!(label(&low_energy(), &facts), (plain, false));
+        let maker = "Logitech Mouse (046D:B034, Bluetooth)".to_string();
+        assert_eq!(label(&low_energy(), &facts), (maker, false));
         // Classic Bluetooth: the mouse's own name when it is not listed
         facts.product = some("Bluetooth Travel Mouse");
         assert_eq!(
@@ -394,6 +398,7 @@ mod tests {
             ),
             ("PixArt", "USB Optical Mouse", "PixArt USB Optical Mouse"),
             ("Logitech", "USB Mouse", "Logitech USB Mouse"),
+            ("HP, Inc", "HP USB Optical Mouse", "HP USB Optical Mouse"),
             // A maker that says nothing
             ("", "Gaming Mouse", "Gaming Mouse"),
             ("1", "Gaming Mouse", "Gaming Mouse"),
@@ -402,6 +407,9 @@ mod tests {
             ("", "HID-compliant mouse", "Mouse"),
             ("HID", "USB Input Device", "Mouse"),
             ("", "", "Mouse"),
+            // Only the maker is known
+            ("Logitech", "", "Logitech Mouse"),
+            ("Logitech", " \0", "Logitech Mouse"),
         ] {
             assert_eq!(name(maker, product), expected, "{maker} / {product}");
         }
@@ -416,6 +424,29 @@ mod tests {
         assert!(named.settled);
         // One without a name is not asked over and over
         assert!(name_from(&usb("VID_1532&PID_0084"), &Facts::default()).settled);
+    }
+
+    #[test]
+    fn an_answer_that_says_nothing_does_not_hide_the_next() {
+        for product in [None, some(""), some(" \0"), some("HID-compliant mouse")] {
+            let mut facts = Facts {
+                manufacturer: some("Logitech"),
+                product: product.clone(),
+                bluetooth_model: some("MR0077"),
+                bus_description: some("USB Optical Mouse"),
+                ..Facts::default()
+            };
+            assert_eq!(
+                label(&usb("VID_046D&PID_C077"), &facts).0,
+                "Logitech USB Optical Mouse (046D:C077, USB)",
+                "{product:?}"
+            );
+            let named = "Logitech MR0077 (046D:B034, Bluetooth)".to_string();
+            assert_eq!(label(&low_energy(), &facts), (named, true), "{product:?}");
+            // Windows may have the name in its list a moment later
+            facts.bluetooth_model = None;
+            assert!(!name_from(&low_energy(), &facts).settled, "{product:?}");
+        }
     }
 
     #[test]
@@ -446,6 +477,17 @@ mod tests {
             label(&bolt, &facts).0,
             "MX Master 3S, one of 2 paired (046D:C548, USB receiver)"
         );
+        // There is a mouse, so a list without one is not complete yet
+        for paired in [
+            vec![],
+            vec![Paired {
+                kind: Kind::Other,
+                name: some("MX Keys"),
+            }],
+        ] {
+            facts.paired = Some(paired);
+            assert!(!name_from(&bolt, &facts).settled);
+        }
         // An old one cannot be asked, so nothing is left to try
         let old = usb("VID_046D&PID_C517");
         assert!(name_from(&old, &Facts::default()).settled);

@@ -94,7 +94,8 @@ pub fn look_up(request: &Request) -> Named {
 /// The names of these mice (device path and plain name), for the CLI: it
 /// asks which one to test and reads none yet.
 pub fn look_up_now(mice: Vec<(String, DeviceInfo)>) -> Vec<DeviceInfo> {
-    const LIMIT: Duration = Duration::from_secs(2);
+    // Enough for several receivers, at 0.6 seconds each
+    const LIMIT: Duration = Duration::from_secs(3);
     const AGAIN: &[Duration] = &[Duration::from_millis(300)];
     static UNDER_WAY: AtomicBool = AtomicBool::new(false);
 
@@ -702,10 +703,10 @@ mod tests {
         let started = Instant::now();
         assert_eq!(paired_devices(&mut link, Family::Bolt), None);
         let took = started.elapsed();
-        assert!(took >= Duration::from_millis(400), "{took:?}");
+        assert!(took >= Duration::from_millis(1500), "{took:?}");
         assert!(link.incoming.iter().all(|read| read.under_way));
         drop(link);
-        assert!(started.elapsed() < Duration::from_secs(3));
+        assert!(started.elapsed() < Duration::from_secs(5));
     }
 
     #[test]

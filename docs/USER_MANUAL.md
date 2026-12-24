@@ -30,9 +30,9 @@ Windows does not tell a program what a mouse is called, so Mouse TRAP looks it u
 - **Logitech receiver** - the receiver is asked what is paired with it, for example "MX Master 3S (046D:C548, USB receiver)". Nothing is changed on it. The number is the receiver's. A long name can end in "..." because the receiver only hands out its beginning
 - **Another brand's receiver** - what the receiver calls itself: it stands for the mouse
 
-Windows does not say which of several mice behind one receiver is moving. With more than one paired, the name says so ("MX Master 3S or M650", "MX Master 3S, one of 2 paired"), and they count as one mouse, also for the DPI. A mouse switched off is still paired.
+Windows does not say which of several mice behind one receiver is moving. With more than one paired, the name says so ("MX Master 3S or M650", "MX Master 3S, one of 2 paired"), and they count as one mouse, also for the DPI. A mouse switched off is still paired, and a keyboard known to have a touchpad (K400, K600, K830) counts as a mouse here.
 
-If nothing can be found out, the receiver is named ("Logi Bolt receiver"), or the mouse is just called "Mouse" and the model number tells it apart. The tests are the same either way. If the receiver was busy with other mouse software, or you have paired another mouse with it since, plug it in again.
+If nothing can be found out, the receiver is named ("Logi Bolt receiver"), or the mouse is just called "Mouse", with its maker if that is known ("Logitech Mouse"), and the model number tells it apart. The tests are the same either way. If the receiver was busy with other mouse software, or you have paired another mouse with it since, plug it in again.
 
 ---
 

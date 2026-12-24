@@ -25,13 +25,26 @@ const ERROR: u8 = 0x8f;
 /// The error that means "ask again later".
 const ERROR_BUSY: u8 = 0x07;
 
-/// A receiver answers "within 500 ms", mostly within a few.
-const REPLY_WAIT: Duration = Duration::from_millis(500);
-const BUSY_PAUSE: Duration = Duration::from_millis(20);
+/// How long to wait for an answer. Most come within a few milliseconds, but
+/// other programs, too, are this patient with a long register.
+const REPLY_WAIT: Duration = Duration::from_millis(1800);
+/// An error does not say which question it is about. It can be the answer to
+/// another program's, and then ours is still to come: within this time of
+/// asking, also from a receiver that has to answer the other one first.
+const REFUSAL_WAIT: Duration = Duration::from_millis(60);
+/// After this long without an answer to anybody no more are on their way, and
+/// it is longer than the pauses of a program that asks one thing after another.
+const QUIET: Duration = Duration::from_millis(100);
+const QUIET_LIMIT: Duration = Duration::from_secs(1);
 /// Reports of others skipped while waiting for one answer. A receiver sends
 /// at most 1000 a second.
-const MAX_SKIPPED: usize = 1000;
+const MAX_SKIPPED: usize = 2000;
+/// How often a busy receiver is asked, and how often the list is read.
 const MAX_TRIES: usize = 5;
+const MAX_READINGS: usize = 4;
+/// When to give up on the whole list. It mostly takes less than a second,
+/// and other mice wait for their names meanwhile.
+const LIST_LIMIT: Duration = Duration::from_secs(10);
 
 /// The receiver families, told apart by product ID.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -123,6 +136,22 @@ impl Kind {
 pub struct Paired {
     pub kind: Kind,
     pub name: Option<String>,
+}
+
+impl Paired {
+    /// Whether it can be what moves the pointer.
+    fn may_point(&self) -> bool {
+        /// Keyboards with a touchpad: to the receiver they are keyboards.
+        const WITH_TOUCHPAD: [&str; 3] = ["K400", "K600", "K830"];
+        let has_touchpad = |name: &String| WITH_TOUCHPAD.iter().any(|k| name.starts_with(k));
+        self.kind != Kind::Other || self.name.as_ref().is_some_and(has_touchpad)
+    }
+}
+
+/// Whether the list says what the mouse is. There is one, so a list without
+/// any was read too early.
+pub fn names_a_mouse(paired: &[Paired]) -> bool {
+    paired.iter().any(|d| d.may_point() && d.name.is_some())
 }
 
 /// The connection to a receiver.
@@ -263,17 +292,9 @@ fn answer_about(part: [u8; 3], report: &[u8]) -> Option<Answer> {
     }
 }
 
-/// How asking for a part of the register ended.
-#[derive(Debug, PartialEq, Eq)]
-enum Reply {
-    Value(Value),
-    /// The receiver has no such part: the slot is empty.
-    Refused,
-    /// No answer.
-    Silent,
-}
-
-fn read_part(link: &mut dyn Link, part: [u8; 3]) -> Reply {
+/// Ask for a part of the register. An error means that the receiver has no
+/// such part (the slot is empty). None: no answer.
+fn read_part(link: &mut dyn Link, part: [u8; 3]) -> Option<Answer> {
     let request = [
         SHORT_REPORT,
         RECEIVER,
@@ -283,55 +304,101 @@ fn read_part(link: &mut dyn Link, part: [u8; 3]) -> Reply {
         part[1],
         part[2],
     ];
-    // An error can be the answer to another program's question, so it takes
-    // two of them to call a slot empty
-    let mut refused = false;
     for _ in 0..MAX_TRIES {
         if !link.send(&request) {
-            return Reply::Silent;
+            return None;
         }
-        match wait_for_answer(link, part) {
-            Some(Answer::Value(value)) => return Reply::Value(value),
-            Some(Answer::Error(ERROR_BUSY)) => {
-                link.receive(BUSY_PAUSE);
-            }
-            Some(Answer::Error(_)) if refused => return Reply::Refused,
-            Some(Answer::Error(_)) => refused = true,
-            None => return Reply::Silent,
-        }
-    }
-    Reply::Silent
-}
-
-fn wait_for_answer(link: &mut dyn Link, part: [u8; 3]) -> Option<Answer> {
-    let asked = Instant::now();
-    for _ in 0..MAX_SKIPPED {
-        let left = REPLY_WAIT.checked_sub(asked.elapsed())?;
-        if let Some(answer) = answer_about(part, &link.receive(left)?) {
-            return Some(answer);
+        match wait_for_answer(link, part)? {
+            Answer::Error(ERROR_BUSY) => {}
+            answer => return Some(answer),
         }
     }
     None
 }
 
-/// Everything paired with the receiver, asleep or not. None when it left a
-/// question unanswered: then a device could be missing from the list.
+/// The answer about `part`, just asked for. An error counts only when no value
+/// comes, as it can be somebody else's. If one of several says "busy", it is
+/// that one: then asking again does no harm.
+fn wait_for_answer(link: &mut dyn Link, part: [u8; 3]) -> Option<Answer> {
+    let asked = Instant::now();
+    let mut error = None;
+    for _ in 0..MAX_SKIPPED {
+        let wait = match error {
+            Some(_) => REFUSAL_WAIT,
+            None => REPLY_WAIT,
+        };
+        let left = wait.checked_sub(asked.elapsed());
+        let Some(report) = left.and_then(|left| link.receive(left)) else {
+            break;
+        };
+        match answer_about(part, &report) {
+            Some(Answer::Error(code)) if error != Some(ERROR_BUSY) => error = Some(code),
+            Some(Answer::Value(value)) => return Some(Answer::Value(value)),
+            _ => {}
+        }
+    }
+    error.map(Answer::Error)
+}
+
+/// Wait until nobody gets answers about the pairing register any more. False
+/// when there is no end to them.
+fn wait_for_quiet(link: &mut dyn Link) -> bool {
+    let started = Instant::now();
+    let mut last_answer = started;
+    while started.elapsed() < QUIET_LIMIT {
+        let left = QUIET.checked_sub(last_answer.elapsed());
+        match left.and_then(|left| link.receive(left)).as_deref() {
+            None => return true,
+            Some(
+                [_, RECEIVER, GET_LONG_REGISTER, PAIRING_REGISTER, ..]
+                | [_, RECEIVER, ERROR, GET_LONG_REGISTER, PAIRING_REGISTER, ..],
+            ) => last_answer = Instant::now(),
+            Some(_) => {}
+        }
+    }
+    false
+}
+
+/// Everything paired with the receiver, asleep or not. None when that is not
+/// certain: then a device could be missing from the list.
+///
+/// When the receiver is slow and another program asks it too, that program's
+/// errors can still pass for ours and make a slot look empty. So the list
+/// counts only when it reads the same twice in a row.
 pub fn paired_devices(link: &mut dyn Link, family: Family) -> Option<Vec<Paired>> {
+    let give_up = Instant::now() + LIST_LIMIT;
+    let mut last = read_list(link, family, give_up)?;
+    for _ in 1..MAX_READINGS {
+        if !wait_for_quiet(link) {
+            return None;
+        }
+        let list = read_list(link, family, give_up)?;
+        if list == last {
+            return Some(list);
+        }
+        last = list;
+    }
+    None
+}
+
+/// What the receiver lists as paired. None when it left a question
+/// unanswered, or when `give_up` is reached.
+fn read_list(link: &mut dyn Link, family: Family, give_up: Instant) -> Option<Vec<Paired>> {
     let mut found = Vec::new();
     for &layout in family.layouts() {
         for slot in layout.slots() {
-            let pairing = match read_part(link, layout.pairing_part(slot)) {
-                Reply::Value(value) => value,
-                Reply::Refused => continue,
-                Reply::Silent => return None,
+            if Instant::now() >= give_up {
+                return None;
+            }
+            let Answer::Value(pairing) = read_part(link, layout.pairing_part(slot))? else {
+                continue;
             };
             let Some(kind) = layout.kind(&pairing) else {
                 continue;
             };
-            let name = match read_part(link, layout.name_part(slot)) {
-                Reply::Value(value) => layout.name(&value),
-                Reply::Refused => None,
-                Reply::Silent => return None,
+            let name = match read_part(link, layout.name_part(slot))? {
+                Answer::Value(value) => layout.name(&value),
+                Answer::Error(_) => None,
             };
             found.push(Paired { kind, name });
         }
@@ -347,7 +414,7 @@ pub fn paired_devices(link: &mut dyn Link, family: Family) -> Option<Vec<Paired>
 /// the name says between which it is open.
 pub fn name_behind(family: Family, paired: &[Paired]) -> String {
     let receiver = family.name();
-    let mice: Vec<&Paired> = paired.iter().filter(|d| d.kind != Kind::Other).collect();
+    let mice: Vec<&Paired> = paired.iter().filter(|d| d.may_point()).collect();
     let mut names: Vec<&str> = Vec::new();
     for name in mice.iter().filter_map(|d| d.name.as_deref()) {
         if !names.contains(&name) {
@@ -356,7 +423,7 @@ pub fn name_behind(family: Family, paired: &[Paired]) -> String {
     }
     let unnamed = mice.iter().filter(|d| d.name.is_none()).count();
     match (&mice[..], &names[..]) {
-        // No mouse, but its keyboards can have a touchpad
+        // No mouse, but there may be a keyboard with a touchpad we do not know
         ([], _) => {
             let others: Vec<&str> = paired.iter().filter_map(|d| d.name.as_deref()).collect();
             if others.is_empty() {
@@ -409,6 +476,14 @@ pub(crate) mod tests {
         busy: usize,
         /// Answers nothing from this request on.
         silent_from: Option<usize>,
+        /// Before the answer to this request (0 is the first), this many
+        /// refusals of what another program asked.
+        refused_others: Option<(usize, usize)>,
+        /// The answers to these requests come only after the next request.
+        late: Vec<usize>,
+        held_back: Vec<Vec<u8>>,
+        /// How long an answer takes.
+        takes: Duration,
         /// Cuts every answer to this length.
         cut_to: Option<usize>,
         /// Reports come in endlessly.
@@ -461,14 +536,19 @@ pub(crate) mod tests {
 
     impl Link for FakeReceiver {
         fn send(&mut self, report: &[u8; 7]) -> bool {
+            let number = self.requests.len();
             self.requests.push(*report);
             // Nothing but reads of the pairing register, ever
             assert_eq!(report[..4], [0x10, 0xff, 0x83, 0xb5], "{report:02x?}");
+            self.waiting.extend(self.held_back.drain(..));
             self.waiting.extend(self.noise.iter().cloned());
             if self.silent_from.is_some_and(|n| self.requests.len() > n) {
                 return true;
             }
             let error = |code| vec![0x10, 0xff, 0x8f, 0x83, 0xb5, code, 0];
+            if let Some((_, count)) = self.refused_others.filter(|(at, _)| *at == number) {
+                self.waiting.extend(vec![error(0x03); count]);
+            }
             let mut answer = if self.busy > 0 {
                 self.busy -= 1;
                 error(ERROR_BUSY)
@@ -480,11 +560,18 @@ pub(crate) mod tests {
                 error(0x03)
             };
             answer.truncate(self.cut_to.unwrap_or(answer.len()));
-            self.waiting.push_back(answer);
+            if self.late.contains(&number) {
+                self.held_back.push(answer);
+            } else {
+                self.waiting.push_back(answer);
+            }
             true
         }
 
-        fn receive(&mut self, _wait: Duration) -> Option<Vec<u8>> {
+        fn receive(&mut self, wait: Duration) -> Option<Vec<u8>> {
+            if wait < self.takes {
+                return None;
+            }
             let flood = || self.flood.then(|| vec![0x20, 1, 2, 0, 5, 0]);
             self.waiting.pop_front().or_else(flood)
         }
@@ -623,6 +710,37 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_touchpad_on_a_keyboard_moves_the_pointer_too() {
+        let unifying = |devices: &[(u8, u8, &str)]| {
+            name_from(FakeReceiver::unifying(devices), Family::Unifying).unwrap()
+        };
+        assert_eq!(
+            unifying(&[(1, KEYBOARD, "K400 Plus"), (2, MOUSE, "M185")]),
+            "K400 Plus or M185"
+        );
+        assert_eq!(
+            unifying(&[(1, KEYBOARD, "K270"), (2, MOUSE, "M185")]),
+            "M185"
+        );
+    }
+
+    #[test]
+    fn a_list_without_a_mouse_was_read_too_early() {
+        let device = |kind, name: &str| Paired {
+            kind,
+            name: (!name.is_empty()).then(|| name.to_string()),
+        };
+        let keyboard = device(Kind::Other, "MX Keys");
+        assert!(!names_a_mouse(&[]));
+        assert!(!names_a_mouse(&[
+            keyboard.clone(),
+            device(Kind::Pointing, "")
+        ]));
+        assert!(names_a_mouse(&[keyboard, device(Kind::Pointing, "M650")]));
+        assert!(names_a_mouse(&[device(Kind::Other, "K400 Plus")]));
+    }
+
+    #[test]
     fn long_names_are_marked_as_cut() {
         // Bolt has room for 13 characters: "MX Anywhere 3" is another mouse
         let bolt = FakeReceiver::bolt(&[(1, MOUSE, "MX Anywhere 3S")]);
@@ -694,11 +812,49 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_refusal_of_what_another_program_asked_empties_no_slot() {
+        let devices = [(1, MOUSE, "M650"), (3, MOUSE, "M750"), (6, KEYBOARD, "K")];
+        let expected = Some("M650 or M750".to_string());
+        // Reading the list twice takes 18 requests
+        for number in 0..18 {
+            for count in 1..=6 {
+                let mut bolt = FakeReceiver::bolt(&devices);
+                bolt.refused_others = Some((number, count));
+                let name = name_from(bolt, Family::Bolt);
+                assert_eq!(name, expected, "{count} before answer {number}");
+            }
+            // A slow receiver on top: ours comes when it is not awaited any
+            // more. That reading is wrong, and the next ones find out
+            let mut bolt = FakeReceiver::bolt(&devices);
+            bolt.refused_others = Some((number, 1));
+            bolt.late = vec![number];
+            let name = name_from(bolt, Family::Bolt);
+            assert_eq!(name, expected, "answer {number} late");
+        }
+        // No two readings alike: not known
+        let mut bolt = FakeReceiver::bolt(&devices);
+        bolt.noise = vec![vec![0x10, 0xff, 0x8f, 0x83, 0xb5, 3, 0]];
+        bolt.late = vec![0, 17];
+        assert_eq!(paired_devices(&mut bolt, Family::Bolt), None);
+    }
+
+    #[test]
+    fn a_receiver_may_take_its_time() {
+        let mut bolt = FakeReceiver::bolt(&[(1, MOUSE, "MX Master 3S")]);
+        bolt.takes = Duration::from_millis(1500);
+        assert_eq!(
+            name_from(bolt, Family::Bolt).as_deref(),
+            Some("MX Master 3S")
+        );
+    }
+
+    #[test]
     fn an_unanswered_question_leaves_the_list_open() {
         let bolt = || FakeReceiver::bolt(&[(1, MOUSE, "MX Master 3S"), (2, MOUSE, "M650")]);
-        // Silent from the start, or before the second mouse was found: with
-        // one mouse known, the other would be missed
-        for asked in 0..4 {
+        // Silent from the start, before the second mouse was found (it would
+        // be missed), or before the list was read a second time (8 requests
+        // each)
+        for asked in 0..16 {
             let mut receiver = bolt();
             receiver.silent_from = Some(asked);
             assert_eq!(name_from(receiver, Family::Bolt), None, "{asked}");
@@ -709,6 +865,9 @@ pub(crate) mod tests {
             let name = name_from(receiver, Family::Bolt);
             assert_eq!(name, None, "cut to {length}");
         }
+        // Slow at every question: there is an end to waiting for the list
+        let now = Instant::now();
+        assert_eq!(read_list(&mut bolt(), Family::Bolt, now), None);
         let mut flooded = bolt();
         (flooded.flood, flooded.silent_from) = (true, Some(0));
         assert_eq!(name_from(flooded, Family::Bolt), None);
