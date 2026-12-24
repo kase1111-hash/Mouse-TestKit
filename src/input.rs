@@ -19,6 +19,8 @@ use evdev::raw_stream::RawDevice;
 #[cfg(target_os = "linux")]
 use evdev::{KeyCode, RelativeAxisCode};
 #[cfg(target_os = "linux")]
+use mouse_testkit::device::{DeviceInfo, NoRawInput, INPUT_GROUP_ADVICE};
+#[cfg(target_os = "linux")]
 use mouse_testkit::evdev_input::{self, EvdevMouse};
 #[cfg(target_os = "linux")]
 use std::collections::VecDeque;
@@ -34,8 +36,8 @@ use std::time::Duration;
 pub struct MouseDeviceInfo {
     /// The opened device node
     pub device: RawDevice,
-    /// Human-readable device name
-    pub name: String,
+    /// Product name, IDs and connection
+    pub info: DeviceInfo,
     /// Path to the device file (e.g., /dev/input/event5)
     pub path: PathBuf,
 }
@@ -44,6 +46,7 @@ pub struct MouseDeviceInfo {
 #[cfg(target_os = "linux")]
 pub struct MouseDevice {
     mouse: EvdevMouse,
+    info: DeviceInfo,
     /// Batches read but not yet returned: the events after a gap are
     /// returned on their own, so `lost_data` marks exactly where it is.
     queued: VecDeque<InputBatch>,
@@ -56,89 +59,80 @@ impl MouseDevice {
     pub fn grab(&mut self) -> std::io::Result<()> {
         self.mouse.device_mut().grab()
     }
+
+    /// Which mouse this is, for the report.
+    pub fn info(&self) -> &DeviceInfo {
+        &self.info
+    }
 }
 
-/// Find all mouse devices in the system
+/// Find all mouse devices in the system. When there is none, or some could
+/// not be opened, the reason and what to do about it are printed.
 #[cfg(target_os = "linux")]
 pub fn find_mouse_devices() -> Vec<MouseDeviceInfo> {
     let mut mice = Vec::new();
+    let mut nodes = 0;
     let mut permission_denied_count = 0;
     // Of those, nodes that report X motion (a mouse the user cannot open)
     let mut denied_mice = 0;
 
-    match fs::read_dir("/dev/input") {
-        Ok(entries) => {
-            for entry in entries.flatten() {
-                let path = entry.path();
+    // Without the directory there is nothing to count: no input devices
+    for entry in fs::read_dir("/dev/input").into_iter().flatten().flatten() {
+        let path = entry.path();
+        let node = entry.file_name().to_string_lossy().into_owned();
 
-                // Only check event devices
-                if !path.to_string_lossy().contains("event") {
-                    continue;
-                }
+        // Only check event devices
+        if !node.starts_with("event") {
+            continue;
+        }
+        nodes += 1;
 
-                match RawDevice::open(&path) {
-                    Ok(device) => {
-                        // Check if device has mouse-like capabilities
-                        let has_rel_x = device
-                            .supported_relative_axes()
-                            .map(|axes| axes.contains(RelativeAxisCode::REL_X))
-                            .unwrap_or(false);
+        match RawDevice::open(&path) {
+            Ok(device) => {
+                // Check if device has mouse-like capabilities
+                let has_rel_x = device
+                    .supported_relative_axes()
+                    .map(|axes| axes.contains(RelativeAxisCode::REL_X))
+                    .unwrap_or(false);
 
-                        let has_left_btn = device
-                            .supported_keys()
-                            .map(|keys| keys.contains(KeyCode::BTN_LEFT))
-                            .unwrap_or(false);
+                let has_left_btn = device
+                    .supported_keys()
+                    .map(|keys| keys.contains(KeyCode::BTN_LEFT))
+                    .unwrap_or(false);
 
-                        if has_rel_x && has_left_btn {
-                            let name = device.name().unwrap_or("Unknown Mouse").to_string();
-                            mice.push(MouseDeviceInfo { device, name, path });
-                        }
-                    }
-                    Err(e) => {
-                        if e.kind() == std::io::ErrorKind::PermissionDenied {
-                            permission_denied_count += 1;
-                            let node = entry.file_name();
-                            if evdev_input::node_reports_rel_x(&node.to_string_lossy()) {
-                                denied_mice += 1;
-                            }
-                        }
-                        // Other errors (device busy, etc.) are silently skipped
-                    }
+                if has_rel_x && has_left_btn {
+                    let info = evdev_input::describe(&device, &node);
+                    mice.push(MouseDeviceInfo { device, info, path });
                 }
             }
-        }
-        Err(e) => {
-            eprintln!("Error: Cannot read /dev/input directory: {}", e);
-            eprintln!("This may indicate a permissions issue or missing input subsystem.");
+            Err(e) => {
+                if e.kind() == std::io::ErrorKind::PermissionDenied {
+                    permission_denied_count += 1;
+                    if evdev_input::node_reports_rel_x(&node) {
+                        denied_mice += 1;
+                    }
+                }
+                // Other errors (device busy, etc.) are silently skipped
+            }
         }
     }
 
-    // Warn user if we encountered permission issues. A mouse that cannot be
-    // opened is worth a warning even when another device can be: the one
-    // listed may not be the mouse being tested.
-    if permission_denied_count > 0 && (mice.is_empty() || denied_mice > 0) {
-        eprintln!();
-        if denied_mice > 0 {
-            eprintln!(
-                "Warning: {} mouse device(s) could not be opened (permission denied).",
-                denied_mice
-            );
-            if !mice.is_empty() {
-                eprintln!("If the mouse you want to test is not listed below, it is one of them.");
-            }
-        } else {
-            eprintln!(
-                "Warning: {} device(s) could not be accessed due to permissions.",
-                permission_denied_count
-            );
-        }
-        eprintln!("To fix this, either:");
-        eprintln!("  1. Run with elevated privileges (not recommended for regular use)");
-        eprintln!("  2. Add your user to the 'input' group: sudo usermod -aG input $USER");
-        eprintln!("     Then log out and back in for changes to take effect.");
-        eprintln!();
+    if mice.is_empty() {
+        let reason = NoRawInput::after_scan(nodes, permission_denied_count);
+        eprintln!("\nNo mouse can be tested.\n{}\n", reason.explain());
+    } else if denied_mice > 0 {
+        // Worth a warning even when another device can be opened: the one
+        // listed may not be the mouse being tested.
+        eprintln!(
+            "\nWarning: {} mouse device(s) could not be opened (permission denied).",
+            denied_mice
+        );
+        eprintln!("If the mouse you want to test is not listed below, it is one of them.");
+        eprintln!("{}\n", INPUT_GROUP_ADVICE);
     }
 
+    // event2 before event10
+    mice.sort_by_key(|m| (m.path.as_os_str().len(), m.path.clone()));
     mice
 }
 
@@ -148,32 +142,23 @@ pub fn select_mouse() -> Option<MouseDevice> {
     let mice = find_mouse_devices();
 
     if mice.is_empty() {
-        println!();
-        println!("╔═══════════════════════════════════════════════════════════════╗");
-        println!("║                    No Mouse Devices Found                     ║");
-        println!("╠═══════════════════════════════════════════════════════════════╣");
-        println!("║ This usually means one of the following:                      ║");
-        println!("║                                                               ║");
-        println!("║ 1. Permission denied - Your user cannot access input devices ║");
-        println!("║    Fix: sudo usermod -aG input $USER                          ║");
-        println!("║    Then log out and back in.                                  ║");
-        println!("║                                                               ║");
-        println!("║ 2. No mouse connected - Check your USB connection             ║");
-        println!("║                                                               ║");
-        println!("║ 3. Unusual mouse driver - Some gaming mice need extra drivers ║");
-        println!("╚═══════════════════════════════════════════════════════════════╝");
-        println!();
+        // The reason was printed by the search
         return None;
     }
 
     if mice.len() == 1 {
-        println!("Found mouse: {}", mice[0].name);
+        println!("Found mouse: {}", mice[0].info.label());
         return open(mice.into_iter().next()?);
     }
 
     println!("Found {} mouse devices:\n", mice.len());
     for (i, mouse) in mice.iter().enumerate() {
-        println!("  {}. {} ({})", i + 1, mouse.name, mouse.path.display());
+        println!(
+            "  {}. {} - {}",
+            i + 1,
+            mouse.info.label(),
+            mouse.path.display()
+        );
     }
 
     println!("\nSelect device (1-{}), or 0 to cancel: ", mice.len());
@@ -226,6 +211,7 @@ fn open(info: MouseDeviceInfo) -> Option<MouseDevice> {
             let _ = mouse.read(None);
             Some(MouseDevice {
                 mouse,
+                info: info.info,
                 queued: VecDeque::new(),
             })
         }

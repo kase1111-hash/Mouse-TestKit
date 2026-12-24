@@ -79,6 +79,12 @@ pub const HAND_MIN_REPORTS: usize = 5;
 pub const HAND_MIN_MS: f64 = 25.0;
 
 const MM_PER_INCH: f64 = 25.4;
+/// Bluetooth delivers what happened during one connection interval at once.
+/// Reports of a bunch come less than this apart (s)...
+pub(crate) const BUNCH_SPREAD_S: f64 = 0.002;
+/// ... and the bunches of one movement up to this far apart (s): 48.75 ms is
+/// the longest interval common mice ask for.
+pub(crate) const BUNCH_GAP_S: f64 = 0.060;
 /// A pause between reports this long (s) ends a movement: longer than any
 /// common report interval (8 ms at 125 Hz, up to 15 ms over Bluetooth), so
 /// the mouse moved less than a count meanwhile.
@@ -147,6 +153,10 @@ pub enum LiftVerdict {
     /// [`CONFIRMED_JUMPS`] or more jump-sized movements, but fewer than
     /// that whose shape rules out the hand (see [`LiftTally::verdict`]).
     PossibleJumps,
+    /// No jumps, but the cursor moved like a hand in half or more of the
+    /// lifts: slid on the pad, or tracked all the way through the air (see
+    /// [`LiftTally::test_verdict`]).
+    MovedInLifts,
 }
 
 impl LiftVerdict {
@@ -157,6 +167,7 @@ impl LiftVerdict {
             LiftVerdict::TooFewLifts => "Inconclusive - too few lifts",
             LiftVerdict::Clean => "No jumps",
             LiftVerdict::PossibleJumps => "Possible jumps - repeat the test",
+            LiftVerdict::MovedInLifts => "Inconclusive - the cursor moved during the lifts",
         }
     }
 }
@@ -324,38 +335,89 @@ fn least_accel(path: f64, time: f64, prior: f64) -> f64 {
 /// Without `stopped`, the last movement may still have been under way (the
 /// test ended first), so how it stopped is not known.
 fn analyse(reports: &[(f64, i32, i32)], peak: usize, stopped: bool) -> Shape {
-    // (first, last) report of each movement that began by the peak.
-    let mut movements = Vec::new();
-    let mut first = 0;
-    for i in 0..reports.len() {
-        if i + 1 == reports.len() || reports[i + 1].0 - reports[i].0 >= STOP_GAP_S {
-            if first <= peak {
-                movements.push((first, i));
-            }
-            first = i + 1;
-        }
-    }
-    let reach = |&(a, b): &(usize, usize)| {
-        let (x, y) = reports[a..=b]
-            .iter()
-            .fold((0.0, 0.0), |(x, y), &(_, dx, dy)| {
-                (x + dx as f64, y + dy as f64)
-            });
+    let movements = movements_in(reports);
+    let reach = |m: &(usize, usize)| {
+        let (x, y) = net(reports, m);
         f64::hypot(x, y)
     };
-    let Some((a, b)) = movements
-        .into_iter()
-        .max_by(|m, n| reach(m).total_cmp(&reach(n)))
+    let Some(judged) = (0..movements.len())
+        .filter(|&i| movements[i].0 <= peak)
+        .max_by(|&i, &j| reach(&movements[i]).total_cmp(&reach(&movements[j])))
     else {
         return Shape::default();
     };
-    let mut shape = shape_of(&reports[a..=b]);
-    if b + 1 == reports.len() && !stopped {
+    let mut shape = shape_among(reports, &movements, judged);
+    if movements[judged].1 + 1 == reports.len() && !stopped {
         shape.stop_accel = 0.0;
         shape.stretch_accel = shape.start_accel;
         shape.smooth = false;
     }
     shape
+}
+
+/// (first, last) report of each movement: reports with no pause of
+/// [`STOP_GAP_S`].
+fn movements_in(reports: &[(f64, i32, i32)]) -> Vec<(usize, usize)> {
+    let mut movements = Vec::new();
+    let mut first = 0;
+    for i in 0..reports.len() {
+        if i + 1 == reports.len() || reports[i + 1].0 - reports[i].0 >= STOP_GAP_S {
+            movements.push((first, i));
+            first = i + 1;
+        }
+    }
+    movements
+}
+
+/// Where the reports of a movement led.
+fn net(reports: &[(f64, i32, i32)], &(a, b): &(usize, usize)) -> (f64, f64) {
+    reports[a..=b]
+        .iter()
+        .fold((0.0, 0.0), |(x, y), &(_, dx, dy)| {
+            (x + dx as f64, y + dy as f64)
+        })
+}
+
+/// The shape of one of the `movements` in `reports`, whose times are not
+/// trusted when it is one bunch of a longer movement.
+fn shape_among(reports: &[(f64, i32, i32)], movements: &[(usize, usize)], judged: usize) -> Shape {
+    let (a, b) = movements[judged];
+    let mut shape = shape_of(&reports[a..=b]);
+    // Over Bluetooth at a long connection interval one hand movement comes as
+    // bunches a pause apart, each looking like a jump of its own. A hand does
+    // not stop for 20-60 ms and carry on the same way, so the times of a
+    // bunch with such a neighbour are the link's.
+    let same_way = |other: usize| {
+        let ((x, y), (u, v)) = (
+            net(reports, &movements[judged]),
+            net(reports, &movements[other]),
+        );
+        x * u + y * v > 0.0
+    };
+    let near = |from: usize, to: usize| reports[to].0 - reports[from].0 <= BUNCH_GAP_S;
+    let neighbour = (judged > 0 && near(a - 1, a) && same_way(judged - 1))
+        || (judged + 1 < movements.len() && near(b, b + 1) && same_way(judged + 1));
+    if neighbour
+        && reports[a..=b]
+            .windows(2)
+            .all(|w| w[1].0 - w[0].0 < BUNCH_SPREAD_S)
+    {
+        shape.steady_timing = false;
+    }
+    shape
+}
+
+/// Every movement in `reports` as (first report, last report, whether no
+/// hand made it: [`Shape::beyond_hand`]). For the judge of a mouse nobody
+/// should touch, which has no lifts to look for.
+pub(crate) fn movements(reports: &[(f64, i32, i32)], dpi: f64) -> Vec<(usize, usize, bool)> {
+    let movements = movements_in(reports);
+    (0..movements.len())
+        .map(|i| {
+            let shape = shape_among(reports, &movements, i);
+            (movements[i].0, movements[i].1, shape.beyond_hand(dpi))
+        })
+        .collect()
 }
 
 /// The poll period (s) of report `intervals`: the typical one among those
@@ -707,12 +769,19 @@ impl LiftDetector {
         }
     }
 
-    /// Path length of the reports in the last idle window.
-    fn recent_path(&self) -> f64 {
-        self.recent
-            .iter()
-            .map(|&(_, dx, dy)| (dx as f64).hypot(dy as f64))
-            .sum()
+    /// How far apart the cursor's places in the last idle window were: the
+    /// diagonal of the box around them. Not the path length, which a sensor
+    /// flickering on the spot builds up without the mouse moving.
+    fn recent_extent(&self) -> f64 {
+        let (mut x, mut y) = (0i64, 0i64);
+        let (mut low, mut high) = ((0, 0), (0, 0));
+        for &(_, dx, dy) in &self.recent {
+            x += dx as i64;
+            y += dy as i64;
+            low = (x.min(low.0), y.min(low.1));
+            high = (x.max(high.0), y.max(high.1));
+        }
+        ((high.0 - low.0) as f64).hypot((high.1 - low.1) as f64)
     }
 
     /// The open burst ends once it has lasted at least one idle window and
@@ -720,7 +789,7 @@ impl LiftDetector {
     fn try_finish(&mut self, now: f64) -> Option<Burst> {
         let started = self.current.as_ref()?.start;
         self.prune(now);
-        if now - started >= self.idle_s && self.recent_path() < self.still_counts {
+        if now - started >= self.idle_s && self.recent_extent() < self.still_counts {
             self.current.take().map(|b| b.finish(true))
         } else {
             None
@@ -739,14 +808,14 @@ impl LiftDetector {
 
         match &mut self.current {
             None if self.unsettled_since.is_some() => {
-                if self.recent_path() >= self.still_counts {
+                if self.recent_extent() >= self.still_counts {
                     self.unsettled_since = Some(t);
                 }
             }
             None => {
                 // Motion out of stillness: the reports that built it up are
                 // the start of the burst.
-                if self.recent_path() >= self.still_counts {
+                if self.recent_extent() >= self.still_counts {
                     let (x, y) = self
                         .recent
                         .iter()
@@ -877,6 +946,48 @@ impl LiftTally {
         match self.jump_sized_count() {
             0 => 0.0,
             n => self.jump_sized().map(|j| j.peak_counts).sum::<f64>() / n as f64,
+        }
+    }
+
+    /// Movements the hand made: smooth nudges and longer slides.
+    pub fn hand_movements(&self) -> usize {
+        self.nudges + self.slides
+    }
+
+    /// Why the possible jumps are only possible, for the text of a verdict:
+    /// "2 came in one or two reports, too few to tell a jump from the hand".
+    pub fn why_possible(&self) -> String {
+        let few = |b: &&Burst| b.shape.reports < 3;
+        let uneven = |b: &&Burst| b.shape.reports >= 3 && !b.shape.steady_timing;
+        let few = self.possible.iter().filter(few).count();
+        let uneven = self.possible.iter().filter(uneven).count();
+        [
+            (few, "came in one or two reports, too few to tell a jump from the hand"),
+            (
+                uneven,
+                "came in reports at uneven times (a wireless link sending several at once, for example), which do not show how fast the mouse moved",
+            ),
+            (
+                self.possible.len() - few - uneven,
+                "may have started or stopped gently enough to be the hand, for example the mouse landing while it still slid sideways",
+            ),
+        ]
+        .into_iter()
+        .filter(|&(n, _)| n > 0)
+        .map(|(n, why)| format!("{} {}", n, why))
+        .collect::<Vec<_>>()
+        .join("; ")
+    }
+
+    /// Verdict of a Lift-Off Jump test over the `lifts` the user counted. A
+    /// sensor that never stops tracking in the air gives no jump at all: the
+    /// cursor follows the hand through the lift. That looks like the mouse
+    /// sliding on the pad, so when it happened in half or more of the lifts
+    /// the result is not clean.
+    pub fn test_verdict(&self, lifts: usize) -> LiftVerdict {
+        match self.verdict(lifts, MIN_LIFTS) {
+            LiftVerdict::Clean if 2 * self.hand_movements() >= lifts => LiftVerdict::MovedInLifts,
+            verdict => verdict,
         }
     }
 
@@ -1632,6 +1743,132 @@ mod tests {
         let bursts = run(&mut LiftDetector::new(1600.0), &paired);
         assert!(!bursts[0].shape.steady_timing, "{:?}", bursts[0].shape);
         assert_ne!(bursts[0].classify(1600.0), BurstKind::Jump);
+    }
+
+    #[test]
+    fn test_nudge_over_a_slow_bluetooth_link_is_not_a_jump() {
+        // A smooth 5 mm nudge in 70 ms, sampled at 500 or 1000 Hz and sent over
+        // a link that delivers every 22.5-48.75 ms: bunches of reports 0.35
+        // ms apart, each full speed from its first report to its last
+        let dpi = 1600.0;
+        let mut possible = 0;
+        for (sample_ms, interval_ms) in [(1.0, 22.5), (2.0, 30.0), (1.0, 30.0), (1.0, 48.75)] {
+            for phase in 0..10 {
+                let mut det = LiftDetector::new(dpi);
+                let at = |ms: f64| {
+                    let s = (ms / 70.0).clamp(0.0, 1.0);
+                    let done = 10.0 * s.powi(3) - 15.0 * s.powi(4) + 6.0 * s.powi(5);
+                    mm_to_counts(5.0 * done, dpi) as i32
+                };
+                let (mut sampled, mut last) = (0.0, 0);
+                let mut reports = Vec::new();
+                for k in 0..12 {
+                    let sent = (k as f64 + phase as f64 / 10.0) * interval_ms;
+                    let mut in_bunch = 0;
+                    while sampled <= sent {
+                        if at(sampled) != last {
+                            reports.push((
+                                500.0 + sent + 0.35 * in_bunch as f64,
+                                at(sampled) - last,
+                                0,
+                            ));
+                            last = at(sampled);
+                            in_bunch += 1;
+                        }
+                        sampled += sample_ms;
+                    }
+                }
+                let kinds = kinds(&run(&mut det, &reports), dpi);
+                assert!(
+                    !kinds.contains(&BurstKind::Jump),
+                    "{:?}: {:?}",
+                    interval_ms,
+                    kinds
+                );
+                possible += usize::from(kinds.contains(&BurstKind::PossibleJump));
+            }
+        }
+        assert!(possible > 0);
+        // The same bunch without a neighbour is a jump of a 1 kHz mouse
+        let mut det = LiftDetector::new(dpi);
+        let jump: Vec<_> = (0..10).map(|i| (500.0 + i as f64, 20, 0)).collect();
+        assert_eq!(kinds(&run(&mut det, &jump), dpi), vec![BurstKind::Jump]);
+    }
+
+    #[test]
+    fn test_flicker_on_the_spot_is_stillness() {
+        // 12000 DPI, two counts of noise on each axis in every report at
+        // 1000 Hz: a path of 0.6 mm in 100 ms within a hundredth of one
+        let dpi = 12_000.0;
+        let mut det = LiftDetector::new(dpi).watching_from(0.0);
+        for ms in 0..1000i32 {
+            let dx = if ms % 2 == 0 { 2 } else { -2 };
+            assert_eq!(det.feed(ms as f64 / 1000.0, dx, dx), None);
+        }
+        assert_eq!(det.state(), LiftState::Still);
+        // ... and does not keep the burst of a jump open
+        let mut found = Vec::new();
+        for ms in 0..400i32 {
+            let flicker = if ms % 2 == 0 { 2 } else { -2 };
+            let dx = if ms < 10 { 150 } else { flicker };
+            found.extend(det.feed(1.0 + ms as f64 / 1000.0, dx, 0));
+        }
+        assert_eq!(kinds(&found, dpi), vec![BurstKind::Jump], "{:?}", found);
+    }
+
+    #[test]
+    fn test_smooth_movement_in_most_lifts_is_not_clean() {
+        let moved = |nudges, slides| LiftTally {
+            nudges,
+            slides,
+            ..LiftTally::default()
+        };
+        // A sensor that tracks all the way through the air
+        assert_eq!(moved(5, 0).test_verdict(5), LiftVerdict::MovedInLifts);
+        assert_eq!(moved(1, 2).test_verdict(6), LiftVerdict::MovedInLifts);
+        assert_eq!(moved(1, 1).test_verdict(5), LiftVerdict::Clean);
+        assert_eq!(moved(4, 0).test_verdict(4), LiftVerdict::TooFewLifts);
+        // Auto Diagnostics asks for a circle after each lift
+        assert_eq!(moved(1, 3).verdict(4, 1), LiftVerdict::Clean);
+    }
+
+    #[test]
+    fn test_why_possible_says_what_was_seen() {
+        let burst = |reports, steady_timing| Burst {
+            peak_dx: 100,
+            peak_dy: 0,
+            peak_counts: 100.0,
+            peak_ms: 1.0,
+            after_window_counts: 0.0,
+            duration_ms: 1.0,
+            end_s: 1.0,
+            shape: Shape {
+                reports,
+                steady_timing,
+                ..Shape::default()
+            },
+        };
+        let tally = LiftTally {
+            possible: vec![
+                burst(1, false),
+                burst(2, false),
+                burst(8, false),
+                burst(8, true),
+            ],
+            ..LiftTally::default()
+        };
+        let why = tally.why_possible();
+        assert!(why.starts_with("2 came in one or two reports"), "{}", why);
+        assert!(
+            why.contains("; 1 came in reports at uneven times"),
+            "{}",
+            why
+        );
+        assert!(
+            why.contains("; 1 may have started or stopped gently"),
+            "{}",
+            why
+        );
     }
 
     #[test]

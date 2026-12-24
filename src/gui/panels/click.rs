@@ -1,17 +1,21 @@
 use eframe::egui;
-use std::collections::VecDeque;
 use std::time::Instant;
 
+use super::area_clicks::{nothing_counted_note, AreaClicks};
+use super::dpi_setting::DpiSetting;
 use super::polling::{input_lost_notice, raw_input_required_notice};
+use super::{clear_button, input_changed_notice};
 use crate::export::{
     ClickButtonExport, ClickResponseExport, ClickStickyExport, LiftOffExport, StickyButtonExport,
 };
-use crate::input_bridge::{RawButton, RawInputEvent, RawInputKind};
+use crate::input_bridge::{RawInputEvent, RawInputKind};
+use mouse_testkit::analysis::clicks::{HoldKind, LOST_CLICKS};
 use mouse_testkit::analysis::diagnostics::Config as DiagConfig;
 use mouse_testkit::analysis::liftoff::{
     self, counts_to_mm, mm_to_counts, Burst, LiftDetector, LiftState, LiftTally, LiftVerdict,
     JUMP_THRESHOLD_MM, JUMP_WINDOW_MS, MIN_LIFTS,
 };
+use mouse_testkit::types::MouseButton;
 
 /// When the lift-off test is stopped by clicking Stop, motion that ended
 /// this recently (s) was the hand taking the measured mouse to the button,
@@ -41,18 +45,36 @@ fn min_or_zero(values: impl Iterator<Item = f64>) -> f64 {
         .unwrap_or(0.0)
 }
 
-/// What the stickiness test says about one button. Uses the Auto
-/// Diagnostics thresholds so the GUI, CLI and Auto Diagnostics agree.
+/// Average and largest hold time (0.0 without any).
+fn avg_and_max(holds_ms: &[f64]) -> (f64, f64) {
+    if holds_ms.is_empty() {
+        return (0.0, 0.0);
+    }
+    let avg = holds_ms.iter().sum::<f64>() / holds_ms.len() as f64;
+    (avg, holds_ms.iter().copied().fold(0.0, f64::max))
+}
+
+/// A time worked out from `holds_ms`: a dash, not a 0, while there are none.
+fn ms_or_dash(value_ms: f64, holds_ms: &[f64]) -> String {
+    if holds_ms.is_empty() {
+        "-".to_string()
+    } else {
+        format!("{:.1} ms", value_ms)
+    }
+}
+
+/// What the stickiness test says about one button.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum StickyVerdict {
     /// The button has been down longer than any click lasts.
     HeldDown { held_ms: f64 },
+    /// It still was when the user stopped the run.
+    HeldAtStop { held_ms: f64 },
     /// Fewer clicks than needed to judge.
     NeedMoreClicks { need: usize },
-    /// Two or more long holds: the switch may be releasing late.
-    SlowReleases { count: usize, longest_ms: f64 },
-    /// A single long hold: usually the hand, not the switch.
-    OneLongHold { held_ms: f64 },
+    /// The hold times say something, judged as in Auto Diagnostics and the
+    /// CLI test (`analysis::clicks`).
+    Holds(HoldKind),
     /// No click held past the threshold.
     NoSlowReleases,
 }
@@ -62,157 +84,41 @@ impl StickyVerdict {
     fn summary(self) -> String {
         match self {
             StickyVerdict::HeldDown { .. } => "Button held down".to_string(),
+            StickyVerdict::HeldAtStop { held_ms } => format!(
+                "Still held down at Stop after {:.1} s: if you were not pressing it, the switch is stuck",
+                held_ms / 1000.0
+            ),
             StickyVerdict::NeedMoreClicks { need } => {
                 format!("Inconclusive: fewer than {} clicks", need)
             }
-            StickyVerdict::SlowReleases { .. } => "Slow or sticky releases".to_string(),
-            StickyVerdict::OneLongHold { .. } => {
+            StickyVerdict::Holds(HoldKind::OneLong) => {
                 "One long click, usually the hand, not the switch".to_string()
             }
+            StickyVerdict::Holds(kind @ HoldKind::LongClicks) => {
+                format!("{}, most likely how you click", kind.title())
+            }
+            StickyVerdict::Holds(kind @ HoldKind::LongerThanOther) => {
+                format!("Inconclusive: {}", kind.title().to_lowercase())
+            }
+            StickyVerdict::Holds(kind) => kind.title().to_string(),
             StickyVerdict::NoSlowReleases => "No slow releases".to_string(),
         }
     }
 }
 
-/// Judge one button from its completed hold times and, if it is down right
-/// now, how long it has been held. A deliberate click is held about
-/// 80-150 ms, so only holds past `sticky_threshold_ms` (250 ms) count, and
-/// one long hold is not enough: anyone can linger on a click once.
-fn sticky_verdict(
-    holds_ms: &[f64],
-    current_hold_ms: Option<f64>,
-    cfg: &DiagConfig,
-) -> StickyVerdict {
-    if let Some(held_ms) = current_hold_ms.filter(|&h| h > cfg.stuck_threshold_ms) {
-        return StickyVerdict::HeldDown { held_ms };
-    }
-    if holds_ms.len() < cfg.clicks_min_left {
-        return StickyVerdict::NeedMoreClicks {
-            need: cfg.clicks_min_left,
-        };
-    }
-    let long: Vec<f64> = holds_ms
-        .iter()
-        .copied()
-        .filter(|&h| h > cfg.sticky_threshold_ms)
-        .collect();
-    let longest_ms = long.iter().copied().fold(0.0, f64::max);
-    match long.len() {
-        0 => StickyVerdict::NoSlowReleases,
-        1 => StickyVerdict::OneLongHold {
-            held_ms: longest_ms,
-        },
-        count => StickyVerdict::SlowReleases { count, longest_ms },
+/// The test area's colour while `button` is down on it.
+fn pressed_color(button: MouseButton) -> egui::Color32 {
+    match button {
+        MouseButton::Left => egui::Color32::from_rgb(50, 200, 50), // Green for left
+        _ => egui::Color32::from_rgb(50, 150, 200),                // Blue for the others
     }
 }
 
-#[derive(PartialEq, Clone, Copy, Debug)]
-pub enum TestButton {
-    Left,
-    Right,
-}
-
-/// One left or right button press or release.
-#[derive(Debug, Clone, Copy)]
-struct ButtonEdge {
-    button: TestButton,
-    pressed: bool,
-    time: Instant,
-    /// Whether the pointer was over the test area: only presses there count.
-    in_area: bool,
-}
-
-/// A button press or release, or a gap in the input.
-#[derive(Debug, Clone, Copy)]
-enum ButtonInput {
-    Edge(ButtonEdge),
-    /// Reports were lost here (see `RawInputEvent::lost_before`): a release
-    /// can be among them, or restored after the gap with the time of the
-    /// drop, so no press is timed across it.
-    Gap,
-}
-
-/// This frame's left and right button presses and releases. Raw input
-/// carries each report's own time, and marks where reports were lost.
-/// Without it, egui's button events are used, all of them even when a quick
-/// click's press and release fall in one frame, stamped with the frame time
-/// `now`. Raw input sees clicks anywhere (the sidebar, the panel's own
-/// buttons), so presses are marked with whether the pointer was over `area`.
-fn button_edges(
-    ctx: &egui::Context,
-    raw_events: &[RawInputEvent],
-    has_bridge: bool,
-    area: egui::Rect,
-    now: Instant,
-) -> Vec<ButtonInput> {
-    if has_bridge {
-        let in_area = ctx
-            .input(|i| i.pointer.hover_pos())
-            .is_some_and(|pos| area.contains(pos));
-        let mut out = Vec::new();
-        for e in raw_events {
-            if e.lost_before {
-                out.push(ButtonInput::Gap);
-            }
-            let (button, pressed) = match e.kind {
-                RawInputKind::ButtonPress(RawButton::Left) => (TestButton::Left, true),
-                RawInputKind::ButtonRelease(RawButton::Left) => (TestButton::Left, false),
-                RawInputKind::ButtonPress(RawButton::Right) => (TestButton::Right, true),
-                RawInputKind::ButtonRelease(RawButton::Right) => (TestButton::Right, false),
-                _ => continue,
-            };
-            out.push(ButtonInput::Edge(ButtonEdge {
-                button,
-                pressed,
-                time: e.timestamp,
-                in_area,
-            }));
-        }
-        out
-    } else {
-        ctx.input(|i| {
-            i.events
-                .iter()
-                .filter_map(|e| match e {
-                    egui::Event::PointerButton {
-                        pos,
-                        button,
-                        pressed,
-                        ..
-                    } => {
-                        let button = match button {
-                            egui::PointerButton::Primary => TestButton::Left,
-                            egui::PointerButton::Secondary => TestButton::Right,
-                            _ => return None,
-                        };
-                        Some(ButtonInput::Edge(ButtonEdge {
-                            button,
-                            pressed: *pressed,
-                            time: now,
-                            in_area: area.contains(*pos),
-                        }))
-                    }
-                    _ => None,
-                })
-                .collect()
-        })
-    }
-}
-
-/// Apply a press or release to one button's open press. A press counts only
-/// in the test area and while no press is open; a release closes the open
-/// press wherever it happens. Returns the hold (ms) a release completes.
-fn track_hold(pressed_at: &mut Option<Instant>, edge: &ButtonEdge) -> Option<f64> {
-    if edge.pressed {
-        if pressed_at.is_none() && edge.in_area {
-            *pressed_at = Some(edge.time);
-        }
-        None
-    } else {
-        pressed_at
-            .take()
-            .map(|start| edge.time.saturating_duration_since(start).as_secs_f64() * 1000.0)
-    }
+fn beyond_left_and_right(clicks: &AreaClicks) -> impl Iterator<Item = MouseButton> + '_ {
+    clicks
+        .log
+        .buttons()
+        .filter(|b| !matches!(b, MouseButton::Left | MouseButton::Right))
 }
 
 /// Shown on the click panels without raw input.
@@ -223,47 +129,31 @@ pub struct ClickPanel {
     response_running: bool,
     /// Whether the current or last Click Test run read raw input.
     response_raw: bool,
-    response_button: TestButton,
-    /// Total clicks recorded
-    response_click_count: usize,
-    response_right_click_count: usize,
-    /// Hold durations in ms
-    response_hold_times: VecDeque<f64>,
-    response_right_hold_times: VecDeque<f64>,
-    /// When the current click started (button pressed)
-    response_press_start: Option<Instant>,
-    response_right_press_start: Option<Instant>,
-    /// Is button currently held down
-    response_is_pressed: bool,
-    response_right_is_pressed: bool,
-    /// Timestamps of recent clicks for CPS calculation
-    response_click_times: VecDeque<Instant>,
-    response_right_click_times: VecDeque<Instant>,
-    /// Current CPS
-    response_cps: f64,
-    response_right_cps: f64,
+    /// It was ended because the measured input changed.
+    response_stopped_for_input: bool,
+    /// The button whose results are shown; every button is recorded.
+    response_button: MouseButton,
+    response: AreaClicks,
+    /// Last moment of the run (s), for the clicks in the last second.
+    response_now: f64,
 
     // Click Sticky
     sticky_running: bool,
     /// Whether the current or last stickiness run read raw input.
     sticky_raw: bool,
-    sticky_button: TestButton,
-    sticky_holds: Vec<f64>,
-    sticky_right_holds: Vec<f64>,
-    sticky_count: usize,
-    sticky_right_count: usize,
-    /// When click started for hold measurement
-    sticky_press_start: Option<Instant>,
-    sticky_right_press_start: Option<Instant>,
-    /// Is button currently held
-    sticky_is_pressed: bool,
-    sticky_right_is_pressed: bool,
+    /// It was ended because the measured input changed.
+    sticky_stopped_for_input: bool,
+    sticky_button: MouseButton,
+    sticky: AreaClicks,
+    /// When the user stopped the run (s): a button still down then may be
+    /// stuck.
+    sticky_stopped_at: Option<f64>,
 
     // Lift Off (judged by `analysis::liftoff`, like the CLI test and Auto
     // Diagnostics)
     liftoff_running: bool,
-    /// The mouse's DPI from the DPI Accuracy page, if set there.
-    liftoff_dpi_setting: Option<f64>,
+    /// The mouse's DPI for the next run.
+    liftoff_dpi_setting: DpiSetting,
     /// DPI the current or last run judges with, and whether it was assumed.
     liftoff_dpi: (f64, bool),
     liftoff_detector: LiftDetector,
@@ -283,48 +173,50 @@ pub struct ClickPanel {
 }
 
 impl ClickPanel {
-    /// End the Click Test run. A press still open never gets its release
-    /// here, so it is dropped.
-    fn stop_response(&mut self) {
-        self.response_running = false;
-        self.response_press_start = None;
-        self.response_right_press_start = None;
-        self.response_is_pressed = false;
-        self.response_right_is_pressed = false;
+    /// Start a Click Test run, or with `running` false just clear the last.
+    fn reset_response(&mut self, running: bool, raw: bool) {
+        self.response_running = running;
+        self.response_raw = raw;
+        self.response_stopped_for_input = false;
+        self.response = AreaClicks::new(raw);
+        self.response_now = 0.0;
+    }
+
+    /// The same for a stickiness run.
+    fn reset_sticky(&mut self, running: bool, raw: bool) {
+        self.sticky_running = running;
+        self.sticky_raw = raw;
+        self.sticky_stopped_for_input = false;
+        self.sticky = AreaClicks::new(raw);
+        self.sticky_stopped_at = None;
+    }
+
+    /// The input of the stickiness run went away. A press still open never
+    /// gets its release here, so it says nothing about the switch.
+    fn stop_sticky_for_input(&mut self) {
+        self.sticky_running = false;
+        self.sticky_stopped_for_input = true;
+        self.sticky.log.input_gap();
     }
 
     pub fn new() -> Self {
         Self {
             response_running: false,
             response_raw: true,
-            response_button: TestButton::Left,
-            response_click_count: 0,
-            response_right_click_count: 0,
-            response_hold_times: VecDeque::new(),
-            response_right_hold_times: VecDeque::new(),
-            response_press_start: None,
-            response_right_press_start: None,
-            response_is_pressed: false,
-            response_right_is_pressed: false,
-            response_click_times: VecDeque::with_capacity(100),
-            response_right_click_times: VecDeque::with_capacity(100),
-            response_cps: 0.0,
-            response_right_cps: 0.0,
+            response_stopped_for_input: false,
+            response_button: MouseButton::Left,
+            response: AreaClicks::new(true),
+            response_now: 0.0,
 
             sticky_running: false,
             sticky_raw: true,
-            sticky_button: TestButton::Left,
-            sticky_holds: Vec::new(),
-            sticky_right_holds: Vec::new(),
-            sticky_count: 0,
-            sticky_right_count: 0,
-            sticky_press_start: None,
-            sticky_right_press_start: None,
-            sticky_is_pressed: false,
-            sticky_right_is_pressed: false,
+            sticky_stopped_for_input: false,
+            sticky_button: MouseButton::Left,
+            sticky: AreaClicks::new(true),
+            sticky_stopped_at: None,
 
             liftoff_running: false,
-            liftoff_dpi_setting: None,
+            liftoff_dpi_setting: DpiSetting::default(),
             liftoff_dpi: liftoff::dpi_or_default(None),
             liftoff_detector: LiftDetector::new(liftoff::DEFAULT_DPI),
             liftoff_tally: LiftTally::default(),
@@ -356,11 +248,10 @@ impl ClickPanel {
     /// keeping what was measured so far. A press still open or a lift-off
     /// motion still under way is not judged.
     pub fn input_changed(&mut self) {
-        if self.response_running {
-            self.stop_response();
-        }
+        self.response_stopped_for_input |= self.response_running;
+        self.response_running = false;
         if self.sticky_running {
-            self.stop_sticky();
+            self.stop_sticky_for_input();
         }
         if self.liftoff_running {
             self.stop_liftoff_at(Instant::now(), LiftoffStop::InputChanged);
@@ -369,7 +260,12 @@ impl ClickPanel {
 
     #[cfg(test)]
     pub(crate) fn start_response_for_test(&mut self) {
-        self.response_running = true;
+        self.reset_response(true, true);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn start_sticky_for_test(&mut self) {
+        self.reset_sticky(true, true);
     }
 
     #[cfg(test)]
@@ -380,16 +276,6 @@ impl ClickPanel {
     #[cfg(test)]
     pub(crate) fn stop_liftoff_for_test(&mut self) {
         self.stop_liftoff();
-    }
-
-    /// End the stickiness run. A press still open never gets its release
-    /// here, so it is dropped.
-    fn stop_sticky(&mut self) {
-        self.sticky_running = false;
-        self.sticky_press_start = None;
-        self.sticky_right_press_start = None;
-        self.sticky_is_pressed = false;
-        self.sticky_right_is_pressed = false;
     }
 
     pub fn ui_response(
@@ -410,12 +296,7 @@ impl ClickPanel {
         );
         ui.add_space(15.0);
 
-        // Button selector
-        ui.horizontal(|ui| {
-            ui.label("Test Button:");
-            ui.selectable_value(&mut self.response_button, TestButton::Left, "Left Click");
-            ui.selectable_value(&mut self.response_button, TestButton::Right, "Right Click");
-        });
+        self.response.button_selector(ui, &mut self.response_button);
 
         ui.add_space(10.0);
 
@@ -423,46 +304,26 @@ impl ClickPanel {
         // the export names one timing for it: a change of input source ends
         // the run, keeping the clicks measured so far.
         if self.response_running && has_bridge != self.response_raw {
-            self.stop_response();
+            self.response_running = false;
+            self.response_stopped_for_input = true;
+        }
+        if self.response_stopped_for_input {
+            input_changed_notice(ui);
+            ui.add_space(8.0);
         }
 
         // Controls
         ui.horizontal(|ui| {
             if self.response_running {
                 if ui.button("Stop").clicked() {
-                    self.stop_response();
+                    self.response_running = false;
                 }
             } else if ui.button("Start").clicked() {
-                self.response_running = true;
-                self.response_raw = has_bridge;
-                self.response_click_count = 0;
-                self.response_right_click_count = 0;
-                self.response_hold_times.clear();
-                self.response_right_hold_times.clear();
-                self.response_click_times.clear();
-                self.response_right_click_times.clear();
-                self.response_cps = 0.0;
-                self.response_right_cps = 0.0;
-                self.response_press_start = None;
-                self.response_right_press_start = None;
-                self.response_is_pressed = false;
-                self.response_right_is_pressed = false;
+                self.reset_response(true, has_bridge);
             }
 
-            if ui.button("Reset").clicked() {
-                self.response_running = false;
-                self.response_click_count = 0;
-                self.response_right_click_count = 0;
-                self.response_hold_times.clear();
-                self.response_right_hold_times.clear();
-                self.response_click_times.clear();
-                self.response_right_click_times.clear();
-                self.response_cps = 0.0;
-                self.response_right_cps = 0.0;
-                self.response_press_start = None;
-                self.response_right_press_start = None;
-                self.response_is_pressed = false;
-                self.response_right_is_pressed = false;
+            if clear_button(ui, "Reset") {
+                self.reset_response(false, has_bridge);
             }
         });
 
@@ -474,16 +335,11 @@ impl ClickPanel {
             egui::Sense::hover(),
         );
 
-        let is_pressed = match self.response_button {
-            TestButton::Left => self.response_is_pressed,
-            TestButton::Right => self.response_right_is_pressed,
-        };
+        let button = self.response_button;
+        let is_pressed = self.response_running && self.response.is_down(button);
 
         let color = if is_pressed {
-            match self.response_button {
-                TestButton::Left => egui::Color32::from_rgb(50, 200, 50), // Green for left
-                TestButton::Right => egui::Color32::from_rgb(50, 150, 200), // Blue for right
-            }
+            pressed_color(button)
         } else if self.response_running {
             egui::Color32::from_rgb(60, 60, 80) // Dark when waiting
         } else {
@@ -492,10 +348,7 @@ impl ClickPanel {
 
         ui.painter().rect_filled(rect, 8.0, color);
 
-        let button_name = match self.response_button {
-            TestButton::Left => "Left",
-            TestButton::Right => "Right",
-        };
+        let button_name = button.label();
 
         let text = if !self.response_running {
             format!(
@@ -519,22 +372,13 @@ impl ClickPanel {
         ui.add_space(20.0);
 
         // Stats display - show stats for selected button
-        let (click_count, cps, hold_times_slice): (usize, f64, Vec<f64>) =
-            match self.response_button {
-                TestButton::Left => (
-                    self.response_click_count,
-                    self.response_cps,
-                    self.response_hold_times.iter().cloned().collect(),
-                ),
-                TestButton::Right => (
-                    self.response_right_click_count,
-                    self.response_right_cps,
-                    self.response_right_hold_times.iter().cloned().collect(),
-                ),
-            };
+        let counts = self.response.log.counts(button);
+        let hold_times = self.response.log.holds_ms(button);
+        let (avg_hold, max_hold) = avg_and_max(&hold_times);
+        let rates = self.response.log.click_rates(button);
 
         // Hold times follow the input the run used
-        let raw = if self.response_running || click_count > 0 {
+        let raw = if self.response_running || counts.clicks > 0 {
             self.response_raw
         } else {
             has_bridge
@@ -549,61 +393,58 @@ impl ClickPanel {
             .corner_radius(8.0)
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.vertical(|ui| {
-                        ui.label(format!("{} Clicks", button_name));
-                        ui.label(
-                            egui::RichText::new(format!("{}", click_count))
-                                .size(24.0)
-                                .strong(),
-                        );
-                    });
-                    ui.add_space(40.0);
-                    ui.vertical(|ui| {
-                        ui.label("CPS");
-                        ui.label(
-                            egui::RichText::new(format!("{:.1}", cps))
-                                .size(24.0)
-                                .color(egui::Color32::YELLOW),
-                        );
-                    });
-                    ui.add_space(40.0);
-                    ui.vertical(|ui| {
-                        ui.label("Avg Hold");
-                        let avg_hold = if hold_times_slice.is_empty() {
-                            0.0
-                        } else {
-                            hold_times_slice.iter().sum::<f64>() / hold_times_slice.len() as f64
-                        };
-                        ui.label(egui::RichText::new(format!("{:.1} ms", avg_hold)).size(24.0));
-                    });
-                    ui.add_space(40.0);
-                    ui.vertical(|ui| {
-                        ui.label("Min Hold");
-                        let min_hold = hold_times_slice.iter().cloned().fold(f64::MAX, f64::min);
-                        // A press shorter than a frame reads as 0 ms or a
-                        // frame without raw input: not a measurement.
-                        let min_str = if min_hold == f64::MAX || !raw {
-                            "- ms".to_string()
-                        } else {
-                            format!("{:.1} ms", min_hold)
-                        };
-                        ui.label(
-                            egui::RichText::new(min_str)
-                                .size(24.0)
-                                .color(egui::Color32::LIGHT_GREEN),
-                        );
-                    });
-                    ui.add_space(40.0);
-                    ui.vertical(|ui| {
-                        ui.label("Max Hold");
-                        let max_hold = hold_times_slice.iter().cloned().fold(0.0, f64::max);
-                        ui.label(
-                            egui::RichText::new(format!("{:.1} ms", max_hold))
-                                .size(24.0)
-                                .color(egui::Color32::LIGHT_RED),
-                        );
-                    });
+                    let stat = |ui: &mut egui::Ui, label: &str, value: String, color| {
+                        ui.vertical(|ui| {
+                            ui.label(label);
+                            ui.label(egui::RichText::new(value).size(22.0).color(color));
+                        });
+                        ui.add_space(16.0);
+                    };
+                    let white = egui::Color32::WHITE;
+                    stat(
+                        ui,
+                        &format!("{} Clicks", button_name),
+                        counts.clicks.to_string(),
+                        white,
+                    );
+                    if self.response_running {
+                        let now = self
+                            .response
+                            .log
+                            .clicks_in_last_second(button, self.response_now);
+                        stat(ui, "CPS now", now.to_string(), egui::Color32::YELLOW);
+                    }
+                    let rate = |pick: fn((f64, f64)) -> f64| {
+                        rates.map_or("-".to_string(), |r| format!("{:.1}", pick(r)))
+                    };
+                    stat(ui, "Best CPS", rate(|(best, _)| best), egui::Color32::YELLOW);
+                    stat(ui, "Avg CPS", rate(|(_, avg)| avg), egui::Color32::YELLOW);
+                    stat(ui, "Avg Hold", ms_or_dash(avg_hold, &hold_times), white);
+                    // A press shorter than a frame reads as 0 ms or a frame
+                    // without raw input: not a measurement.
+                    let min_hold = if hold_times.is_empty() || !raw {
+                        "-".to_string()
+                    } else {
+                        format!("{:.1} ms", min_or_zero(hold_times.iter().copied()))
+                    };
+                    stat(ui, "Min Hold", min_hold, egui::Color32::LIGHT_GREEN);
+                    stat(
+                        ui,
+                        "Max Hold",
+                        ms_or_dash(max_hold, &hold_times),
+                        egui::Color32::LIGHT_RED,
+                    );
                 });
+                if counts.bounces > 0 {
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "{} more press(es) came from one click arriving as two and are not counted: see the Double-Click Test.",
+                            counts.bounces
+                        ))
+                        .color(egui::Color32::YELLOW),
+                    );
+                }
+                ui.label(egui::RichText::new(LOST_CLICKS).weak());
             });
 
         ui.add_space(20.0);
@@ -615,76 +456,80 @@ impl ClickPanel {
             .corner_radius(8.0)
             .show(ui, |ui| {
                 ui.label(egui::RichText::new("Instructions").strong());
-                ui.label("1. Select Left Click or Right Click to test");
+                ui.label("1. Select the button to test (Side and Extra are often the thumb buttons)");
                 ui.label("2. Click Start to begin testing");
                 ui.label("3. Click in the box above - it changes color when pressed");
                 ui.label("4. Hold duration = time between press and release");
-                ui.label("5. CPS = clicks per second (measured over last second)");
+                ui.label("5. CPS = clicks per second: now (in the last second), best (the most in any one second) and average (from the first click to the last)");
+                ui.label(format!("6. {}", nothing_counted_note()));
             });
 
         // Capture real mouse button input
         if self.response_running {
-            let now = Instant::now();
+            self.response.read(ctx, raw_events, has_bridge, rect);
+            self.response_now = self.response.secs(Instant::now());
+        }
+    }
 
-            for input in button_edges(ctx, raw_events, has_bridge, rect, now) {
-                let ButtonInput::Edge(edge) = input else {
-                    self.response_press_start = None;
-                    self.response_right_press_start = None;
-                    continue;
-                };
-                let (pressed_at, count, times, holds) = match edge.button {
-                    TestButton::Left => (
-                        &mut self.response_press_start,
-                        &mut self.response_click_count,
-                        &mut self.response_click_times,
-                        &mut self.response_hold_times,
+    /// What the stickiness test says about `button`, and why. Uses the Auto
+    /// Diagnostics rules, so the GUI, the CLI and Auto Diagnostics agree.
+    fn sticky_verdict(&self, button: MouseButton) -> (StickyVerdict, String) {
+        let cfg = DiagConfig::default();
+        let log = &self.sticky.log;
+        let clicks = log.clicks(button);
+        let until = if self.sticky_running {
+            Some(self.sticky.secs(Instant::now()))
+        } else {
+            self.sticky_stopped_at
+        };
+        let held_ms = log
+            .held()
+            .iter()
+            .find(|&&(b, _)| b == button)
+            .and_then(|&(_, since)| Some((until? - since) * 1000.0))
+            .filter(|&ms| ms > cfg.stuck_threshold_ms);
+        if let Some(held_ms) = held_ms {
+            return if self.sticky_running {
+                (
+                    StickyVerdict::HeldDown { held_ms },
+                    format!(
+                        "The {} button has been down for {:.1} s. If you are not pressing it, the switch is stuck.",
+                        button.name(),
+                        held_ms / 1000.0
                     ),
-                    TestButton::Right => (
-                        &mut self.response_right_press_start,
-                        &mut self.response_right_click_count,
-                        &mut self.response_right_click_times,
-                        &mut self.response_right_hold_times,
+                )
+            } else {
+                (
+                    StickyVerdict::HeldAtStop { held_ms },
+                    format!(
+                        "The {} button was still down when you clicked Stop, after {:.1} s. If you were not pressing it, the switch is stuck.",
+                        button.name(),
+                        held_ms / 1000.0
                     ),
-                };
-                if let Some(hold_ms) = track_hold(pressed_at, &edge) {
-                    *count += 1;
-                    times.push_back(edge.time);
-                    holds.push_back(hold_ms);
-                    if holds.len() > 100 {
-                        holds.pop_front();
-                    }
-                }
+                )
+            };
+        }
+        let notes = log.hold_notes(&[button], &cfg);
+        let need = cfg.clicks_min_left;
+        match notes.first() {
+            Some(worst) if clicks >= need || worst.kind.is_problem() => {
+                let text: Vec<&str> = notes.iter().map(|n| n.text.as_str()).collect();
+                (StickyVerdict::Holds(worst.kind), text.join(" "))
             }
-            self.response_is_pressed = self.response_press_start.is_some();
-            self.response_right_is_pressed = self.response_right_press_start.is_some();
-
-            // Prune old click times and update CPS for both buttons
-            while let Some(front) = self.response_click_times.front() {
-                if now.duration_since(*front).as_secs_f64() > 1.0 {
-                    self.response_click_times.pop_front();
-                } else {
-                    break;
-                }
-            }
-            while let Some(front) = self.response_right_click_times.front() {
-                if now.duration_since(*front).as_secs_f64() > 1.0 {
-                    self.response_right_click_times.pop_front();
-                } else {
-                    break;
-                }
-            }
-
-            let one_sec_ago = now - std::time::Duration::from_secs(1);
-            self.response_cps = self
-                .response_click_times
-                .iter()
-                .filter(|t| **t > one_sec_ago)
-                .count() as f64;
-            self.response_right_cps = self
-                .response_right_click_times
-                .iter()
-                .filter(|t| **t > one_sec_ago)
-                .count() as f64;
+            _ if clicks < need => (
+                StickyVerdict::NeedMoreClicks { need },
+                format!(
+                    "Click quickly at least {} times to check the releases ({} so far).",
+                    need, clicks
+                ),
+            ),
+            _ => (
+                StickyVerdict::NoSlowReleases,
+                format!(
+                    "None of {} clicks was held longer than {:.0} ms.",
+                    clicks, cfg.sticky_threshold_ms
+                ),
+            ),
         }
     }
 
@@ -701,24 +546,23 @@ impl ClickPanel {
         ui.heading("Click Stickiness Test");
         ui.add_space(5.0);
         ui.label(format!(
-            "Tests for slow or stuck click releases. Clicks held longer than {:.0} ms are counted; it takes two or more to suggest a sticky switch.",
+            "Tests for slow or stuck click releases. Clicks held longer than {:.0} ms are counted; two or more that stand out from your other clicks suggest a sticky switch.",
             sticky_ms
         ));
         ui.add_space(15.0);
 
-        // Button selector
-        ui.horizontal(|ui| {
-            ui.label("Test Button:");
-            ui.selectable_value(&mut self.sticky_button, TestButton::Left, "Left Click");
-            ui.selectable_value(&mut self.sticky_button, TestButton::Right, "Right Click");
-        });
+        self.sticky.button_selector(ui, &mut self.sticky_button);
 
         ui.add_space(10.0);
 
         // Device-timed and frame-timed holds are not judged together: a
         // change of input source ends the run, keeping the clicks so far.
         if self.sticky_running && has_bridge != self.sticky_raw {
-            self.stop_sticky();
+            self.stop_sticky_for_input();
+        }
+        if self.sticky_stopped_for_input {
+            input_changed_notice(ui);
+            ui.add_space(8.0);
         }
 
         // Controls
@@ -726,30 +570,14 @@ impl ClickPanel {
             if self.sticky_running {
                 if ui.button("Stop").clicked() {
                     self.sticky_running = false;
+                    self.sticky_stopped_at = Some(self.sticky.secs(Instant::now()));
                 }
             } else if ui.button("Start").clicked() {
-                self.sticky_running = true;
-                self.sticky_raw = has_bridge;
-                self.sticky_holds.clear();
-                self.sticky_right_holds.clear();
-                self.sticky_count = 0;
-                self.sticky_right_count = 0;
-                self.sticky_press_start = None;
-                self.sticky_right_press_start = None;
-                self.sticky_is_pressed = false;
-                self.sticky_right_is_pressed = false;
+                self.reset_sticky(true, has_bridge);
             }
 
-            if ui.button("Reset").clicked() {
-                self.sticky_running = false;
-                self.sticky_holds.clear();
-                self.sticky_right_holds.clear();
-                self.sticky_count = 0;
-                self.sticky_right_count = 0;
-                self.sticky_press_start = None;
-                self.sticky_right_press_start = None;
-                self.sticky_is_pressed = false;
-                self.sticky_right_is_pressed = false;
+            if clear_button(ui, "Reset") {
+                self.reset_sticky(false, has_bridge);
             }
         });
 
@@ -761,16 +589,11 @@ impl ClickPanel {
             egui::Sense::hover(),
         );
 
-        let is_pressed = match self.sticky_button {
-            TestButton::Left => self.sticky_is_pressed,
-            TestButton::Right => self.sticky_right_is_pressed,
-        };
+        let button = self.sticky_button;
+        let is_pressed = self.sticky_running && self.sticky.is_down(button);
 
         let color = if is_pressed {
-            match self.sticky_button {
-                TestButton::Left => egui::Color32::from_rgb(50, 200, 50),
-                TestButton::Right => egui::Color32::from_rgb(50, 150, 200),
-            }
+            pressed_color(button)
         } else if self.sticky_running {
             egui::Color32::from_rgb(60, 60, 80)
         } else {
@@ -779,10 +602,7 @@ impl ClickPanel {
 
         ui.painter().rect_filled(rect, 8.0, color);
 
-        let button_name = match self.sticky_button {
-            TestButton::Left => "Left",
-            TestButton::Right => "Right",
-        };
+        let button_name = button.label();
 
         let text = if !self.sticky_running {
             "Click Start to begin".to_string()
@@ -803,30 +623,11 @@ impl ClickPanel {
         ui.add_space(20.0);
 
         // Stats - show for selected button
-        let (holds, sticky_count, press_start) = match self.sticky_button {
-            TestButton::Left => (
-                &self.sticky_holds,
-                self.sticky_count,
-                self.sticky_press_start,
-            ),
-            TestButton::Right => (
-                &self.sticky_right_holds,
-                self.sticky_right_count,
-                self.sticky_right_press_start,
-            ),
-        };
-        // A press still open after Stop never gets its release, so it says
-        // nothing about the switch.
-        let current_hold_ms = press_start
-            .filter(|_| is_pressed && self.sticky_running)
-            .map(|start| {
-                Instant::now()
-                    .saturating_duration_since(start)
-                    .as_secs_f64()
-                    * 1000.0
-            });
-        let verdict = sticky_verdict(holds, current_hold_ms, &cfg);
-        let slow = matches!(verdict, StickyVerdict::SlowReleases { .. });
+        let holds = self.sticky.log.holds_ms(button);
+        let long_holds = holds.iter().filter(|&&h| h > sticky_ms).count();
+        let (avg_hold, max_hold) = avg_and_max(&holds);
+        let (verdict, message) = self.sticky_verdict(button);
+        let slow = verdict == StickyVerdict::Holds(HoldKind::Late);
         let warn_color = egui::Color32::ORANGE;
 
         egui::Frame::dark_canvas(ui.style())
@@ -837,7 +638,7 @@ impl ClickPanel {
                     ui.vertical(|ui| {
                         ui.label(format!("{} Clicks", button_name));
                         ui.label(
-                            egui::RichText::new(format!("{}", holds.len()))
+                            egui::RichText::new(format!("{}", self.sticky.log.clicks(button)))
                                 .size(20.0)
                                 .strong(),
                         );
@@ -845,13 +646,13 @@ impl ClickPanel {
                     ui.add_space(30.0);
                     ui.vertical(|ui| {
                         ui.label(format!("Long holds (>{:.0} ms)", sticky_ms));
-                        let color = match sticky_count {
-                            0 => egui::Color32::GREEN,
-                            1 => egui::Color32::WHITE,
-                            _ => warn_color,
+                        let color = if slow {
+                            warn_color
+                        } else {
+                            egui::Color32::WHITE
                         };
                         ui.label(
-                            egui::RichText::new(format!("{}", sticky_count))
+                            egui::RichText::new(format!("{}", long_holds))
                                 .size(20.0)
                                 .color(color),
                         );
@@ -859,24 +660,18 @@ impl ClickPanel {
                     ui.add_space(30.0);
                     ui.vertical(|ui| {
                         ui.label("Avg Hold");
-                        let avg = if holds.is_empty() {
-                            0.0
-                        } else {
-                            holds.iter().sum::<f64>() / holds.len() as f64
-                        };
-                        ui.label(egui::RichText::new(format!("{:.1} ms", avg)).size(20.0));
+                        ui.label(egui::RichText::new(ms_or_dash(avg_hold, &holds)).size(20.0));
                     });
                     ui.add_space(30.0);
                     ui.vertical(|ui| {
                         ui.label("Max Hold");
-                        let max = holds.iter().cloned().fold(0.0, f64::max);
                         let color = if slow {
                             warn_color
                         } else {
                             egui::Color32::WHITE
                         };
                         ui.label(
-                            egui::RichText::new(format!("{:.1} ms", max))
+                            egui::RichText::new(ms_or_dash(max_hold, &holds))
                                 .size(20.0)
                                 .color(color),
                         );
@@ -884,56 +679,17 @@ impl ClickPanel {
                 });
             });
 
+        ui.label(egui::RichText::new(LOST_CLICKS).weak());
         ui.add_space(10.0);
 
         // Verdict for the selected button
-        let (title, color, message) = match verdict {
-            StickyVerdict::HeldDown { held_ms } => (
-                "Button held down",
-                egui::Color32::YELLOW,
-                format!(
-                    "The {} button has been down for {:.1} s. If you are not pressing it, the switch is stuck.",
-                    button_name.to_lowercase(),
-                    held_ms / 1000.0
-                ),
-            ),
-            StickyVerdict::NeedMoreClicks { need } => (
-                "Keep clicking",
-                egui::Color32::LIGHT_GRAY,
-                format!(
-                    "Click quickly at least {} times to check the releases ({} so far).",
-                    need,
-                    holds.len()
-                ),
-            ),
-            StickyVerdict::SlowReleases { count, longest_ms } => (
-                "Slow or sticky releases",
-                warn_color,
-                format!(
-                    "{} of {} clicks were held longer than {:.0} ms (longest {:.0} ms). If you were clicking quickly and not holding the button, the switch is releasing late.",
-                    count,
-                    holds.len(),
-                    sticky_ms,
-                    longest_ms
-                ),
-            ),
-            StickyVerdict::OneLongHold { held_ms } => (
-                "One long click",
-                egui::Color32::WHITE,
-                format!(
-                    "One click was held for {:.0} ms. A single long hold is usually the hand, not the switch.",
-                    held_ms
-                ),
-            ),
-            StickyVerdict::NoSlowReleases => (
-                "No slow releases",
-                egui::Color32::GREEN,
-                format!(
-                    "None of {} clicks was held longer than {:.0} ms.",
-                    holds.len(),
-                    sticky_ms
-                ),
-            ),
+        let (title, color) = match verdict {
+            StickyVerdict::HeldDown { .. } => ("Button held down", egui::Color32::YELLOW),
+            StickyVerdict::HeldAtStop { .. } => ("Still held down at Stop", egui::Color32::YELLOW),
+            StickyVerdict::NeedMoreClicks { .. } => ("Keep clicking", egui::Color32::LIGHT_GRAY),
+            StickyVerdict::Holds(kind) if kind.is_problem() => (kind.title(), warn_color),
+            StickyVerdict::Holds(kind) => (kind.title(), egui::Color32::WHITE),
+            StickyVerdict::NoSlowReleases => ("No slow releases", egui::Color32::GREEN),
         };
         egui::Frame::dark_canvas(ui.style())
             .inner_margin(15.0)
@@ -944,53 +700,29 @@ impl ClickPanel {
                 ui.label(message);
             });
 
+        ui.add_space(5.0);
+        ui.label(egui::RichText::new(nothing_counted_note()).weak());
+
         // Capture real mouse button input
         if self.sticky_running {
-            // Only presses that start in the test area count. Raw input sees
-            // every click, including the Stop button and the sidebar, whose
-            // release this panel never gets once it stops or is left: the
-            // press would stay open and later read as a long hold. Without
-            // raw input every button event counts, even a press and release
-            // within one frame.
-            for input in button_edges(ctx, raw_events, has_bridge, rect, Instant::now()) {
-                let ButtonInput::Edge(edge) = input else {
-                    self.sticky_press_start = None;
-                    self.sticky_right_press_start = None;
-                    continue;
-                };
-                let (pressed_at, holds, slow) = match edge.button {
-                    TestButton::Left => (
-                        &mut self.sticky_press_start,
-                        &mut self.sticky_holds,
-                        &mut self.sticky_count,
-                    ),
-                    TestButton::Right => (
-                        &mut self.sticky_right_press_start,
-                        &mut self.sticky_right_holds,
-                        &mut self.sticky_right_count,
-                    ),
-                };
-                if let Some(hold_ms) = track_hold(pressed_at, &edge) {
-                    holds.push(hold_ms);
-                    if hold_ms > sticky_ms {
-                        *slow += 1;
-                    }
-                }
-            }
-            self.sticky_is_pressed = self.sticky_press_start.is_some();
-            self.sticky_right_is_pressed = self.sticky_right_press_start.is_some();
+            self.sticky.read(ctx, raw_events, has_bridge, rect);
         }
     }
 
-    /// Set the mouse's DPI for the lift-off test: the value from the DPI
-    /// Accuracy page, or `None` when it was not set there (800 is then
-    /// assumed and the panel says so). Takes effect at the next Start.
-    pub fn set_liftoff_dpi(&mut self, dpi: Option<f64>) {
+    /// Set the mouse's DPI for the lift-off test. Until the user has
+    /// confirmed it, 800 is assumed and the panel says so. Takes effect at
+    /// the next Start.
+    pub fn set_liftoff_dpi(&mut self, dpi: DpiSetting) {
         self.liftoff_dpi_setting = dpi;
     }
 
+    /// The same, as edited on the lift-off page.
+    pub fn liftoff_dpi_setting(&self) -> DpiSetting {
+        self.liftoff_dpi_setting
+    }
+
     fn start_liftoff(&mut self) {
-        self.liftoff_dpi = liftoff::dpi_or_default(self.liftoff_dpi_setting);
+        self.liftoff_dpi = liftoff::dpi_or_default(self.liftoff_dpi_setting.known());
         // The hand has just clicked Start: motion is judged only once the
         // mouse has been seen still.
         self.liftoff_detector = LiftDetector::new(self.liftoff_dpi.0).watching_from(0.0);
@@ -1103,7 +835,7 @@ impl ClickPanel {
     }
 
     fn liftoff_verdict(&self) -> LiftVerdict {
-        self.liftoff_view().verdict(self.liftoff_lifts, MIN_LIFTS)
+        self.liftoff_view().test_verdict(self.liftoff_lifts)
     }
 
     /// Jumps measured at an assumed DPI: the counts are no distance (2 mm
@@ -1164,7 +896,7 @@ impl ClickPanel {
         let (dpi, dpi_assumed) = if self.liftoff_running || self.has_liftoff_data() {
             self.liftoff_dpi
         } else {
-            liftoff::dpi_or_default(self.liftoff_dpi_setting)
+            liftoff::dpi_or_default(self.liftoff_dpi_setting.known())
         };
 
         ui.heading("Lift-Off Jump Test");
@@ -1182,17 +914,25 @@ impl ClickPanel {
             input_lost_notice(ui);
         }
         ui.add_space(10.0);
-        ui.label(
-            egui::RichText::new(if dpi_assumed {
-                format!(
-                    "Distances assume {:.0} DPI. Set your mouse's DPI on the DPI Accuracy page if it differs: otherwise they are off by the same factor.",
-                    dpi
-                )
-            } else {
-                format!("Distances use {:.0} DPI (set on the DPI Accuracy page).", dpi)
-            })
-            .weak(),
-        );
+        if !self.liftoff_running {
+            self.liftoff_dpi_setting.ui(ui);
+        }
+        if self.liftoff_running || self.has_liftoff_data() {
+            let next = liftoff::dpi_or_default(self.liftoff_dpi_setting.known());
+            ui.label(
+                egui::RichText::new(format!(
+                    "The distances below use {}{:.0} DPI.{}",
+                    if dpi_assumed { "an assumed " } else { "" },
+                    dpi,
+                    if next == (dpi, dpi_assumed) {
+                        ""
+                    } else {
+                        " Press Start to repeat the test with the value above."
+                    }
+                ))
+                .weak(),
+            );
+        }
         ui.add_space(10.0);
 
         // Controls
@@ -1208,7 +948,7 @@ impl ClickPanel {
                 self.start_liftoff();
             }
 
-            if ui.button("Reset").clicked() {
+            if clear_button(ui, "Reset") {
                 self.reset_liftoff();
             }
         });
@@ -1296,7 +1036,7 @@ impl ClickPanel {
                     "Possible jumps - DPI not set",
                     egui::Color32::YELLOW,
                     format!(
-                        "{} jumps, measured at an assumed {:.0} DPI. If the mouse is set to {:.0} DPI or lower, the cursor jumps when it is lifted or set down: lower the lift-off distance (LOD). At a higher DPI the same counts are a shorter distance and may be ordinary set-down shifts: set the mouse's DPI on the DPI Accuracy page and repeat the test.",
+                        "{} jumps, measured at an assumed {:.0} DPI. If the mouse is set to {:.0} DPI or lower, the cursor jumps when it is lifted or set down: lower the lift-off distance (LOD). At a higher DPI the same counts are a shorter distance and may be ordinary set-down shifts: set the mouse's DPI above and repeat the test.",
                         jumps + possible,
                         dpi,
                         dpi
@@ -1311,10 +1051,10 @@ impl ClickPanel {
                     "Possible jumps",
                     egui::Color32::YELLOW,
                     format!(
-                        "{} movements carried the cursor more than {:.1} mm, but {} of them started or stopped gently enough to be the hand - for example the mouse landing while it still slid sideways, or a mouse reporting too rarely to show how it moved. Set the mouse straight down without sliding it and repeat the test: if they come back, the lift-off distance (LOD) is likely too high.",
+                        "{} movements carried the cursor more than {:.1} mm, but the hand could have made them: {}. Set the mouse straight down without sliding it and repeat the test: if they come back, the lift-off distance (LOD) is likely too high.",
                         jumps + possible,
                         JUMP_THRESHOLD_MM,
-                        possible
+                        tally.why_possible()
                     ),
                 ),
                 LiftVerdict::OneJump => (
@@ -1330,12 +1070,29 @@ impl ClickPanel {
                         self.liftoff_lifts, MIN_LIFTS
                     ),
                 ),
+                LiftVerdict::MovedInLifts => (
+                    "Inconclusive - the cursor moved during the lifts",
+                    egui::Color32::YELLOW,
+                    format!(
+                        "The cursor moved smoothly {} time(s) in {} lifts. Either the mouse was slid on the pad, or its sensor keeps tracking in the air (lift-off distance too high). Lift it straight up at least 1 cm, keep it still between lifts and repeat: if the cursor still moves, lower the lift-off distance.",
+                        tally.hand_movements(),
+                        self.liftoff_lifts
+                    ),
+                ),
                 LiftVerdict::Clean => (
                     "No jumps",
                     egui::Color32::GREEN,
                     format!(
-                        "No jumps in {} lifts. Lift-off behaviour appears normal.",
-                        self.liftoff_lifts
+                        "No jumps in {} lifts. Lift-off behaviour appears normal.{}",
+                        self.liftoff_lifts,
+                        if dpi_assumed {
+                            format!(
+                                " This assumes {:.0} DPI: at a lower setting, larger jumps than {:.1} mm could have passed.",
+                                dpi, JUMP_THRESHOLD_MM
+                            )
+                        } else {
+                            String::new()
+                        }
                     ),
                 ),
             };
@@ -1352,7 +1109,7 @@ impl ClickPanel {
                         ui.add_space(5.0);
                         ui.label(
                             egui::RichText::new(format!(
-                                "These distances assume {:.0} DPI. If your mouse is set higher, the jumps are shorter than shown and may be ordinary set-down shifts: set its DPI on the DPI Accuracy page and repeat the test.",
+                                "These distances assume {:.0} DPI. If your mouse is set higher, the jumps are shorter than shown and may be ordinary set-down shifts: set its DPI above and repeat the test.",
                                 dpi
                             ))
                             .color(egui::Color32::YELLOW),
@@ -1409,7 +1166,7 @@ impl ClickPanel {
                                 tally
                                     .possible
                                     .iter()
-                                    .map(|j| (j, "possible: could be the hand")),
+                                    .map(|j| (j, "possible: could also be the hand")),
                             );
                         for (i, (jump, kind)) in all.enumerate() {
                             ui.label(format!(
@@ -1468,9 +1225,28 @@ impl ClickPanel {
     }
 
     pub fn export_response(&self) -> Option<ClickResponseExport> {
-        if self.response_click_count == 0 && self.response_right_click_count == 0 {
+        let log = &self.response.log;
+        if log.buttons().all(|b| log.clicks(b) == 0) {
             return None;
         }
+        let export = |button: MouseButton| {
+            let counts = log.counts(button);
+            let hold_times = log.holds_ms(button);
+            let (avg_hold_ms, max_hold_ms) = avg_and_max(&hold_times);
+            let rates = log.click_rates(button);
+            ClickButtonExport {
+                button: button.name().to_string(),
+                click_count: counts.clicks,
+                bounces: counts.bounces,
+                cps: log.clicks_in_last_second(button, self.response_now) as f64,
+                best_cps: rates.map(|(best, _)| best),
+                avg_cps: rates.map(|(_, avg)| avg),
+                avg_hold_ms,
+                min_hold_ms: min_or_zero(hold_times.iter().copied()),
+                max_hold_ms,
+                hold_times,
+            }
+        };
         Some(ClickResponseExport {
             hold_timing: if self.response_raw {
                 "device"
@@ -1478,75 +1254,49 @@ impl ClickPanel {
                 "display frame"
             }
             .to_string(),
-            left: ClickButtonExport {
-                click_count: self.response_click_count,
-                cps: self.response_cps,
-                avg_hold_ms: if self.response_hold_times.is_empty() {
-                    0.0
-                } else {
-                    self.response_hold_times.iter().sum::<f64>()
-                        / self.response_hold_times.len() as f64
-                },
-                min_hold_ms: min_or_zero(self.response_hold_times.iter().cloned()),
-                max_hold_ms: self.response_hold_times.iter().cloned().fold(0.0, f64::max),
-                hold_times: self.response_hold_times.iter().cloned().collect(),
-            },
-            right: ClickButtonExport {
-                click_count: self.response_right_click_count,
-                cps: self.response_right_cps,
-                avg_hold_ms: if self.response_right_hold_times.is_empty() {
-                    0.0
-                } else {
-                    self.response_right_hold_times.iter().sum::<f64>()
-                        / self.response_right_hold_times.len() as f64
-                },
-                min_hold_ms: min_or_zero(self.response_right_hold_times.iter().cloned()),
-                max_hold_ms: self
-                    .response_right_hold_times
-                    .iter()
-                    .cloned()
-                    .fold(0.0, f64::max),
-                hold_times: self.response_right_hold_times.iter().cloned().collect(),
-            },
+            left: export(MouseButton::Left),
+            right: export(MouseButton::Right),
+            others: beyond_left_and_right(&self.response).map(export).collect(),
         })
     }
 
     pub fn export_sticky(&self) -> Option<ClickStickyExport> {
-        if self.sticky_holds.is_empty() && self.sticky_right_holds.is_empty() {
+        let log = &self.sticky.log;
+        let held_at_stop = |button| match self.sticky_verdict(button).0 {
+            StickyVerdict::HeldAtStop { held_ms } => Some(held_ms),
+            _ => None,
+        };
+        if log
+            .buttons()
+            .all(|b| log.clicks(b) == 0 && held_at_stop(b).is_none())
+        {
             return None;
         }
-        // A press still open is left out, as on screen after Stop.
         let cfg = DiagConfig::default();
-        let verdict = |holds: &[f64]| sticky_verdict(holds, None, &cfg).summary();
+        let export = |button: MouseButton| {
+            let hold_times = log.holds_ms(button);
+            let (avg_hold_ms, max_hold_ms) = avg_and_max(&hold_times);
+            let long = hold_times
+                .iter()
+                .filter(|&&h| h > cfg.sticky_threshold_ms)
+                .count();
+            StickyButtonExport {
+                button: button.name().to_string(),
+                click_count: log.clicks(button),
+                sticky_count: long,
+                long_hold_count: long,
+                held_at_stop_ms: held_at_stop(button),
+                verdict: self.sticky_verdict(button).0.summary(),
+                avg_hold_ms,
+                max_hold_ms,
+                hold_times,
+            }
+        };
         Some(ClickStickyExport {
             long_hold_threshold_ms: cfg.sticky_threshold_ms,
-            left: StickyButtonExport {
-                click_count: self.sticky_holds.len(),
-                sticky_count: self.sticky_count,
-                long_hold_count: self.sticky_count,
-                verdict: verdict(&self.sticky_holds),
-                avg_hold_ms: if self.sticky_holds.is_empty() {
-                    0.0
-                } else {
-                    self.sticky_holds.iter().sum::<f64>() / self.sticky_holds.len() as f64
-                },
-                max_hold_ms: self.sticky_holds.iter().cloned().fold(0.0, f64::max),
-                hold_times: self.sticky_holds.clone(),
-            },
-            right: StickyButtonExport {
-                click_count: self.sticky_right_holds.len(),
-                sticky_count: self.sticky_right_count,
-                long_hold_count: self.sticky_right_count,
-                verdict: verdict(&self.sticky_right_holds),
-                avg_hold_ms: if self.sticky_right_holds.is_empty() {
-                    0.0
-                } else {
-                    self.sticky_right_holds.iter().sum::<f64>()
-                        / self.sticky_right_holds.len() as f64
-                },
-                max_hold_ms: self.sticky_right_holds.iter().cloned().fold(0.0, f64::max),
-                hold_times: self.sticky_right_holds.clone(),
-            },
+            left: export(MouseButton::Left),
+            right: export(MouseButton::Right),
+            others: beyond_left_and_right(&self.sticky).map(export).collect(),
         })
     }
 
@@ -1601,7 +1351,9 @@ fn take_space_presses(ctx: &egui::Context) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::input_bridge::RawButton;
     use std::time::Duration;
+    use MouseButton::{Left, Right};
 
     /// Pointer positions inside and outside (on the heading) the
     /// stickiness test area, in a 1280x900 window.
@@ -1629,16 +1381,20 @@ mod tests {
     /// Raw left press/release pairs with the given hold times (ms), 300 ms
     /// apart.
     fn left_clicks(holds_ms: &[u64]) -> Vec<RawInputEvent> {
-        let mut t = Instant::now();
+        clicks_of(RawButton::Left, Instant::now(), holds_ms)
+    }
+
+    /// The same for any button, starting at `t`.
+    fn clicks_of(button: RawButton, mut t: Instant, holds_ms: &[u64]) -> Vec<RawInputEvent> {
         let mut events = Vec::new();
         for &hold in holds_ms {
             events.push(RawInputEvent {
-                kind: RawInputKind::ButtonPress(RawButton::Left),
+                kind: RawInputKind::ButtonPress(button),
                 timestamp: t,
                 lost_before: false,
             });
             events.push(RawInputEvent {
-                kind: RawInputKind::ButtonRelease(RawButton::Left),
+                kind: RawInputKind::ButtonRelease(button),
                 timestamp: t + Duration::from_millis(hold),
                 lost_before: false,
             });
@@ -1651,7 +1407,7 @@ mod tests {
     /// given hold times (ms), through the raw-input path.
     fn sticky_panel_with_holds(holds_ms: &[u64]) -> ClickPanel {
         let mut panel = ClickPanel::new();
-        panel.sticky_running = true;
+        panel.reset_sticky(true, true);
         sticky_frame(&mut panel, IN_TEST_AREA, &left_clicks(holds_ms));
         panel
     }
@@ -1688,13 +1444,12 @@ mod tests {
         // A press on the heading (the sidebar, Stop) whose release comes
         // with a later click in the box must not become a long hold
         let mut panel = ClickPanel::new();
-        panel.response_running = true;
+        panel.start_response_for_test();
         let events = left_clicks(&[30_000]);
         response_frame(&mut panel, ON_HEADING, &events[..1], vec![], true);
-        assert!(!panel.response_is_pressed);
+        assert!(!panel.response.is_down(Left));
         response_frame(&mut panel, IN_TEST_AREA, &events[1..], vec![], true);
-        assert_eq!(panel.response_click_count, 0);
-        assert!(panel.response_hold_times.is_empty());
+        assert!(panel.export_response().is_none());
         // Clicks in the box count
         response_frame(
             &mut panel,
@@ -1703,8 +1458,55 @@ mod tests {
             vec![],
             true,
         );
-        assert_eq!(panel.response_click_count, 2);
-        assert_eq!(panel.response_hold_times.len(), 2);
+        let left = panel.export_response().unwrap().left;
+        assert_eq!(left.click_count, 2);
+        assert_eq!(left.hold_times.len(), 2);
+    }
+
+    #[test]
+    fn click_rates_are_kept_after_stop() {
+        // 8 clicks a second for 2 s, then a pause before Stop
+        let mut panel = ClickPanel::new();
+        panel.start_response_for_test();
+        let t = Instant::now();
+        let events: Vec<RawInputEvent> = (0..16)
+            .flat_map(|i| clicks_of(RawButton::Left, t + Duration::from_millis(125 * i), &[60]))
+            .collect();
+        response_frame(&mut panel, IN_TEST_AREA, &events, vec![], true);
+        panel.response_running = false;
+        panel.response_now = 10.0;
+        let left = panel.export_response().unwrap().left;
+        assert_eq!(left.cps, 0.0);
+        assert_eq!(left.best_cps, Some(8.0));
+        assert!((left.avg_cps.unwrap() - 8.0).abs() < 0.01);
+        // A single click has no rate
+        let mut panel = ClickPanel::new();
+        panel.start_response_for_test();
+        response_frame(&mut panel, IN_TEST_AREA, &left_clicks(&[90]), vec![], true);
+        assert_eq!(panel.export_response().unwrap().left.best_cps, None);
+    }
+
+    #[test]
+    fn every_button_is_recorded_and_bounces_are_no_clicks() {
+        let mut panel = ClickPanel::new();
+        panel.start_response_for_test();
+        let t = Instant::now();
+        let at = |ms: u64| t + Duration::from_millis(ms);
+        let mut events = clicks_of(RawButton::Middle, at(0), &[90, 95, 90]);
+        events.extend(clicks_of(RawButton::Other(6), at(2000), &[80]));
+        // One right click split in two
+        events.extend(clicks_of(RawButton::Right, at(3000), &[90]));
+        events.extend(clicks_of(RawButton::Right, at(3098), &[4]));
+        response_frame(&mut panel, IN_TEST_AREA, &events, vec![], true);
+        let export = panel.export_response().unwrap();
+        assert_eq!(export.left.click_count, 0);
+        assert_eq!((export.right.click_count, export.right.bounces), (1, 1));
+        let others: Vec<(&str, usize)> = export
+            .others
+            .iter()
+            .map(|b| (b.button.as_str(), b.click_count))
+            .collect();
+        assert_eq!(others, [("middle", 3), ("forward", 1)]);
     }
 
     #[test]
@@ -1712,10 +1514,9 @@ mod tests {
         // A raw run whose mouse is unplugged: its frame-timed clicks must
         // not join holds the export calls device-timed
         let mut panel = ClickPanel::new();
-        panel.response_running = true;
-        panel.response_raw = true;
+        panel.start_response_for_test();
         response_frame(&mut panel, IN_TEST_AREA, &left_clicks(&[90]), vec![], true);
-        assert_eq!(panel.response_click_count, 1);
+        assert_eq!(panel.export_response().unwrap().left.click_count, 1);
         let button = |pressed| egui::Event::PointerButton {
             pos: IN_TEST_AREA,
             button: egui::PointerButton::Primary,
@@ -1730,16 +1531,16 @@ mod tests {
             false,
         );
         assert!(!panel.response_running);
-        assert_eq!(panel.response_click_count, 1);
-        assert_eq!(panel.export_response().unwrap().hold_timing, "device");
+        let export = panel.export_response().unwrap();
+        assert_eq!(export.left.click_count, 1);
+        assert_eq!(export.hold_timing, "device");
     }
 
     #[test]
     fn framework_clicks_within_one_frame_are_counted() {
         // A fast click: press and release reach egui in the same frame
         let mut panel = ClickPanel::new();
-        panel.response_running = true;
-        panel.response_raw = false;
+        panel.reset_response(true, false);
         let button = |pressed| egui::Event::PointerButton {
             pos: IN_TEST_AREA,
             button: egui::PointerButton::Primary,
@@ -1753,17 +1554,14 @@ mod tests {
             vec![button(true), button(false)],
             false,
         );
-        assert_eq!(panel.response_click_count, 1);
-        assert!(!panel.response_is_pressed);
-        assert_eq!(
-            panel.export_response().unwrap().hold_timing,
-            "display frame"
-        );
+        assert!(!panel.response.is_down(Left));
+        let export = panel.export_response().unwrap();
+        assert_eq!(export.left.click_count, 1);
+        assert_eq!(export.hold_timing, "display frame");
 
         // The same in the stickiness panel
         let mut panel = ClickPanel::new();
-        panel.sticky_running = true;
-        panel.sticky_raw = false;
+        panel.reset_sticky(true, false);
         let ctx = egui::Context::default();
         let input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
@@ -1781,7 +1579,7 @@ mod tests {
             let ctx = ui.ctx().clone();
             panel.ui_sticky(ui, &ctx, &[], false);
         });
-        assert_eq!(panel.sticky_holds.len(), 1);
+        assert_eq!(panel.sticky.log.holds_ms(Left).len(), 1);
     }
 
     #[test]
@@ -1790,28 +1588,24 @@ mod tests {
         // button whose release arrives after leaving the panel (5 s later)
         // must not become a 5 s hold or a button left held down.
         let mut panel = ClickPanel::new();
-        panel.sticky_running = true;
+        panel.reset_sticky(true, true);
         let events = left_clicks(&[5000]);
         sticky_frame(&mut panel, ON_HEADING, &events[..1]);
-        assert!(!panel.sticky_is_pressed);
+        assert!(!panel.sticky.is_down(Left));
         sticky_frame(&mut panel, IN_TEST_AREA, &events[1..]);
-        assert!(panel.sticky_holds.is_empty());
-        assert_eq!(panel.sticky_count, 0);
+        assert!(panel.export_sticky().is_none());
     }
 
     #[test]
     fn deliberate_clicks_are_not_sticky() {
         // A person clicking deliberately holds ~80-150 ms
-        let panel = sticky_panel_with_holds(&[90, 110, 150, 120, 100, 140]);
+        let panel = sticky_panel_with_holds(&[90, 110, 150, 120, 100, 140, 95, 130, 105, 115]);
         let export = panel.export_sticky().unwrap();
-        assert_eq!(export.left.click_count, 6);
+        assert_eq!(export.left.click_count, 10);
         assert_eq!(export.left.sticky_count, 0);
         assert_eq!(export.left.verdict, "No slow releases");
-        assert_eq!(export.right.verdict, "Inconclusive: fewer than 5 clicks");
-        assert_eq!(
-            sticky_verdict(&panel.sticky_holds, None, &DiagConfig::default()),
-            StickyVerdict::NoSlowReleases
-        );
+        assert_eq!(export.right.verdict, "Inconclusive: fewer than 10 clicks");
+        assert_eq!(panel.sticky_verdict(Left).0, StickyVerdict::NoSlowReleases);
     }
 
     #[test]
@@ -1823,10 +1617,33 @@ mod tests {
         assert_eq!(export.left.long_hold_count, 3);
         assert_eq!(export.left.verdict, "Slow or sticky releases");
         assert_eq!(export.long_hold_threshold_ms, 250.0);
-        assert!(matches!(
-            sticky_verdict(&panel.sticky_holds, None, &DiagConfig::default()),
-            StickyVerdict::SlowReleases { count: 3, .. }
-        ));
+        let (verdict, message) = panel.sticky_verdict(Left);
+        assert_eq!(verdict, StickyVerdict::Holds(HoldKind::Late));
+        assert!(message.contains("left 3 of 7"), "{}", message);
+    }
+
+    #[test]
+    fn an_uneven_clicker_is_not_called_sticky() {
+        // 80 to 420 ms with every length in between
+        let holds: Vec<u64> = (0..23)
+            .map(|i| (80.0 * 5.25f64.powf((i * 7 % 23) as f64 / 22.0)) as u64)
+            .collect();
+        let panel = sticky_panel_with_holds(&holds);
+        assert_eq!(
+            panel.export_sticky().unwrap().left.verdict,
+            "Long clicks, most likely how you click"
+        );
+    }
+
+    #[test]
+    fn a_slow_clicker_is_not_called_sticky() {
+        let panel = sticky_panel_with_holds(&[280, 240, 310, 330, 260, 300, 290, 270, 350, 255]);
+        let export = panel.export_sticky().unwrap();
+        assert_eq!(export.left.long_hold_count, 9);
+        assert_eq!(
+            export.left.verdict,
+            "Long clicks, most likely how you click"
+        );
     }
 
     #[test]
@@ -1839,66 +1656,86 @@ mod tests {
             events[release].lost_before = true;
         }
         let mut panel = ClickPanel::new();
-        panel.sticky_running = true;
+        panel.reset_sticky(true, true);
         sticky_frame(&mut panel, IN_TEST_AREA, &events);
-        assert_eq!(panel.sticky_count, 0);
-        assert_eq!(panel.sticky_holds, [100.0, 100.0, 100.0, 100.0]);
+        let left = panel.export_sticky().unwrap().left;
+        assert_eq!(left.long_hold_count, 0);
+        assert_eq!(left.hold_times.len(), 4);
         // Unmarked, they read as a switch releasing late
         let panel = sticky_panel_with_holds(&[400, 100, 400, 100, 100, 100]);
-        assert_eq!(panel.sticky_count, 2);
+        assert_eq!(panel.export_sticky().unwrap().left.long_hold_count, 2);
     }
 
     #[test]
     fn one_long_click_is_not_called_sticky() {
-        let cfg = DiagConfig::default();
-        let holds = [100.0, 120.0, 400.0, 90.0, 110.0, 130.0];
+        let mut holds = [110; 12];
+        holds[2] = 400;
+        let panel = sticky_panel_with_holds(&holds);
         assert_eq!(
-            sticky_verdict(&holds, None, &cfg),
-            StickyVerdict::OneLongHold { held_ms: 400.0 }
+            panel.sticky_verdict(Left).0,
+            StickyVerdict::Holds(HoldKind::OneLong)
         );
         // The export says the same, not "1 sticky click"
-        let export = sticky_panel_with_holds(&[100, 120, 400, 90, 110, 130])
-            .export_sticky()
-            .unwrap();
+        let export = panel.export_sticky().unwrap();
         assert_eq!(export.left.long_hold_count, 1);
         assert_eq!(
             export.left.verdict,
             "One long click, usually the hand, not the switch"
         );
-        // Exactly at the threshold is still a normal click
-        let holds = [250.0, 250.0, 100.0, 100.0, 100.0];
-        assert_eq!(
-            sticky_verdict(&holds, None, &cfg),
-            StickyVerdict::NoSlowReleases
-        );
+        // Just under the threshold is still a normal click
+        holds[2] = 249;
+        holds[3] = 249;
+        let panel = sticky_panel_with_holds(&holds);
+        assert_eq!(panel.sticky_verdict(Left).0, StickyVerdict::NoSlowReleases);
     }
 
     #[test]
     fn too_few_clicks_are_inconclusive() {
-        let cfg = DiagConfig::default();
-        assert_eq!(
-            sticky_verdict(&[400.0, 500.0], None, &cfg),
-            StickyVerdict::NeedMoreClicks { need: 5 }
-        );
-        assert_eq!(
-            sticky_verdict(&[], None, &cfg),
-            StickyVerdict::NeedMoreClicks { need: 5 }
-        );
+        let need = StickyVerdict::NeedMoreClicks { need: 10 };
+        let panel = sticky_panel_with_holds(&[400, 500]);
+        assert_eq!(panel.sticky_verdict(Left).0, need);
+        assert_eq!(panel.sticky_verdict(Right).0, need);
     }
 
     #[test]
     fn button_down_past_the_stuck_threshold_is_reported() {
-        let cfg = DiagConfig::default();
-        let holds = [100.0; 6];
-        assert_eq!(
-            sticky_verdict(&holds, Some(1500.0), &cfg),
-            StickyVerdict::HeldDown { held_ms: 1500.0 }
-        );
+        // Pressed `ms` ago and not released since
+        let pressed_for = |ms: f64| {
+            let mut panel = sticky_panel_with_holds(&[100; 12]);
+            let since = panel.sticky.secs(Instant::now()) - ms / 1000.0;
+            panel.sticky.log.press(since, Right);
+            panel
+        };
+        let mut panel = pressed_for(1500.0);
+        assert!(matches!(
+            panel.sticky_verdict(Right).0,
+            StickyVerdict::HeldDown { held_ms } if (1500.0..3000.0).contains(&held_ms)
+        ));
+        // Stop does not turn it into a pass
+        panel.sticky_running = false;
+        panel.sticky_stopped_at = Some(panel.sticky.secs(Instant::now()));
+        let export = panel.export_sticky().unwrap();
+        assert!(export.right.held_at_stop_ms.unwrap() >= 1500.0);
+        assert!(export
+            .right
+            .verdict
+            .starts_with("Still held down at Stop after "));
+        assert_eq!(export.left.held_at_stop_ms, None);
+        // Nor does a new run keep it
+        panel.reset_sticky(true, true);
+        assert!(panel.export_sticky().is_none());
+
         // A press in progress that is not yet long says nothing
-        assert_eq!(
-            sticky_verdict(&holds, Some(400.0), &cfg),
-            StickyVerdict::NoSlowReleases
-        );
+        let panel = pressed_for(400.0);
+        assert!(matches!(
+            panel.sticky_verdict(Right).0,
+            StickyVerdict::NeedMoreClicks { .. }
+        ));
+        // Neither does one whose release was missed with the mouse gone
+        let mut panel = pressed_for(5000.0);
+        panel.input_changed();
+        assert!(!panel.sticky_running);
+        assert_eq!(panel.export_sticky().unwrap().right.held_at_stop_ms, None);
     }
 
     /// One frame of the lift-off panel with raw `events`. With `space`,
@@ -1975,9 +1812,9 @@ mod tests {
         assert!(export.dpi_assumed);
         assert_eq!(export.verdict, "Possible jumps - DPI not set");
 
-        // With the DPI set on the DPI Accuracy page: jumps
+        // With the DPI confirmed: jumps
         let mut panel = ClickPanel::new();
-        panel.set_liftoff_dpi(Some(800.0));
+        panel.set_liftoff_dpi(DpiSetting::given(800));
         panel.start_liftoff();
         let t0 = panel.liftoff_epoch;
         let mut events = reports(t0, 500, 20, 1, 10, 0);
@@ -2044,8 +1881,7 @@ mod tests {
         // Raw clicks, then the mouse goes away: frame-timed holds are not
         // judged with device-timed ones
         let mut panel = ClickPanel::new();
-        panel.sticky_running = true;
-        panel.sticky_raw = true;
+        panel.reset_sticky(true, true);
         sticky_frame(&mut panel, IN_TEST_AREA, &left_clicks(&[100, 100]));
         let ctx = egui::Context::default();
         let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
@@ -2053,7 +1889,7 @@ mod tests {
             panel.ui_sticky(ui, &ctx, &[], false);
         });
         assert!(!panel.sticky_running);
-        assert_eq!(panel.sticky_holds.len(), 2);
+        assert_eq!(panel.sticky.log.holds_ms(Left).len(), 2);
         // Another mouse chosen while the page is not shown
         panel.sticky_running = true;
         panel.input_changed();
@@ -2063,31 +1899,40 @@ mod tests {
     #[test]
     fn liftoff_normal_starts_at_125hz_and_high_dpi_are_not_jumps() {
         // 1600 DPI (set on the DPI page), 125 Hz: an ordinary movement after
-        // a pause starts with a 60-count report. Five lifts were made and
+        // a pause starts with a 60-count report. Seven lifts were made and
         // set down cleanly in between.
         let mut panel = ClickPanel::new();
-        panel.set_liftoff_dpi(Some(1600.0));
+        panel.set_liftoff_dpi(DpiSetting::given(1600));
         panel.start_liftoff();
         let t0 = panel.liftoff_epoch;
         let mut events = Vec::new();
         for k in 0..3 {
             events.extend(reports(t0, 500 + k * 1500, 60, 8, 60, 5));
         }
-        for k in 0..5 {
+        for k in 0..7 {
             // A set-down shifts the mouse 0.3 mm
             events.extend(reports(t0, 5000 + k * 1000, 4, 2, 5, 0));
         }
-        for _ in 0..MIN_LIFTS {
+        for _ in 0..7 {
             liftoff_frame(&mut panel, &[], true, true);
         }
         liftoff_frame(&mut panel, &events, false, true);
         panel.stop_liftoff();
         let tally = &panel.liftoff_tally;
-        assert_eq!((tally.jumps.len(), tally.slides, tally.quiet), (0, 3, 5));
+        assert_eq!((tally.jumps.len(), tally.slides, tally.quiet), (0, 3, 7));
         assert_eq!(panel.liftoff_verdict(), LiftVerdict::Clean);
         let export = panel.export_liftoff().unwrap();
         assert_eq!((export.dpi, export.dpi_assumed), (1600.0, false));
-        assert_eq!(export.lifts_recorded, MIN_LIFTS);
+        assert_eq!(export.lifts_recorded, 7);
+
+        // The same three movements in five lifts: the sensor may be tracking
+        // all through the air, so the result is not clean
+        panel.liftoff_lifts = MIN_LIFTS;
+        assert_eq!(panel.liftoff_verdict(), LiftVerdict::MovedInLifts);
+        assert_eq!(
+            panel.export_liftoff().unwrap().verdict,
+            "Inconclusive - the cursor moved during the lifts"
+        );
     }
 
     #[test]
@@ -2326,6 +2171,6 @@ mod tests {
     fn thresholds_match_auto_diagnostics() {
         let cfg = DiagConfig::default();
         assert_eq!(cfg.sticky_threshold_ms, 250.0);
-        assert_eq!(cfg.clicks_min_left, 5);
+        assert_eq!(cfg.clicks_min_left, 10);
     }
 }

@@ -29,8 +29,8 @@
 //!   session is driving the pointer), so the GUI does not present a silent
 //!   device as the mouse under test.
 //!
-//! On platforms without a raw reader (macOS) [`InputBridge::start`] returns
-//! `None` and panels fall back to egui's pointer delta.
+//! Where nothing can be read (always on macOS) [`InputBridge::start`] returns
+//! why, and panels fall back to egui's pointer delta.
 
 use std::collections::HashMap;
 #[cfg(any(target_os = "linux", target_os = "windows", test))]
@@ -47,6 +47,7 @@ use std::sync::mpsc::SyncSender;
 use std::sync::mpsc::TrySendError;
 
 pub use mouse_testkit::analysis::coalesce::EventCoalescer;
+use mouse_testkit::device::{DeviceInfo, NoRawInput};
 #[cfg(target_os = "linux")]
 use mouse_testkit::types::{MouseButton, MouseEvent, TimedEvent};
 
@@ -116,6 +117,22 @@ pub enum RawButton {
     Middle,
     Side,
     Extra,
+    /// A further button by its number, 6 to 16 (see `MouseButton::Other`).
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    Other(u8),
+}
+
+impl From<RawButton> for mouse_testkit::types::MouseButton {
+    fn from(button: RawButton) -> Self {
+        match button {
+            RawButton::Left => Self::Left,
+            RawButton::Right => Self::Right,
+            RawButton::Middle => Self::Middle,
+            RawButton::Side => Self::Side,
+            RawButton::Extra => Self::Extra,
+            RawButton::Other(n) => Self::Other(n),
+        }
+    }
 }
 
 /// Identifies one input device for as long as it stays connected.
@@ -125,9 +142,8 @@ pub type DeviceId = u64;
 #[derive(Debug, Clone, PartialEq)]
 pub struct InputDevice {
     pub id: DeviceId,
-    /// Name reported by the device (Linux) or derived from its hardware ID
-    /// (Windows).
-    pub name: String,
+    /// Name, model and connection: what reports and exports say about it.
+    pub info: DeviceInfo,
     /// Where it is attached, e.g. `event5` on Linux or the HID interface on
     /// Windows. Tells apart the several nodes one receiver often exposes.
     pub location: String,
@@ -135,19 +151,16 @@ pub struct InputDevice {
     /// into the same port again, or its wireless link reconnecting) and
     /// different for another unit of the same model. Its name with the
     /// port path and serial or Bluetooth address on Linux (`phys`, `uniq`;
-    /// the `eventN` node is numbered afresh), with `location` on Windows
-    /// (the instance ID depends on the port).
+    /// the `eventN` node is numbered afresh), the device path on Windows
+    /// (the instance ID in it depends on the port). Only for comparing: it
+    /// identifies the user's own device, so it is never shown or exported.
     pub unit: String,
 }
 
 impl InputDevice {
     /// Name and location, for device pickers.
     pub fn label(&self) -> String {
-        if self.location.is_empty() {
-            self.name.clone()
-        } else {
-            format!("{} ({})", self.name, self.location)
-        }
+        self.info.label_at(&self.location)
     }
 }
 
@@ -184,6 +197,9 @@ pub enum BridgeMessage {
     /// How many mouse-capable devices could not be opened for lack of
     /// permission (sent when the number changes).
     Unreadable(usize),
+    /// Whether the system has any input device at all (sent when it
+    /// changes): without one, no mouse is missing but the devices.
+    AnyDevices(bool),
 }
 
 /// Chooses which device's events reach the tests.
@@ -363,6 +379,8 @@ pub struct InputBridge {
     pending_gap: Option<DeviceId>,
     /// Mouse-capable devices that could not be opened (permission denied).
     unreadable: usize,
+    /// The system has input devices, mice or not.
+    any_devices: bool,
     stop: Arc<AtomicBool>,
     _thread: Option<thread::JoinHandle<()>>,
 }
@@ -388,6 +406,7 @@ impl InputBridge {
             gaps: Vec::new(),
             pending_gap: None,
             unreadable: 0,
+            any_devices: true,
             stop,
             _thread: thread,
         }
@@ -438,6 +457,7 @@ impl InputBridge {
                     }
                 }
                 BridgeMessage::Unreadable(count) => self.unreadable = count,
+                BridgeMessage::AnyDevices(any) => self.any_devices = any,
             }
         }
         // Pointer evidence is about the device it was gathered against: a
@@ -472,6 +492,16 @@ impl InputBridge {
     /// tested may be one of them.
     pub fn unreadable_mice(&self) -> usize {
         self.unreadable
+    }
+
+    /// Why there is no device to measure; `None` when there is one.
+    pub fn without_mouse(&self) -> Option<NoRawInput> {
+        match (self.devices.is_empty(), self.unreadable, self.any_devices) {
+            (false, ..) => None,
+            (true, 1.., _) => Some(NoRawInput::Denied(self.unreadable)),
+            (true, 0, true) => Some(NoRawInput::NoMouse),
+            (true, 0, false) => Some(NoRawInput::NoInputDevices),
+        }
     }
 
     /// Freeze Auto device selection (pass `true` while any test is running).
@@ -551,7 +581,7 @@ fn event_node_number(location: &str) -> Option<u32> {
 fn device_sort_key(device: &InputDevice) -> (u32, String, DeviceId) {
     (
         event_node_number(&device.location).unwrap_or(u32::MAX),
-        device.name.clone(),
+        device.info.name.clone(),
         device.id,
     )
 }
@@ -629,6 +659,7 @@ fn raw_button(button: MouseButton) -> Option<RawButton> {
         MouseButton::Middle => Some(RawButton::Middle),
         MouseButton::Side => Some(RawButton::Side),
         MouseButton::Extra => Some(RawButton::Extra),
+        MouseButton::Other(n) => Some(RawButton::Other(n)),
         MouseButton::Unknown => None,
     }
 }
@@ -669,6 +700,8 @@ mod linux {
     pub(super) struct ScanResult {
         /// `/dev/input` could be listed.
         pub readable: bool,
+        /// Event nodes found, whatever they are.
+        pub nodes: usize,
         /// Mice with a running reader after this scan.
         pub mice: usize,
         /// Nodes that could not be opened for lack of permission.
@@ -691,6 +724,8 @@ mod linux {
         first_scan: bool,
         /// Mice that could not be opened, as last reported to the GUI.
         reported_denied: Option<usize>,
+        /// Whether there are any event nodes, as last reported to the GUI.
+        reported_any: Option<bool>,
     }
 
     fn is_mouse(device: &RawDevice) -> bool {
@@ -717,6 +752,7 @@ mod linux {
                 denied_last: HashSet::new(),
                 first_scan: true,
                 reported_denied: None,
+                reported_any: None,
             }
         }
 
@@ -726,6 +762,7 @@ mod linux {
         pub fn scan(&mut self) -> ScanResult {
             let mut result = ScanResult {
                 readable: false,
+                nodes: 0,
                 mice: 0,
                 permission_denied: 0,
                 denied_mice: 0,
@@ -745,6 +782,7 @@ mod linux {
                 })
                 .collect();
             nodes.sort();
+            result.nodes = nodes.len();
 
             let mut present = HashSet::new();
             let mut denied = HashSet::new();
@@ -802,6 +840,12 @@ mod linux {
             {
                 self.reported_denied = Some(result.denied_mice);
             }
+            let any = result.nodes > 0;
+            if self.reported_any != Some(any)
+                && self.sender.send(BridgeMessage::AnyDevices(any)).is_ok()
+            {
+                self.reported_any = Some(any);
+            }
             result
         }
 
@@ -813,25 +857,20 @@ mod linux {
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_default();
-            let name = device.name().unwrap_or("Unknown device").to_string();
             let unit = format!(
                 "{} | {} | {}",
-                name,
+                device.name().unwrap_or(""),
                 device.physical_path().unwrap_or(""),
                 device.unique_name().unwrap_or("")
             );
             let info = InputDevice {
                 id,
-                name,
+                info: evdev_input::describe(&device, &node),
                 location: node.clone(),
                 unit,
             };
-            eprintln!(
-                "InputBridge: reading '{}' at {}",
-                info.name,
-                key.0.display()
-            );
-            let name = info.name.clone();
+            let name = info.info.name.clone();
+            eprintln!("InputBridge: reading '{}' at {}", name, key.0.display());
             let mouse = match EvdevMouse::new(device) {
                 Ok(mouse) => mouse,
                 Err(e) => {
@@ -893,24 +932,18 @@ mod linux {
 impl InputBridge {
     /// Start reading every mouse-capable evdev device (REL_X + BTN_LEFT).
     ///
-    /// Returns `None` if `/dev/input` cannot be read, or if no mouse could be
+    /// Returns why not if `/dev/input` cannot be read, or if no mouse could be
     /// opened because of permissions. With no mouse connected yet the bridge
     /// still starts, and picks one up when it is plugged in.
-    pub fn start() -> Option<Self> {
+    pub fn start() -> Result<Self, NoRawInput> {
         let (sender, receiver) = mpsc::sync_channel(CHANNEL_CAPACITY);
         let mut scanner = linux::Scanner::new(sender);
         let first = scanner.scan();
         if !first.readable {
-            eprintln!("InputBridge: cannot read /dev/input");
-            return None;
+            return Err(NoRawInput::NoInputDevices);
         }
         if first.mice == 0 && first.permission_denied > 0 {
-            eprintln!(
-                "InputBridge: {} device(s) inaccessible (permission denied). \
-                 Add user to 'input' group: sudo usermod -aG input $USER",
-                first.permission_denied
-            );
-            return None;
+            return Err(NoRawInput::Denied(first.permission_denied));
         }
 
         let stop = Arc::new(AtomicBool::new(false));
@@ -925,7 +958,7 @@ impl InputBridge {
                 scanner.scan();
             })
             .ok();
-        Some(Self::from_parts(receiver, stop, thread))
+        Ok(Self::from_parts(receiver, stop, thread))
     }
 }
 
@@ -964,47 +997,19 @@ impl WheelAccumulator {
     }
 }
 
-/// Display name and location from a Raw Input device path such as
-/// `\\?\HID#VID_046D&PID_C08B&MI_00#7&2a1b&0&0000#{...}`.
-///
-/// The name carries the model (VID/PID); the location the interface (MI_xx,
-/// Colxx) and the instance ID that follows the hardware ID, which differs
-/// between two units of the same model (it depends on the port each is
-/// plugged into), so each gets its own entry in the device picker.
+/// The device with Raw Input handle `id` and device path `path`.
 #[cfg(any(target_os = "windows", test))]
-fn windows_device_label(path: &str, id: DeviceId) -> (String, String) {
-    let trimmed = path.trim_start_matches(r"\\?\");
-    let mut segments = trimmed.split('#');
-    let bus = segments.next().unwrap_or("");
-    let hardware = segments.next().unwrap_or("");
-    let instance = segments.next().unwrap_or("");
-    let fallback_location = format!("handle {id:#x}");
-    if hardware.is_empty() {
-        return ("Mouse".to_string(), fallback_location);
-    }
-    let mut location: Vec<String> = Vec::new();
-    let name = if bus.eq_ignore_ascii_case("HID") {
-        let (ids, rest): (Vec<&str>, Vec<&str>) = hardware
-            .split('&')
-            .partition(|part| part.starts_with("VID_") || part.starts_with("PID_"));
-        if !rest.is_empty() {
-            location.push(rest.join(" "));
-        }
-        if ids.is_empty() {
-            "HID mouse".to_string()
+fn windows_input_device(path: &str, id: DeviceId) -> InputDevice {
+    let device = mouse_testkit::device::windows_device(path, id);
+    InputDevice {
+        id,
+        info: device.info,
+        unit: if path.is_empty() {
+            device.location.clone()
         } else {
-            format!("HID mouse {}", ids.join(" "))
-        }
-    } else {
-        format!("Mouse ({bus} {hardware})")
-    };
-    if !instance.is_empty() {
-        location.push(format!("instance {instance}"));
-    }
-    if location.is_empty() {
-        (name, fallback_location)
-    } else {
-        (name, location.join(", "))
+            path.to_string()
+        },
+        location: device.location,
     }
 }
 
@@ -1174,15 +1179,8 @@ mod windows {
     /// Announce a device to the GUI. Returns `false` if the GUI is gone.
     unsafe fn add_device(id: DeviceId, sender: &EventSender, state: &mut State) -> bool {
         let path = device_path(id).unwrap_or_default();
-        let (name, location) = windows_device_label(&path, id);
         state.devices.add(id);
-        let unit = format!("{name} | {location}");
-        sender.send_control(BridgeMessage::Added(InputDevice {
-            id,
-            name,
-            location,
-            unit,
-        }))
+        sender.send_control(BridgeMessage::Added(windows_input_device(&path, id)))
     }
 
     /// Handle `WM_INPUT_DEVICE_CHANGE`. Returns `false` if the GUI is gone.
@@ -1395,19 +1393,18 @@ impl InputBridge {
     /// Start the background Raw Input thread.
     ///
     /// Creates a hidden window registered for raw mouse input from every
-    /// mouse. Returns `None` if window creation or raw input registration
-    /// fails.
-    pub fn start() -> Option<Self> {
+    /// mouse. Fails if window creation or raw input registration does.
+    pub fn start() -> Result<Self, NoRawInput> {
         let (sender, receiver) = mpsc::sync_channel(CHANNEL_CAPACITY);
         let (ready_sender, ready) = mpsc::channel();
         let thread = thread::Builder::new()
             .name("input-bridge-rawinput".into())
             .spawn(move || windows::event_loop(sender, ready_sender))
-            .ok()?;
+            .map_err(|_| NoRawInput::RegistrationFailed)?;
         if ready.recv() != Ok(true) {
-            return None;
+            return Err(NoRawInput::RegistrationFailed);
         }
-        Some(Self::from_parts(
+        Ok(Self::from_parts(
             receiver,
             Arc::new(AtomicBool::new(false)),
             Some(thread),
@@ -1421,18 +1418,15 @@ impl InputBridge {
 impl InputBridge {
     /// Raw input is not available on this platform.
     /// GUI panels will fall back to egui's pointer delta (reduced accuracy).
-    pub fn start() -> Option<Self> {
-        eprintln!(
-            "InputBridge: raw input not available on this platform. \
-             GUI tests will use framework input (reduced accuracy)."
-        );
-        None
+    pub fn start() -> Result<Self, NoRawInput> {
+        Err(NoRawInput::Unsupported)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mouse_testkit::device::Connection;
 
     const MOUSE: DeviceId = 1;
     const TRACKPOINT: DeviceId = 2;
@@ -1452,7 +1446,7 @@ mod tests {
     fn device(id: DeviceId, name: &str, location: &str) -> InputDevice {
         InputDevice {
             id,
-            name: name.to_string(),
+            info: DeviceInfo::from_evdev(name, Connection::Unknown, 0, 0),
             location: location.to_string(),
             unit: format!("{name} | {location}"),
         }
@@ -1670,7 +1664,11 @@ mod tests {
             .unwrap();
         let events = bridge.poll();
         assert_eq!(events.len(), 1);
-        let names: Vec<&str> = bridge.devices().iter().map(|d| d.name.as_str()).collect();
+        let names: Vec<&str> = bridge
+            .devices()
+            .iter()
+            .map(|d| d.info.name.as_str())
+            .collect();
         assert_eq!(names, ["Gaming Mouse", "Receiver"]);
         assert_eq!(bridge.active_device().map(|d| d.id), Some(8));
         assert!(bridge.is_delivering());
@@ -1908,48 +1906,51 @@ mod tests {
     }
 
     #[test]
-    fn windows_device_labels() {
-        let (name, location) = windows_device_label(
-            r"\\?\HID#VID_046D&PID_C08B&MI_00#7&2a1b3c&0&0000#{378de44c-56ef-11d1-bc8c-00a0c91405dd}",
-            1,
-        );
-        assert_eq!(name, "HID mouse VID_046D PID_C08B");
-        assert_eq!(location, "MI_00, instance 7&2a1b3c&0&0000");
-        let (name, location) = windows_device_label(r"\\?\ACPI#PNP0F13#4&1&0#{...}", 0x10);
-        assert_eq!(name, "Mouse (ACPI PNP0F13)");
-        assert_eq!(location, "instance 4&1&0");
-        let (name, location) = windows_device_label(r"\\?\HID#VID_1234&PID_0001", 0x20);
-        assert_eq!(name, "HID mouse VID_1234 PID_0001");
-        assert_eq!(location, "handle 0x20");
-        let (name, _) = windows_device_label("", 3);
-        assert_eq!(name, "Mouse");
-    }
-
-    #[test]
     fn two_units_of_one_model_get_different_labels() {
         // The same mouse model plugged into two ports
-        let device = |path: &str, id| {
-            let (name, location) = windows_device_label(path, id);
-            let unit = format!("{name} | {location}");
-            InputDevice {
-                id,
-                name,
-                location,
-                unit,
-            }
-        };
-        let a = device(
+        let a = windows_input_device(
             r"\\?\HID#VID_046D&PID_C08B&MI_00#7&2a1b3c&0&0000#{378de44c-56ef-11d1-bc8c-00a0c91405dd}",
             0x1001,
         );
-        let b = device(
+        let b = windows_input_device(
             r"\\?\HID#VID_046D&PID_C08B&MI_00#7&91f0e2d&0&0000#{378de44c-56ef-11d1-bc8c-00a0c91405dd}",
             0x2002,
         );
-        assert_eq!(a.name, b.name, "same model");
+        assert_eq!(a.info, b.info, "same model");
         assert_ne!(a.label(), b.label());
         // Neither is taken for the other when it comes back
         assert_ne!(a.unit, b.unit);
+        // A Bluetooth address tells units apart but is not shown
+        let ble = |address: &str| {
+            let path = format!(
+                r"\\?\HID#{{00001812-0000-1000-8000-00805f9b34fb}}_Dev_VID&02046d_PID&b35b_REV&0013_{address}&Col01#9&b7ebdfd&0&0000#{{...}}"
+            );
+            windows_input_device(&path, 1)
+        };
+        let (a, b) = (ble("c0e3e4e8fd35"), ble("c0e3e4e8fd36"));
+        assert_ne!(a.unit, b.unit);
+        assert_eq!(
+            a.label(),
+            "Mouse (046D:B35B, Bluetooth, COL01, instance 9&b7ebdfd&0&0000)"
+        );
+    }
+
+    #[test]
+    fn a_missing_mouse_has_a_reason() {
+        let (mut bridge, sender) = InputBridge::for_test();
+        assert_eq!(bridge.without_mouse(), Some(NoRawInput::NoMouse));
+        sender.send(BridgeMessage::AnyDevices(false)).unwrap();
+        bridge.poll();
+        assert_eq!(bridge.without_mouse(), Some(NoRawInput::NoInputDevices));
+        sender.send(BridgeMessage::AnyDevices(true)).unwrap();
+        sender.send(BridgeMessage::Unreadable(2)).unwrap();
+        bridge.poll();
+        assert_eq!(bridge.without_mouse(), Some(NoRawInput::Denied(2)));
+        sender
+            .send(BridgeMessage::Added(device(MOUSE, "Mouse", "event3")))
+            .unwrap();
+        bridge.poll();
+        assert_eq!(bridge.without_mouse(), None);
     }
 }
 
@@ -1970,6 +1971,7 @@ mod linux_tests {
             MouseEvent::Move { dx: 3, dy: -1 },
             MouseEvent::ButtonPress(MouseButton::Left),
             MouseEvent::ButtonRelease(MouseButton::Extra),
+            MouseEvent::ButtonPress(MouseButton::Other(7)),
             MouseEvent::Scroll { delta: -1 },
             // A button the bridge has no name for is left out
             MouseEvent::ButtonPress(MouseButton::Unknown),
@@ -1984,6 +1986,7 @@ mod linux_tests {
                 "Move { dx: 3, dy: -1 }",
                 "ButtonPress(Left)",
                 "ButtonRelease(Extra)",
+                "ButtonPress(Other(7))",
                 "Scroll { delta: -1 }",
             ]
         );

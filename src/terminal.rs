@@ -49,27 +49,46 @@ pub fn disable_raw_mode() -> bool {
     }
 }
 
-/// Grab a device exclusively with error reporting
-/// Returns true if successful, false otherwise
+/// Take the mouse for this test alone. Returns false when the test cannot
+/// run: another program has already taken the mouse, so none of its input
+/// would arrive. The user has then been told, and the test must return.
+///
+/// After any other error the test goes on with a warning: its input still
+/// arrives, other programs just see it too.
 #[cfg(target_os = "linux")]
+#[must_use]
 pub fn grab_device(device: &mut MouseDevice) -> bool {
     match device.grab() {
         Ok(_) => true,
+        Err(e) if taken_by_another_program(&e) => {
+            println!(
+                "\nThis mouse cannot be tested: another program (a second copy of this one, a"
+            );
+            println!("remapping tool or a virtual machine) has taken this mouse, so none of its");
+            println!("input reaches the test. Close that program and try again.");
+            wait_for_enter();
+            false
+        }
         Err(e) => {
             eprintln!("Warning: Could not grab device exclusively: {}", e);
             eprintln!("Other applications may interfere with mouse input.");
             eprintln!("Close other mouse-related software for best results.");
-            false
+            true
         }
     }
 }
 
-/// Grab a device on Windows (no-op, Raw Input handles this differently)
-/// Returns true always since Windows Raw Input doesn't require exclusive access
+/// `EVIOCGRAB` answers EBUSY only while another reader holds the device.
+#[cfg(target_os = "linux")]
+fn taken_by_another_program(e: &io::Error) -> bool {
+    e.raw_os_error() == Some(libc::EBUSY)
+}
+
+/// On Windows nothing is taken: Raw Input delivers every mouse's reports to
+/// every program that asks for them, so a test can always run.
 #[cfg(target_os = "windows")]
+#[must_use]
 pub fn grab_device(_device: &mut MouseDevice) -> bool {
-    // Windows Raw Input API doesn't require exclusive device grabbing
-    // The input is received via WM_INPUT messages without blocking other apps
     true
 }
 
@@ -78,6 +97,23 @@ pub fn flush_stdout() {
     if let Err(e) = io::stdout().flush() {
         eprintln!("Warning: Could not flush output: {}", e);
     }
+}
+
+/// Break a sentence or two into lines that fit an 80-column terminal, each
+/// indented by two spaces (as below a verdict).
+pub fn wrapped(text: &str) -> String {
+    const WIDTH: usize = 78;
+    let mut lines = vec![String::from(" ")];
+    for word in text.split_whitespace() {
+        let line = lines.last_mut().expect("never empty");
+        if line.trim().is_empty() || line.chars().count() + 1 + word.chars().count() <= WIDTH {
+            line.push(' ');
+            line.push_str(word);
+        } else {
+            lines.push(format!("  {word}"));
+        }
+    }
+    lines.join("\n")
 }
 
 /// Wait for user to press Enter with error handling
@@ -140,9 +176,9 @@ pub fn raw_lines(text: &str) -> String {
     text.replace("\r\n", "\n").replace('\n', "\r\n")
 }
 
-/// How long [`confirm_device_moves`] waits for movement.
+/// How long [`confirm_device_moves`] and [`confirm_device_sends`] wait.
 const CONFIRM_TIMEOUT: Duration = Duration::from_secs(10);
-/// How long each read in [`confirm_device_moves`] waits for input.
+/// How long each of their reads waits for input.
 const CONFIRM_READ_WAIT: Duration = Duration::from_millis(5);
 
 /// Ask the user to nudge the mouse and wait for movement from the device:
@@ -155,7 +191,36 @@ const CONFIRM_READ_WAIT: Duration = Duration::from_millis(5);
 /// device node (the wrong one of several, one held by another program, or a
 /// mouse that was unplugged) sends nothing too. A mouse that is reported
 /// gone ends the wait at once.
-pub fn confirm_device_moves(prompt: &str, mut read: impl FnMut(Duration) -> ReadResult) -> bool {
+pub fn confirm_device_moves(prompt: &str, read: impl FnMut(Duration) -> ReadResult) -> bool {
+    let confirmed = wait_for_event(
+        prompt,
+        read,
+        |event| matches!(*event, MouseEvent::Move { dx, dy } if dx != 0 || dy != 0),
+    );
+    if confirmed == Some(false) {
+        println!("no movement.");
+    }
+    confirmed == Some(true)
+}
+
+/// As [`confirm_device_moves`], but anything the device sends will do: a
+/// test that looks for a dead sensor must not refuse the mouse that has one.
+pub fn confirm_device_sends(prompt: &str, read: impl FnMut(Duration) -> ReadResult) -> bool {
+    let confirmed = wait_for_event(prompt, read, |_| true);
+    if confirmed == Some(false) {
+        println!("nothing arrived.");
+    }
+    confirmed == Some(true)
+}
+
+/// Print `prompt` and wait for an event that `counts`, ignoring what was
+/// queued before. `Some(false)` when none came in time, `None` (after saying
+/// so) when the mouse is gone.
+fn wait_for_event(
+    prompt: &str,
+    mut read: impl FnMut(Duration) -> ReadResult,
+    counts: impl Fn(&MouseEvent) -> bool,
+) -> Option<bool> {
     discard_queued(&mut read);
     print!("{} ", prompt);
     flush_stdout();
@@ -163,19 +228,14 @@ pub fn confirm_device_moves(prompt: &str, mut read: impl FnMut(Duration) -> Read
     while Instant::now() < deadline {
         let Ok(batch) = read(CONFIRM_READ_WAIT) else {
             println!("the mouse is not responding (disconnected).");
-            return false;
+            return None;
         };
-        let moved = batch
-            .events
-            .iter()
-            .any(|e| matches!(e.event, MouseEvent::Move { dx, dy } if dx != 0 || dy != 0));
-        if moved {
+        if batch.events.iter().any(|e| counts(&e.event)) {
             println!("OK");
-            return true;
+            return Some(true);
         }
     }
-    println!("no movement.");
-    false
+    Some(false)
 }
 
 /// RAII guard that enables raw terminal mode on creation and disables it on drop.
@@ -232,6 +292,17 @@ mod tests {
     }
 
     #[test]
+    fn wrapped_text_fits_the_terminal() {
+        let text = wrapped(&"some words ".repeat(20));
+        assert_eq!(text.split_whitespace().count(), 40);
+        assert!(text.lines().count() > 2);
+        for line in text.lines() {
+            assert!(line.starts_with("  ") && line.len() <= 78, "{:?}", line);
+        }
+        assert_eq!(wrapped("short"), "  short");
+    }
+
+    #[test]
     fn events_from_before_the_start_are_left_out() {
         let start = Instant::now();
         assert_eq!(
@@ -281,6 +352,38 @@ mod tests {
             Err(DeviceLost)
         });
         assert_eq!(calls, 1);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn only_a_taken_mouse_stops_the_test() {
+        let error = io::Error::from_raw_os_error;
+        assert!(taken_by_another_program(&error(libc::EBUSY)));
+        for other in [libc::EINVAL, libc::ENODEV, libc::EACCES] {
+            assert!(!taken_by_another_program(&error(other)));
+        }
+    }
+
+    #[test]
+    fn a_mouse_with_a_dead_sensor_is_still_a_mouse() {
+        let click = || {
+            Ok(InputBatch {
+                events: vec![TimedEvent {
+                    time: Instant::now(),
+                    event: MouseEvent::ButtonPress(mouse_testkit::types::MouseButton::Left),
+                }],
+                lost_data: false,
+            })
+        };
+        let mut reads = vec![click(), batch(0, false), batch(0, false)];
+        assert!(confirm_device_sends("Use the mouse...", |_| {
+            reads.pop().unwrap_or(Err(DeviceLost))
+        }));
+        // A click is no proof that the sensor works
+        let mut reads = vec![click(), batch(0, false)];
+        assert!(!confirm_device_moves("Nudge the mouse...", |_| {
+            reads.pop().unwrap_or(Err(DeviceLost))
+        }));
     }
 
     #[test]

@@ -2,23 +2,22 @@
 //! Detects faulty switches causing unintended double-clicks
 //!
 //! A worn switch "bounces": as the contact opens it closes again for a
-//! moment, so one click arrives as two. That shows either as two presses of
-//! the same button closer together than any finger can manage, or as a press
-//! arriving right after the previous release. Both checks use the Auto
-//! Diagnostics thresholds (`analysis::diagnostics::Config`) and the device's
-//! own timestamps.
+//! moment, so one click arrives as two. The rules are those of Auto
+//! Diagnostics and the GUI's Double-Click page (`analysis::clicks`), with
+//! the device's own timestamps.
 
 use super::standard::{self, TestOutcome};
 use crate::terminal;
 use crossterm::event::{self, Event, KeyCode, KeyEvent};
+use mouse_testkit::analysis::clicks::{by_button, ClickLog, PressPair, LOST_CLICKS};
 use mouse_testkit::analysis::diagnostics::{bounce_verdict, BounceVerdict, Config};
 use std::io::{self, Write};
 use std::time::{Duration, Instant};
 
 #[cfg(target_os = "linux")]
-use crate::input::{self, MouseButton, MouseEvent};
+use crate::input::{self, MouseEvent};
 #[cfg(target_os = "windows")]
-use crate::input_windows::{self as input, MouseButton, MouseEvent};
+use crate::input_windows::{self as input, MouseEvent};
 
 /// Clicks needed before "no bounce" means anything (as in Auto Diagnostics).
 fn min_clicks() -> usize {
@@ -30,14 +29,17 @@ pub fn run() -> TestOutcome {
     println!("\n=== Double-Click Detection Test ===");
     println!("This test detects faulty switches causing unintended double-clicks.");
     println!("\nInstructions:");
-    println!("  1. Click normally at your regular pace - about 20 clicks per button");
+    println!("  1. Click normally at your regular pace - about 20 clicks with each button");
+    println!("     you want to check (left, right, wheel and side buttons)");
     println!("  2. The test will detect any unintended rapid clicks");
     println!("  3. Faulty switches often register multiple clicks from one press\n");
     println!(
         "A press within {:.0} ms of the previous press, or within {:.0} ms of the previous",
         cfg.bounce_threshold_ms, cfg.bounce_gap_ms
     );
-    println!("release, of the same button is flagged (a finger cannot do either).\n");
+    println!("release, of the same button is flagged when one of the two is much shorter");
+    println!("than your usual click: one click was split in two. Very fast clicking can");
+    println!("look the same, so do not hurry.\n");
 
     let mut device = match input::select_mouse() {
         Some(d) => d,
@@ -48,7 +50,9 @@ pub fn run() -> TestOutcome {
         }
     };
 
-    terminal::grab_device(&mut device);
+    if !terminal::grab_device(&mut device) {
+        return TestOutcome::NoDevice;
+    }
 
     // Clicks made while the device list waited are queued with their own
     // times: a stale double-click would read as a 0 ms bounce.
@@ -87,17 +91,17 @@ pub fn run() -> TestOutcome {
             let Some(t) = terminal::secs_after(start, timed.time) else {
                 continue;
             };
-            if let Some(dc) = detector.feed(t, &timed.event) {
-                println!("\r\x1B[K⚠ DOUBLE-CLICK: {}", dc.describe());
+            for dc in detector.feed(t, &timed.event) {
+                println!("\r\x1B[K⚠ DOUBLE-CLICK: {}", describe(&dc));
             }
         }
 
         if last_print.elapsed() >= Duration::from_millis(500) {
             print!("\r\x1B[K");
             print!(
-                "Clicks: {} | Double-clicks detected: {} | ",
-                detector.presses,
-                detector.events.len()
+                "Clicks: {} | Accidental double-clicks: {} | ",
+                clicks_text(&detector.log),
+                detector.log.bounces()
             );
             print!("Press 'q' to finish");
             io::stdout().flush().ok();
@@ -109,42 +113,22 @@ pub fn run() -> TestOutcome {
 
     println!("\n\n=== Double-Click Test Complete ===\n");
 
-    let double_clicks = &detector.events;
-    println!("Total clicks: {}", detector.presses);
-    println!(
-        "By button: {}",
-        super::click_sticky::per_button(&detector.presses_by_button()).0
-    );
-    println!("Double-clicks detected: {}\n", double_clicks.len());
-
+    let log = &detector.log;
+    let double_clicks = detector.bounces();
+    println!("Clicks: {}", clicks_text(log));
+    println!("Accidental double-clicks: {}", double_clicks.len());
     if !double_clicks.is_empty() {
-        println!("By button:");
-        for button in [
-            MouseButton::Left,
-            MouseButton::Right,
-            MouseButton::Middle,
-            MouseButton::Side,
-            MouseButton::Extra,
-        ] {
-            let n = double_clicks.iter().filter(|d| d.button == button).count();
-            if n > 0 {
-                println!("  {:<7} {} occurrence(s)", format!("{:?}:", button), n);
-            }
-        }
-
-        println!("\nRecent double-click events:");
+        println!("  {}", log.bounce_summary());
+        println!("\nMost recent:");
         for (i, dc) in double_clicks.iter().rev().take(10).enumerate() {
-            println!("  #{}: {}", i + 1, dc.describe());
+            println!("  #{}: {}", i + 1, describe(dc));
         }
-        println!();
     }
+    println!();
 
-    let (mut outcome, mut lines) = verdict(double_clicks.len(), detector.presses, min_clicks());
+    let (mut outcome, mut lines) = verdict(log, min_clicks());
     if device_lost {
         (outcome, lines) = standard::verdict_after_device_lost(outcome, lines);
-    }
-    if outcome == TestOutcome::NoIssues {
-        lines.extend(super::click_sticky::per_button(&detector.presses_by_button()).1);
     }
     for line in lines {
         println!("{}", line);
@@ -152,12 +136,12 @@ pub fn run() -> TestOutcome {
 
     // Show click interval histogram (same button only: alternating buttons
     // quickly is not suspicious).
-    if !detector.press_intervals_ms.is_empty() {
-        let intervals = &detector.press_intervals_ms;
+    let intervals: Vec<f64> = log.pairs().iter().map(|p| p.interval_ms).collect();
+    if !intervals.is_empty() {
         println!("\nInterval between presses of the same button:");
         let count = |lo: f64, hi: f64| intervals.iter().filter(|i| **i >= lo && **i < hi).count();
         println!(
-            "  <{:.0}ms:     {} (suspicious)",
+            "  <{:.0}ms:     {} (bounce, or extremely fast clicking)",
             cfg.bounce_threshold_ms,
             count(0.0, cfg.bounce_threshold_ms)
         );
@@ -178,231 +162,160 @@ pub fn run() -> TestOutcome {
     outcome
 }
 
-/// Overall verdict for `bounces` accidental double-clicks in `presses`.
-pub fn verdict(bounces: usize, presses: usize, min_presses: usize) -> (TestOutcome, Vec<String>) {
-    let rate = if presses > 0 {
-        bounces as f64 / presses as f64 * 100.0
-    } else {
-        0.0
-    };
-    let judged = bounce_verdict(bounces);
-    if judged == BounceVerdict::Failing {
-        (
+/// Overall verdict: judged on the number of bounces, whatever the button. A
+/// pass covers the buttons clicked at least `min_clicks` times.
+fn verdict(log: &ClickLog, min_clicks: usize) -> (TestOutcome, Vec<String>) {
+    match bounce_verdict(log.bounces()) {
+        BounceVerdict::Failing => (
             TestOutcome::IssueFound,
             vec![
-                format!("Double-click rate: {:.1}% of presses", rate),
-                "\n⚠ SWITCH BOUNCE (accidental double clicks)".to_string(),
-                "  Your mouse switches are failing.".to_string(),
-                "  Consider switch replacement or mouse replacement.".to_string(),
+                format!(
+                    "⚠ SWITCH BOUNCE (accidental double clicks): {}",
+                    log.bounce_summary()
+                ),
+                "  That points to a worn switch: have it replaced, or replace the mouse."
+                    .to_string(),
+                "  If you clicked very fast, or with two fingers, that can look the same: run"
+                    .to_string(),
+                "  the test again at a normal pace.".to_string(),
             ],
-        )
-    } else if judged == BounceVerdict::Possible {
-        (
+        ),
+        BounceVerdict::Possible => (
             TestOutcome::PossibleIssue,
             vec![
-                format!("Double-click rate: {:.1}% of presses", rate),
-                "\n⚠ Possible switch bounce".to_string(),
-                "  Re-run the test; if it happens again the switch is starting to fail."
+                format!("⚠ Possible switch bounce: {}", log.bounce_summary()),
+                "  Run the test again at a normal pace: if it happens again the switch is"
                     .to_string(),
+                "  starting to fail.".to_string(),
             ],
-        )
-    } else if presses < min_presses {
-        (
-            TestOutcome::Inconclusive,
-            vec![format!(
-                "Only {} click(s) recorded - click at least {} times (20 or more is better) for a verdict.",
-                presses, min_presses
-            )],
-        )
+        ),
+        BounceVerdict::None => {
+            let (judged, few) = super::click_sticky::enough_clicks(log, min_clicks);
+            let mut lines = Vec::new();
+            let outcome = if judged.is_empty() {
+                TestOutcome::Inconclusive
+            } else {
+                lines.push(format!("✓ No accidental double-clicks: {}", judged));
+                lines.push("  An intermittent fault can need 50+ clicks to show up.".to_string());
+                TestOutcome::NoIssues
+            };
+            lines.extend(few);
+            lines.push(format!("  {}", LOST_CLICKS));
+            (outcome, lines)
+        }
+    }
+}
+
+/// "left 20, right 18", bounces not counted.
+fn clicks_text(log: &ClickLog) -> String {
+    let clicks = by_button(log.clicks_by_button());
+    if clicks.is_empty() {
+        "0".to_string()
     } else {
-        (
-            TestOutcome::NoIssues,
-            vec![
-                format!("✓ No double-click issues detected in {} clicks", presses),
-                "  The switches of the buttons clicked appear healthy. An intermittent fault"
-                    .to_string(),
-                "  can need 50+ clicks to show up.".to_string(),
-            ],
-        )
+        clicks
     }
 }
 
-/// An accidental double-click.
-#[derive(Debug, Clone, PartialEq)]
-pub struct DoubleClickEvent {
-    pub button: MouseButton,
-    /// Time since the previous press of the button (ms).
-    pub interval_ms: Option<f64>,
-    /// Time since the previous release of the button (ms).
-    pub release_gap_ms: Option<f64>,
-}
-
-impl DoubleClickEvent {
-    fn describe(&self) -> String {
-        let mut parts = vec![format!("{:?}", self.button)];
-        if let Some(gap) = self.release_gap_ms {
-            parts.push(format!("{:.1} ms after release", gap));
-        }
-        if let Some(interval) = self.interval_ms {
-            parts.push(format!("{:.1} ms after previous press", interval));
-        }
-        parts.join(" - ")
+fn describe(dc: &PressPair) -> String {
+    let mut parts = vec![dc.button.label()];
+    if let Some(gap) = dc.release_gap_ms {
+        parts.push(format!("{:.1} ms after release", gap));
     }
+    parts.push(format!("{:.1} ms after previous press", dc.interval_ms));
+    parts.join(" - ")
 }
 
-#[derive(Default, Clone, Copy)]
-struct ButtonState {
-    last_press: Option<f64>,
-    last_release: Option<f64>,
-    /// Reports were dropped since the last press seen: the next release
-    /// may be one restored with the time of the drop, not its own.
-    after_gap: bool,
-    presses: usize,
-}
-
-/// Flags presses that come too soon after the previous press or release of
-/// the same button.
-pub struct BounceDetector {
-    press_threshold_ms: f64,
-    release_gap_ms: f64,
-    buttons: Vec<(MouseButton, ButtonState)>,
-    pub presses: usize,
-    pub events: Vec<DoubleClickEvent>,
-    /// Press-to-press intervals of the same button (ms).
-    pub press_intervals_ms: Vec<f64>,
+/// Reports each accidental double-click once, as soon as it is known: a
+/// press right after another one may only prove to be a bounce when it ends.
+struct BounceDetector {
+    log: ClickLog,
+    reported: Vec<PressPair>,
 }
 
 impl BounceDetector {
-    pub fn new(cfg: &Config) -> Self {
+    fn new(cfg: &Config) -> Self {
         Self {
-            press_threshold_ms: cfg.bounce_threshold_ms,
-            release_gap_ms: cfg.bounce_gap_ms,
-            buttons: Vec::new(),
-            presses: 0,
-            events: Vec::new(),
-            press_intervals_ms: Vec::new(),
+            log: ClickLog::new(cfg),
+            reported: Vec::new(),
         }
     }
 
-    fn state(&mut self, button: MouseButton) -> &mut ButtonState {
-        let pos = match self.buttons.iter().position(|(b, _)| *b == button) {
-            Some(pos) => pos,
-            None => {
-                self.buttons.push((button, ButtonState::default()));
-                self.buttons.len() - 1
-            }
-        };
-        &mut self.buttons[pos].1
+    /// Reports were dropped (the program fell behind).
+    fn input_gap(&mut self) {
+        self.log.input_gap();
     }
 
-    /// Presses per button, in the order the buttons first appeared.
-    pub fn presses_by_button(&self) -> Vec<(String, usize)> {
-        self.buttons
-            .iter()
-            .filter(|(_, s)| s.presses > 0)
-            .map(|(b, s)| (format!("{:?}", b), s.presses))
-            .collect()
+    fn bounces(&self) -> Vec<PressPair> {
+        let mut pairs = self.log.pairs();
+        pairs.retain(|p| p.bounce);
+        pairs
     }
 
-    /// Reports were dropped (the program fell behind): presses and releases
-    /// can be missing, and a release restored afterwards carries the time
-    /// of the drop rather than its own, so nothing is compared across the
-    /// gap, and a release whose press came before it is ignored.
-    pub fn input_gap(&mut self) {
-        for (_, state) in &mut self.buttons {
-            state.last_press = None;
-            state.last_release = None;
-            state.after_gap = true;
-        }
-    }
-
-    /// Feed one event at `t` seconds. Returns the double-click it reveals.
-    pub fn feed(&mut self, t: f64, event: &MouseEvent) -> Option<&DoubleClickEvent> {
-        match event {
-            MouseEvent::ButtonPress(button) => {
-                let (press_threshold, gap_threshold) =
-                    (self.press_threshold_ms, self.release_gap_ms);
-                let state = self.state(*button);
-                let interval = state.last_press.map(|p| (t - p) * 1000.0);
-                let gap = state.last_release.map(|r| (t - r) * 1000.0);
-                state.last_press = Some(t);
-                state.after_gap = false;
-                state.presses += 1;
-                self.presses += 1;
-                if let Some(i) = interval {
-                    self.press_intervals_ms.push(i);
-                }
-
-                let bounced = interval.is_some_and(|i| i < press_threshold)
-                    || gap.is_some_and(|g| g < gap_threshold);
-                if bounced {
-                    self.events.push(DoubleClickEvent {
-                        button: *button,
-                        interval_ms: interval,
-                        release_gap_ms: gap,
-                    });
-                    return self.events.last();
-                }
-                None
-            }
+    /// Feed one event at `t` seconds. Returns the double-clicks it reveals.
+    fn feed(&mut self, t: f64, event: &MouseEvent) -> Vec<PressPair> {
+        match *event {
+            MouseEvent::ButtonPress(button) => self.log.press(t, button),
             MouseEvent::ButtonRelease(button) => {
-                let state = self.state(*button);
-                if !state.after_gap {
-                    state.last_release = Some(t);
-                }
-                None
+                self.log.release(t, button);
             }
-            _ => None,
+            _ => return Vec::new(),
         }
+        let mut new = self.bounces();
+        new.retain(|b| !self.reported.contains(b));
+        self.reported.extend(&new);
+        new
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mouse_testkit::types::MouseButton;
 
-    fn press(d: &mut BounceDetector, t_ms: f64, b: MouseButton) -> bool {
-        d.feed(t_ms / 1000.0, &MouseEvent::ButtonPress(b)).is_some()
+    /// A click pressed at `t_ms`: the number of double-clicks it reveals.
+    fn click(d: &mut BounceDetector, t_ms: f64, hold_ms: f64, b: MouseButton) -> usize {
+        d.feed(t_ms / 1000.0, &MouseEvent::ButtonPress(b)).len()
+            + d.feed((t_ms + hold_ms) / 1000.0, &MouseEvent::ButtonRelease(b))
+                .len()
     }
 
-    fn release(d: &mut BounceDetector, t_ms: f64, b: MouseButton) {
-        d.feed(t_ms / 1000.0, &MouseEvent::ButtonRelease(b));
+    fn detector() -> BounceDetector {
+        BounceDetector::new(&Config::default())
     }
 
     #[test]
     fn test_bounce_on_release_is_detected() {
         // 80 ms hold, release, phantom press 8 ms later: 88 ms press-to-press
         // passed the old press-only check as "fast clicking".
-        let mut d = BounceDetector::new(&Config::default());
-        assert!(!press(&mut d, 0.0, MouseButton::Left));
-        release(&mut d, 80.0, MouseButton::Left);
-        assert!(press(&mut d, 88.0, MouseButton::Left));
-        let ev = &d.events[0];
+        let mut d = detector();
+        assert_eq!(click(&mut d, 0.0, 80.0, MouseButton::Left), 0);
+        assert_eq!(click(&mut d, 88.0, 3.0, MouseButton::Left), 1);
+        let ev = &d.bounces()[0];
         assert!((ev.release_gap_ms.unwrap() - 8.0).abs() < 1e-6);
-        assert!((ev.interval_ms.unwrap() - 88.0).abs() < 1e-6);
+        assert!((ev.interval_ms - 88.0).abs() < 1e-6);
+        // Reported once
+        assert_eq!(click(&mut d, 500.0, 80.0, MouseButton::Left), 0);
+        assert!(describe(ev).starts_with("Left - 8.0 ms after release"));
     }
 
     #[test]
     fn test_two_presses_close_together_are_detected() {
-        let mut d = BounceDetector::new(&Config::default());
-        press(&mut d, 0.0, MouseButton::Left);
+        let mut d = detector();
         // Release lost or merged; second press 20 ms after the first.
-        assert!(press(&mut d, 20.0, MouseButton::Left));
+        d.feed(0.0, &MouseEvent::ButtonPress(MouseButton::Left));
+        assert_eq!(click(&mut d, 20.0, 80.0, MouseButton::Left), 1);
     }
 
     #[test]
     fn test_fast_human_double_click_is_not_flagged() {
         // A quick deliberate double-click: 60 ms hold, 60 ms gap.
-        let mut d = BounceDetector::new(&Config::default());
-        press(&mut d, 0.0, MouseButton::Left);
-        release(&mut d, 60.0, MouseButton::Left);
-        assert!(!press(&mut d, 120.0, MouseButton::Left));
-        release(&mut d, 175.0, MouseButton::Left);
+        let mut d = detector();
+        click(&mut d, 0.0, 60.0, MouseButton::Left);
+        click(&mut d, 120.0, 55.0, MouseButton::Left);
         // Very fast clicking: 40 ms hold, 35 ms gap.
-        assert!(!press(&mut d, 210.0, MouseButton::Left));
-        release(&mut d, 250.0, MouseButton::Left);
-        assert!(!press(&mut d, 285.0, MouseButton::Left));
-        assert!(d.events.is_empty());
+        click(&mut d, 210.0, 40.0, MouseButton::Left);
+        click(&mut d, 285.0, 40.0, MouseButton::Left);
+        assert!(d.bounces().is_empty());
     }
 
     #[test]
@@ -411,70 +324,81 @@ mod tests {
         // The release is restored with the time of the drop, and the next
         // real press comes 10 ms after that: the real release was earlier,
         // so this is no bounce
-        let mut d = BounceDetector::new(&Config::default());
-        press(&mut d, 0.0, MouseButton::Left);
+        let mut d = detector();
+        d.feed(0.0, &MouseEvent::ButtonPress(MouseButton::Left));
         d.input_gap();
-        release(&mut d, 140.0, MouseButton::Left);
-        assert!(!press(&mut d, 150.0, MouseButton::Left));
+        d.feed(0.14, &MouseEvent::ButtonRelease(MouseButton::Left));
+        assert_eq!(click(&mut d, 150.0, 80.0, MouseButton::Left), 0);
         // ...but a bounce after the gap is still caught
-        release(&mut d, 230.0, MouseButton::Left);
-        assert!(press(&mut d, 238.0, MouseButton::Left));
-        assert_eq!(d.events.len(), 1);
+        assert_eq!(click(&mut d, 238.0, 4.0, MouseButton::Left), 1);
     }
 
     #[test]
     fn test_different_buttons_are_not_compared() {
-        let mut d = BounceDetector::new(&Config::default());
-        press(&mut d, 0.0, MouseButton::Left);
-        release(&mut d, 5.0, MouseButton::Left);
-        assert!(!press(&mut d, 10.0, MouseButton::Right));
-        assert!(d.events.is_empty());
-    }
-
-    #[test]
-    fn test_normal_session_verdict_is_healthy() {
-        let mut d = BounceDetector::new(&Config::default());
-        let mut t = 0.0;
-        for i in 0..25 {
-            // Irregular human pace: 250-450 ms between clicks, 70-130 ms holds.
-            let hold = 70.0 + (i * 37 % 60) as f64;
-            press(&mut d, t, MouseButton::Left);
-            release(&mut d, t + hold, MouseButton::Left);
-            t += 250.0 + (i * 53 % 200) as f64;
-        }
-        assert!(d.events.is_empty());
-        let (outcome, _) = verdict(d.events.len(), d.presses, min_clicks());
-        assert_eq!(outcome, TestOutcome::NoIssues);
-    }
-
-    #[test]
-    fn test_presses_are_counted_per_button() {
-        let mut d = BounceDetector::new(&Config::default());
-        for i in 0..6 {
-            press(&mut d, 400.0 * i as f64, MouseButton::Left);
-            release(&mut d, 400.0 * i as f64 + 90.0, MouseButton::Left);
-        }
-        press(&mut d, 5000.0, MouseButton::Right);
+        let mut d = detector();
+        click(&mut d, 0.0, 5.0, MouseButton::Left);
+        click(&mut d, 10.0, 80.0, MouseButton::Right);
+        // Two buttons past the fifth are two buttons
+        click(&mut d, 500.0, 5.0, MouseButton::Other(6));
+        click(&mut d, 510.0, 80.0, MouseButton::Other(7));
+        assert!(d.bounces().is_empty());
         assert_eq!(
-            d.presses_by_button(),
-            vec![("Left".to_string(), 6), ("Right".to_string(), 1)]
+            by_button(d.log.clicks_by_button()),
+            "left 1, right 1, forward 1, back 1"
         );
     }
 
     #[test]
-    fn test_verdict_levels() {
-        assert_eq!(verdict(3, 40, 5).0, TestOutcome::IssueFound);
-        assert_eq!(verdict(1, 40, 5).0, TestOutcome::PossibleIssue);
-        assert_eq!(verdict(2, 40, 5).0, TestOutcome::PossibleIssue);
-        assert_eq!(verdict(0, 40, 5).0, TestOutcome::NoIssues);
-        assert_eq!(verdict(0, 2, 5).0, TestOutcome::Inconclusive);
+    fn test_normal_session_verdict_is_healthy() {
+        let mut d = detector();
+        let mut t = 0.0;
+        for i in 0..25 {
+            // Irregular human pace: 250-450 ms between clicks, 70-130 ms holds.
+            click(&mut d, t, 70.0 + (i * 37 % 60) as f64, MouseButton::Left);
+            t += 250.0 + (i * 53 % 200) as f64;
+        }
+        let (outcome, lines) = verdict(&d.log, min_clicks());
+        assert_eq!(outcome, TestOutcome::NoIssues);
+        assert!(lines[0].contains("left 25"), "{:?}", lines);
+        assert!(lines.iter().any(|l| l.contains("Only left clicks")));
+
+        // A few right clicks are listed, but not passed
+        for i in 0..3 {
+            click(&mut d, t + 400.0 * i as f64, 90.0, MouseButton::Right);
+        }
+        let (outcome, lines) = verdict(&d.log, min_clicks());
+        assert_eq!(outcome, TestOutcome::NoIssues);
+        assert!(!lines[0].contains("right"), "{:?}", lines);
+        assert!(lines
+            .iter()
+            .any(|l| l.contains("Too few clicks to judge: right 3")));
     }
 
     #[test]
-    fn test_thresholds_come_from_auto_diagnostics() {
-        let cfg = Config::default();
-        let d = BounceDetector::new(&cfg);
-        assert_eq!(d.press_threshold_ms, cfg.bounce_threshold_ms);
-        assert_eq!(d.release_gap_ms, cfg.bounce_gap_ms);
+    fn test_verdict_levels() {
+        // `n` clicks of the right button, of which `bounces` are split
+        let run = |n: usize, bounces: usize| {
+            let mut d = detector();
+            for i in 0..n {
+                let t = 400.0 * i as f64;
+                click(&mut d, t, 90.0, MouseButton::Right);
+                if i < bounces {
+                    click(&mut d, t + 97.0, 4.0, MouseButton::Right);
+                }
+            }
+            verdict(&d.log, 10)
+        };
+        let (outcome, lines) = run(40, 3);
+        assert_eq!(outcome, TestOutcome::IssueFound);
+        assert!(
+            lines[0].contains("right 3 (8% of 40 clicks)"),
+            "{}",
+            lines[0]
+        );
+        assert_eq!(run(40, 1).0, TestOutcome::PossibleIssue);
+        assert_eq!(run(40, 2).0, TestOutcome::PossibleIssue);
+        assert_eq!(run(40, 0).0, TestOutcome::NoIssues);
+        assert_eq!(run(2, 0).0, TestOutcome::Inconclusive);
+        assert_eq!(run(0, 0).0, TestOutcome::Inconclusive);
     }
 }

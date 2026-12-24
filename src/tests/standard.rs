@@ -1,11 +1,9 @@
 //! Industry Standard Tests
 //! Runs all standard mouse testing protocols one after another.
 //!
-//! The summary only reports what each test actually found. Tests that return
-//! a [`TestOutcome`] are summarised with it; the others are listed as "ran"
-//! with their result shown above, unless they say no mouse was measured. A
-//! test that was skipped, stopped or had no mouse is never counted as
-//! completed.
+//! The summary only reports what each test actually found: every test returns
+//! a [`TestOutcome`]. A test that was skipped, stopped or had no mouse is
+//! never counted as completed.
 
 use std::io::{self, Write};
 
@@ -19,12 +17,18 @@ use crate::input_windows as input;
 pub enum TestOutcome {
     /// The user quit at the test's start prompt, so nothing was measured.
     NotRun,
-    /// No mouse was selected, so nothing was measured.
+    /// No mouse was selected, or another program has taken it, so nothing
+    /// was measured.
     NoDevice,
-    /// The test ran but collected too little data for a verdict.
+    /// The test ran but gives no verdict, for whatever reason: too little
+    /// data, samples that disagree, a DPI that is not known or a mouse that
+    /// disconnected. The test's own text says which and what to do.
     Inconclusive,
     /// A measurement with no pass/fail meaning (e.g. reaction time).
     Measured,
+    /// A measured report rate (Hz), which has no pass/fail meaning either:
+    /// only the user knows what rate the mouse is sold with.
+    MeasuredRate(u32),
     /// Enough data was collected and nothing wrong was found.
     NoIssues,
     /// Something was seen once; a re-test decides whether it is real.
@@ -38,58 +42,50 @@ pub enum TestOutcome {
 pub enum TestStatus {
     /// Skipped by the user, or the suite was stopped before it.
     NotRun,
-    /// Ran, but the test does not report a verdict to the suite.
-    Ran,
     /// Ran and reported this outcome.
     Finished(TestOutcome),
 }
 
 impl TestStatus {
-    fn label(self) -> &'static str {
+    fn label(self) -> String {
         match self {
             TestStatus::NotRun => "- Not run",
-            TestStatus::Ran => "Ran - see its result above",
             TestStatus::Finished(outcome) => match outcome {
                 TestOutcome::NotRun => "- Not run",
-                TestOutcome::NoDevice => "✗ Not run (no mouse selected)",
-                TestOutcome::Inconclusive => "? Inconclusive (not enough data)",
+                TestOutcome::NoDevice => "✗ Not run (no mouse to test)",
+                TestOutcome::Inconclusive => "? Inconclusive (no verdict)",
                 TestOutcome::Measured => "Measured (no pass/fail)",
+                TestOutcome::MeasuredRate(hz) => {
+                    return format!("Measured {} Hz (compare with the mouse's setting)", hz)
+                }
                 TestOutcome::NoIssues => "✓ No problem found",
                 TestOutcome::PossibleIssue => "⚠ Possible problem - re-test",
                 TestOutcome::IssueFound => "⚠ Problem found - see above",
             },
         }
+        .to_string()
     }
 }
 
-/// How a test is started from the suite.
-#[derive(Clone, Copy)]
-enum Runner {
-    /// The test reports what it found.
-    Reports(fn() -> TestOutcome),
-    /// The test only prints its result, and says whether a mouse was
-    /// measured at all.
-    Plain(fn() -> bool),
-}
+/// A test and how to start it.
+type SuiteTest = (&'static str, fn() -> TestOutcome);
 
-const SUITE: [(&str, Runner); 10] = [
-    ("Polling Rate", Runner::Plain(super::polling::run)),
-    ("Stutter Detection", Runner::Plain(super::stutter::run)),
-    (
-        "Click Reaction Time",
-        Runner::Reports(super::click_response::run),
-    ),
-    (
-        "Click Stickiness",
-        Runner::Reports(super::click_sticky::run),
-    ),
-    ("Lift-Off Jump", Runner::Reports(super::liftoff::run)),
-    ("DPI Accuracy", Runner::Reports(super::dpi::run)),
-    ("Angle Snapping", Runner::Reports(super::angle_snap::run)),
-    ("Acceleration", Runner::Plain(super::acceleration::run)),
-    ("Double-Click", Runner::Reports(super::double_click::run)),
-    ("Jitter", Runner::Plain(super::jitter::run)),
+const SUITE: [SuiteTest; 10] = [
+    ("Polling Rate", super::polling::run),
+    ("Stutter Detection", super::stutter::run),
+    ("Click Reaction Time", super::click_response::run),
+    ("Click Stickiness", super::click_sticky::run),
+    ("Lift-Off Jump", super::liftoff::run),
+    ("DPI Accuracy", super::dpi::run),
+    ("Angle Snapping", super::angle_snap::run),
+    ("Acceleration", super::acceleration::run),
+    ("Double-Click", super::double_click::run),
+    ("Jitter", super::jitter::run),
 ];
+
+/// What the menu offers beside the suite: finishing it is not the whole
+/// check. The numbers are the main menu's.
+const NOT_IN_SUITE: &str = "Not part of this suite: Auto Diagnostics (menu 13), which is also the only test\nhere of the scroll wheel, and the USB Conflict Scanner (menu 3, Linux only).";
 
 /// What the user chose at the prompt before a test.
 enum NextStep {
@@ -107,11 +103,10 @@ pub fn run_all() {
     for (i, (name, _)) in SUITE.iter().enumerate() {
         println!(" {:2}. {}", i + 1, name);
     }
-    println!();
+    println!("\n{}\n", NOT_IN_SUITE);
 
     if !mouse_present() {
-        println!("No mouse device is available, so no test can run.");
-        println!("Check the connection and permissions (see the message above), then try again.");
+        println!("No test can run without one: see the message above, then try again.");
         println!("\nPress Enter to return to menu...");
         let mut input = String::new();
         io::stdin().read_line(&mut input).ok();
@@ -135,7 +130,7 @@ pub fn run_all() {
     let mut statuses = [TestStatus::NotRun; SUITE.len()];
     let mut stopped = false;
 
-    for (i, (name, runner)) in SUITE.iter().enumerate() {
+    for (i, (name, run)) in SUITE.iter().enumerate() {
         // The first test was just confirmed with Enter above.
         if i > 0 {
             match ask_next(i + 1, total, name) {
@@ -151,10 +146,7 @@ pub fn run_all() {
         println!("\n══════════════════════════════════════════════════════════");
         println!("TEST {}/{}: {}", i + 1, total, name);
         println!("══════════════════════════════════════════════════════════");
-        statuses[i] = match runner {
-            Runner::Reports(run) => reported_status(run()),
-            Runner::Plain(run) => plain_status(run()),
-        };
+        statuses[i] = reported_status(run());
     }
 
     println!("\n╔══════════════════════════════════════════════════════════╗");
@@ -172,6 +164,7 @@ pub fn run_all() {
     }
     println!("─────────────────────────────────────────────");
     println!("\n{}", summary(&statuses));
+    println!("{}", NOT_IN_SUITE);
 
     println!("\nPress Enter to return to menu...");
     input.clear();
@@ -216,16 +209,6 @@ pub fn verdict_after_device_lost(
     }
 }
 
-/// Status of a test that only prints its result, from whether it measured
-/// a mouse at all.
-fn plain_status(measured: bool) -> TestStatus {
-    if measured {
-        TestStatus::Ran
-    } else {
-        TestStatus::Finished(TestOutcome::NoDevice)
-    }
-}
-
 /// Whether any mouse device can be opened at all.
 fn mouse_present() -> bool {
     !input::find_mouse_devices().is_empty()
@@ -257,8 +240,12 @@ pub fn summary(statuses: &[TestStatus]) -> String {
     let problems = count(&|s| *s == TestStatus::Finished(TestOutcome::IssueFound));
     let possible = count(&|s| *s == TestStatus::Finished(TestOutcome::PossibleIssue));
     let clean = count(&|s| *s == TestStatus::Finished(TestOutcome::NoIssues));
-    let measured = count(&|s| *s == TestStatus::Finished(TestOutcome::Measured));
-    let ran_unjudged = count(&|s| *s == TestStatus::Ran);
+    let measured = count(&|s| {
+        matches!(
+            s,
+            TestStatus::Finished(TestOutcome::Measured | TestOutcome::MeasuredRate(_))
+        )
+    });
     let inconclusive = count(&|s| *s == TestStatus::Finished(TestOutcome::Inconclusive));
     let not_run = count(&|s| {
         matches!(
@@ -268,7 +255,7 @@ pub fn summary(statuses: &[TestStatus]) -> String {
     });
 
     let mut lines = Vec::new();
-    if problems + possible + clean + measured + ran_unjudged + inconclusive == 0 {
+    if problems + possible + clean + measured + inconclusive == 0 {
         lines.push("No test produced a result.".to_string());
     } else {
         if problems > 0 {
@@ -286,15 +273,15 @@ pub fn summary(statuses: &[TestStatus]) -> String {
                 clean
             ));
         }
-        if ran_unjudged + measured > 0 {
+        if measured > 0 {
             lines.push(format!(
-                "{} test(s) show a measurement or result above without a verdict here.",
-                ran_unjudged + measured
+                "{} test(s) show a measurement above that has no pass or fail.",
+                measured
             ));
         }
         if inconclusive > 0 {
             lines.push(format!(
-                "{} test(s) were inconclusive (too little data).",
+                "{} test(s) were inconclusive; run them again on their own to see why and what to do.",
                 inconclusive
             ));
         }
@@ -324,11 +311,13 @@ mod tests {
     }
 
     #[test]
-    fn test_plain_test_without_a_mouse_did_not_run() {
-        // Device selection cancelled in the polling, stutter, acceleration
-        // or jitter test
-        let statuses = [plain_status(false), plain_status(true)];
-        assert_eq!(statuses[0], TestStatus::Finished(TestOutcome::NoDevice));
+    fn test_without_a_mouse_did_not_run() {
+        // Device selection cancelled
+        let statuses = [
+            reported_status(TestOutcome::NoDevice),
+            reported_status(TestOutcome::MeasuredRate(998)),
+        ];
+        assert!(statuses[1].label().contains("998 Hz"));
         let s = summary(&statuses);
         assert!(s.contains("1 test(s) did not run"), "{}", s);
         assert!(s.contains("1 test(s) show a measurement"), "{}", s);
@@ -339,7 +328,7 @@ mod tests {
         let statuses = [
             TestStatus::Finished(TestOutcome::NoIssues),
             TestStatus::Finished(TestOutcome::IssueFound),
-            TestStatus::Ran,
+            TestStatus::Finished(TestOutcome::Measured),
         ];
         let s = summary(&statuses);
         assert!(s.contains("Problems found in 1 test(s)"), "{}", s);
@@ -386,6 +375,7 @@ mod tests {
             TestOutcome::IssueFound,
             TestOutcome::PossibleIssue,
             TestOutcome::Measured,
+            TestOutcome::MeasuredRate(125),
             TestOutcome::Inconclusive,
         ] {
             assert_eq!(after_device_lost(kept), kept);
@@ -412,6 +402,31 @@ mod tests {
         assert!(TestStatus::Finished(TestOutcome::NoDevice)
             .label()
             .contains("no mouse"));
-        assert!(!TestStatus::Ran.label().contains('✓'));
+        assert!(!TestStatus::Finished(TestOutcome::Measured)
+            .label()
+            .contains('✓'));
+    }
+
+    #[test]
+    fn test_inconclusive_does_not_name_a_reason_it_does_not_know() {
+        // Polling and Stutter redraw the screen: a verdict's text may be
+        // gone from it by the end
+        let status = TestStatus::Finished(TestOutcome::Inconclusive);
+        for text in [status.label(), summary(&[status])] {
+            assert!(text.to_lowercase().contains("inconclusive"), "{}", text);
+            for wrong in ["data", "above"] {
+                assert!(!text.contains(wrong), "{}", text);
+            }
+        }
+        assert!(summary(&[status]).contains("run them again on their own"));
+    }
+
+    #[test]
+    fn test_what_the_suite_leaves_out_is_named() {
+        let names: Vec<&str> = SUITE.iter().map(|(name, _)| *name).collect();
+        for left_out in ["Auto Diagnostics", "scroll wheel", "USB Conflict Scanner"] {
+            assert!(NOT_IN_SUITE.contains(left_out));
+            assert!(!names.contains(&left_out));
+        }
     }
 }

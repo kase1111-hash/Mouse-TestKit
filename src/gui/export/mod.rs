@@ -6,6 +6,7 @@
 
 use chrono::{DateTime, Local};
 use mouse_testkit::analysis::diagnostics::Report as AutoDiagnosticsReport;
+use mouse_testkit::device::DeviceInfo;
 use serde::Serialize;
 
 /// Complete export of all test results.
@@ -27,7 +28,11 @@ pub struct TestResultsExport {
     pub angle_snap: Option<AngleSnapExport>,
     pub scroll: Option<ScrollExport>,
     /// Report from the automated diagnostics run, if one was completed.
-    pub auto_diagnostics: Option<AutoDiagnosticsReport>,
+    pub auto_diagnostics: Option<AutoDiagnosticsExport>,
+    /// When and on which mouse each result above was measured.
+    pub test_runs: Vec<TestRun>,
+    /// Tests that were run but gave no result, and why.
+    pub tests_without_result: Vec<TestWithoutResult>,
     /// Tests (named as in the CSV) whose results come from a run during
     /// which the system dropped some of the mouse's reports, because the
     /// computer did not read them in time. Nothing was timed across them,
@@ -43,6 +48,58 @@ pub struct ExportInfo {
     pub export_time: String,
     pub platform: String,
     pub arch: String,
+    /// Every mouse the results were measured on. Model and connection only:
+    /// people pass exports on, so nothing in them identifies their unit.
+    pub devices: Vec<DeviceInfo>,
+    /// Said when that is more than one.
+    pub note: Option<String>,
+    /// Tests (named as in the CSV) that were not run, or whose results were
+    /// cleared. See also `tests_without_result`.
+    pub tests_not_run: Vec<String>,
+}
+
+/// When and on which mouse a test's results were measured.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct TestRun {
+    /// Named as in the CSV.
+    pub test: String,
+    /// When the (last) run started, local time.
+    pub started: String,
+    /// The mouse of the last run comes last. More than one when a page that
+    /// collects samples (DPI, Jitter) was used with several mice since it was
+    /// cleared, also if all samples of one were set aside.
+    pub devices: Vec<DeviceInfo>,
+}
+
+/// A test whose last run gave nothing to judge.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct TestWithoutResult {
+    #[serde(flatten)]
+    pub run: TestRun,
+    /// What its page says about it, or a few words.
+    pub reason: String,
+}
+
+/// The Auto Diagnostics report with the lines its page shows around it.
+#[derive(Serialize)]
+pub struct AutoDiagnosticsExport {
+    /// The verdict in words. Unlike `verdict` it tells a run without the
+    /// timing checks from a full one.
+    pub verdict_label: String,
+    /// What this check-up does not test.
+    pub not_covered: String,
+    #[serde(flatten)]
+    pub report: AutoDiagnosticsReport,
+}
+
+impl From<AutoDiagnosticsReport> for AutoDiagnosticsExport {
+    fn from(report: AutoDiagnosticsReport) -> Self {
+        Self {
+            verdict_label: report.headline().to_string(),
+            not_covered: report.not_covered_line(),
+            report,
+        }
+    }
 }
 
 impl ExportInfo {
@@ -54,7 +111,26 @@ impl ExportInfo {
             export_time: now.format("%Y-%m-%d %H:%M:%S").to_string(),
             platform: std::env::consts::OS.to_string(),
             arch: std::env::consts::ARCH.to_string(),
+            devices: Vec::new(),
+            note: None,
+            tests_not_run: Vec::new(),
         }
+    }
+
+    /// Name the devices the tests measured.
+    pub fn set_devices(&mut self, devices: Vec<DeviceInfo>) {
+        self.note = (devices.len() > 1).then(|| {
+            let mut note = format!(
+                "The tests measured {} different devices: compare results only where the test names the same one.",
+                devices.len()
+            );
+            let repeated = |(i, device): (usize, &DeviceInfo)| devices[..i].contains(device);
+            if devices.iter().enumerate().any(repeated) {
+                note.push_str(" Devices with the same name are two units of one model, or one that was moved to another port.");
+            }
+            note
+        });
+        self.devices = devices;
     }
 }
 
@@ -69,6 +145,16 @@ pub struct PollingRateExport {
     /// Reports arrived several at a time (Bluetooth connection events): the
     /// rates are deliveries per second.
     pub batched_delivery: bool,
+    /// Reports that really arrived per second of fast movement; the rates
+    /// above are the typical spacing and hide polls that brought nothing.
+    /// Missing when the reports held too few counts to tell.
+    pub delivered_hz: Option<f64>,
+    /// Fewer arrive because the mouse makes its reports on its own, slower
+    /// clock, not because any are lost.
+    pub own_pace: bool,
+    /// The two rates, the lower one first, when the report rate changed
+    /// during the run.
+    pub changed_between_hz: Option<[u32; 2]>,
     pub history: Vec<f64>,
 }
 
@@ -82,6 +168,14 @@ pub struct StutterExport {
     pub freezes: usize,
     /// ... of which this many lost the movement instead of catching up.
     pub freezes_movement_lost: usize,
+    /// Gaps of 0.1-1 s that were a freeze or a hard stop of the hand.
+    pub abrupt_stops: usize,
+    /// All gaps of 0.1-1 s, the hand's own stops included, and the longest.
+    pub gaps: usize,
+    pub longest_gap_ms: f64,
+    /// Percent of the judged time spent waiting for late reports, freezes
+    /// left out.
+    pub lost_time_percent: f64,
     /// Reports arrived several at a time (Bluetooth connection events): the
     /// intervals and rate are per delivery.
     pub batched_delivery: bool,
@@ -94,12 +188,17 @@ pub struct StutterExport {
     pub min_delta_ms: f64,
     pub max_delta_ms: f64,
     pub polling_rate_hz: f64,
+    /// Reports that really arrived per second of fast movement (see
+    /// [`PollingRateExport::delivered_hz`]).
+    pub delivered_hz: Option<f64>,
+    /// As in [`PollingRateExport::changed_between_hz`].
+    pub changed_between_hz: Option<[u32; 2]>,
     pub threshold_multiplier: f64,
     pub stutter_rate_percent: f64,
     pub deltas: Vec<f64>,
 }
 
-/// Click response test results for left and right buttons.
+/// Click response test results for every button clicked.
 #[derive(Serialize)]
 pub struct ClickResponseExport {
     /// Where press and release times came from: "device" (raw input, each
@@ -108,13 +207,27 @@ pub struct ClickResponseExport {
     pub hold_timing: String,
     pub left: ClickButtonExport,
     pub right: ClickButtonExport,
+    /// Any other button that was clicked.
+    pub others: Vec<ClickButtonExport>,
 }
 
 /// Click metrics for a single button (CPS, hold times).
 #[derive(Serialize)]
 pub struct ClickButtonExport {
+    /// "left", "right", "middle", "side", ...
+    pub button: String,
+    /// Clicks, one that arrived as two presses counted once.
     pub click_count: usize,
+    /// The extra presses of those (see the double-click test).
+    pub bounces: usize,
+    /// Clicks in the last second of the run (0 when the run was stopped
+    /// after a pause)...
     pub cps: f64,
+    /// ... the most in any one second...
+    pub best_cps: Option<f64>,
+    /// ... and per second from the first click to the last. `null` with
+    /// fewer than two clicks.
+    pub avg_cps: Option<f64>,
     pub avg_hold_ms: f64,
     pub min_hold_ms: f64,
     pub max_hold_ms: f64,
@@ -128,17 +241,24 @@ pub struct ClickStickyExport {
     pub long_hold_threshold_ms: f64,
     pub left: StickyButtonExport,
     pub right: StickyButtonExport,
+    /// Any other button that was clicked.
+    pub others: Vec<StickyButtonExport>,
 }
 
 /// Stickiness metrics for a single button.
 #[derive(Serialize)]
 pub struct StickyButtonExport {
+    /// "left", "right", "middle", "side", ...
+    pub button: String,
     pub click_count: usize,
     /// Same as `long_hold_count`, under its older name.
     pub sticky_count: usize,
     /// Clicks held longer than `long_hold_threshold_ms`. Not a count of
     /// faults: one alone is usually the hand; `verdict` says what they mean.
     pub long_hold_count: usize,
+    /// How long (ms) the button had been down when the user clicked Stop,
+    /// if longer than any click: held on purpose, or stuck.
+    pub held_at_stop_ms: Option<f64>,
     /// What the panel concluded for this button.
     pub verdict: String,
     pub avg_hold_ms: f64,
@@ -175,45 +295,95 @@ pub struct LiftOffExport {
     pub slides_ignored: usize,
     /// DPI used to convert counts to mm...
     pub dpi: f64,
-    /// ... and whether it was assumed (not set on the DPI Accuracy page).
+    /// ... and whether it was assumed (the user had not confirmed it).
     pub dpi_assumed: bool,
     pub jump_threshold_mm: f64,
     /// "Cursor jumps on lift", "Possible jumps - DPI not set" (jumps at an
     /// assumed DPI), "One jump - repeat the test", "Possible jumps - repeat
-    /// the test", "Inconclusive - too few lifts" or "No jumps".
+    /// the test", "Inconclusive - too few lifts", "Inconclusive - the cursor
+    /// moved during the lifts" or "No jumps".
     pub verdict: String,
 }
 
 /// Jitter test results (sensor noise when mouse is stationary).
 #[derive(Serialize)]
 pub struct JitterExport {
+    /// The mouse of the last sample. The rating and the numbers up to it are
+    /// from its samples only...
+    pub device: String,
+    /// ... which are this many (`in_rating` in `samples`).
+    pub rated_sample_count: usize,
+    /// Number of `samples`, of whatever mouse.
     pub sample_count: usize,
     pub avg_events: f64,
-    /// Unit of every distance in this export: "counts" (raw sensor counts at
-    /// the mouse's current DPI) or "points" (window-system pointer movement
-    /// after OS acceleration, when raw input was unavailable).
+    /// Unit of every distance here: "counts" (raw sensor counts at the
+    /// mouse's current DPI) or "points" (window-system pointer movement after
+    /// OS acceleration, when raw input was unavailable). Each of `samples`
+    /// names its own.
     pub distance_unit: String,
     /// Average total movement per sample, in `distance_unit` (the `_px`
     /// name is kept for existing readers; it is not pixels).
     pub avg_distance_px: f64,
     /// Largest single report, in `distance_unit` (`_px` as above).
     pub max_jitter_px: f64,
+    /// Furthest the cursor got from where it was in any of them, in
+    /// `distance_unit` (`avg_distance_px` is the length of its path, which
+    /// flicker on the spot inflates)...
+    pub max_reach: f64,
+    /// ... and in mm, when the DPI was known.
+    pub max_reach_mm: Option<f64>,
+    /// DPI of the sample that `rating` is taken from (see
+    /// `JitterSampleExport::dpi`).
+    pub dpi: Option<f64>,
+    /// "Excellent", "Good", "Moderate", "High Jitter", "Slow drift", "Drift"
+    /// (a steady creep one way), "Possible jitter - DPI not set" or
+    /// "Possible drift - DPI not set"; "Not rated (no raw input)" for points;
+    /// "Disturbed" when the DPI, given afterwards, showed every sample to be
+    /// the hand's movement.
     pub rating: String,
+    /// Samples (of any mouse) not used because the mouse was touched or
+    /// bumped, some of its reports were lost, or it dropped out.
+    pub samples_set_aside: usize,
     pub samples: Vec<JitterSampleExport>,
 }
 
 /// Individual jitter sample measurement.
 #[derive(Serialize)]
 pub struct JitterSampleExport {
+    /// The mouse it was taken with. A second unit of a model, or the same
+    /// mouse in another port, is called "... #2".
+    pub device: String,
+    /// Whether the rating counts it: those of the last mouse do, unless the
+    /// DPI, given afterwards, showed it to be the hand's movement.
+    pub in_rating: bool,
+    /// See `JitterExport::distance_unit`.
+    pub distance_unit: String,
+    /// DPI it was rated at: the one given when it was taken, or else the
+    /// first one given afterwards. None when there was none (800 was then
+    /// assumed).
+    pub dpi: Option<f64>,
     pub events: usize,
     pub total_distance: f64,
     pub max_single: f64,
+    /// Furthest the cursor got from where it was.
+    pub reach: f64,
+    /// Net speed of a steady creep one way (`distance_unit` a minute), None
+    /// when there was none.
+    pub drift_per_minute: Option<f64>,
+    /// This sample's rating (see `JitterExport::rating`).
+    pub rating: String,
 }
 
 /// Double-click test results (detecting switch issues).
 #[derive(Serialize)]
 pub struct DoubleClickExport {
+    /// The panel's rating: "Switch Issue", "Possible Issue", "Good", "Switch
+    /// not judged" (no raw input) or "Inconclusive: ...".
+    pub verdict: String,
+    /// Presses of all buttons, accidental ones included.
     pub total_clicks: usize,
+    /// Presses up to 500 ms after the previous one of the same button that
+    /// were not accidental: ordinary quick clicking, not a fault.
     pub double_click_count: u32,
     pub accidental_double_clicks: u32,
     /// False without raw input: frame-timed presses cannot show bounce, so
@@ -224,26 +394,80 @@ pub struct DoubleClickExport {
     pub max_interval_ms: f64,
     pub threshold_ms: f64,
     pub consistency_percent: f64,
+    /// Time between presses of the same button (ms).
     pub intervals: Vec<f64>,
+    /// The result of each button that was clicked.
+    pub buttons: Vec<DoubleClickButtonExport>,
+}
+
+/// Double-click results of one button.
+#[derive(Debug, Clone, Serialize)]
+pub struct DoubleClickButtonExport {
+    /// "left", "right", "middle", "side", ...
+    pub button: String,
+    /// Clicks, one that arrived as two presses counted once.
+    pub clicks: usize,
+    pub accidental_double_clicks: usize,
+    /// Share of the clicks that arrived as two or more presses.
+    pub bounced_clicks_percent: f64,
+    /// Whether there were enough clicks for "none accidental" to mean
+    /// anything.
+    pub enough_clicks: bool,
 }
 
 /// DPI accuracy test results.
 #[derive(Serialize)]
 pub struct DpiExport {
+    /// The mouse of the last sample, which the target, median and verdict
+    /// are about.
+    pub device: String,
+    /// The DPI the last samples were compared with, whatever the setting is
+    /// now...
     pub target_dpi: u32,
+    /// ... and whether the user never said that the mouse is set to it (one
+    /// taken over from a measurement does not say so either).
+    pub target_assumed: bool,
     pub samples: Vec<DpiSampleExport>,
+    /// Mean accuracy score of the samples behind `median_dpi`. The scores
+    /// ignore the direction of the deviation: see
+    /// `median_deviation_percent` for that.
     pub avg_accuracy_percent: f32,
+    /// Median of the samples taken with the last mouse, target DPI and
+    /// distance (the mean of two), how far it is off the target (positive:
+    /// too many counts), and the number of those samples.
+    pub median_dpi: f64,
+    pub median_deviation_percent: f64,
+    pub median_sample_count: usize,
+    /// False when they differ by more than placing the mouse explains.
+    pub samples_agree: bool,
+    /// The panel's rating of the median, in the words of the samples'
+    /// ratings, or "Samples disagree". "Not judged": the target was only
+    /// assumed.
+    pub verdict: String,
 }
 
 /// Individual DPI measurement sample.
 #[derive(Serialize)]
 pub struct DpiSampleExport {
+    /// The mouse it was taken with (see `JitterSampleExport::device`).
+    pub device: String,
+    /// Whether `median_dpi` and the verdict count it.
+    pub in_median: bool,
     pub target_dpi: u32,
+    pub target_assumed: bool,
     pub measured_dpi: f32,
+    /// 100 is exact; 10% too high and 10% too low both read 90.
     pub accuracy_percent: f32,
     /// The panel's rating; "Check setup" means the sample is too far off to
-    /// be the sensor (another DPI stage, a wrong distance, a missed mark).
+    /// be the sensor or fits another common DPI stage better (a wrong stage
+    /// or distance, a missed mark). "Too short to judge" and "Too close to
+    /// call": placing the mouse by hand explains the deviation.
     pub rating: String,
+    pub distance_mm: f64,
+    /// Deviation from the target; positive: too many counts.
+    pub deviation_percent: f64,
+    /// Error from placing the mouse 1 mm off at each mark.
+    pub placement_error_percent: f64,
 }
 
 /// Acceleration detection results.
@@ -259,28 +483,54 @@ pub struct AccelerationExport {
     /// True only when fast passes produced more counts (the verdict is
     /// "acceleration").
     pub has_acceleration: bool,
-    /// False when the slow and fast passes were too similar in speed to judge.
+    /// False when the slow and fast passes were too similar in speed, or
+    /// differed by less than a hand can.
     pub conclusive: bool,
     /// Median counts of fast passes divided by median counts of slow passes.
     pub accel_factor: f64,
     /// Median speed of fast passes divided by median speed of slow passes.
     pub speed_ratio: f64,
+    /// From the number of passes and the speed contrast only; see
+    /// `passes_differ_percent` for how even they were.
     pub confidence_percent: f32,
     pub slow_sample_count: usize,
     pub fast_sample_count: usize,
+    /// Largest difference in counts between two passes of the same speed
+    /// group, in percent of the group's median.
+    pub passes_differ_percent: f64,
+    /// Movements left out: small ones between two passes, and passes that
+    /// went there and back without a pause. A correction at the mark is part
+    /// of its pass.
+    pub left_out_count: usize,
+    /// The largest count a report of this mouse can hold, when its reports
+    /// ran into that limit during the run.
+    pub clipped_at_counts: Option<i32>,
 }
 
 /// Angle snapping detection results (prediction/smoothing enabled).
 #[derive(Serialize)]
 pub struct AngleSnapExport {
     pub has_snapping: bool,
-    /// False when too few near-axis strokes were drawn to judge.
+    /// False when the lines could not show whether snapping is on.
     pub conclusive: bool,
+    /// Share of the near-axis strokes that were straightened onto the axis.
     pub snap_strength_percent: f64,
     pub dominant_angles: Vec<f64>,
     pub stroke_count: usize,
     pub near_axis_stroke_count: usize,
     pub snapped_stroke_count: usize,
+    /// The panel's verdict in words, with the reason when inconclusive.
+    pub verdict: String,
+    /// Strokes tilted little enough for snapping to act on.
+    pub usable_stroke_count: usize,
+    /// Share of their nearly straight stretches without any sideways count;
+    /// 70% or more on nearly every line means snapping.
+    pub flat_stretch_percent: f64,
+    /// Lines that arrived in too few reports to be looked at; not part of
+    /// `stroke_count`.
+    pub too_quick_stroke_count: usize,
+    /// Strokes that were several lines drawn without a pause.
+    pub without_pause_stroke_count: usize,
 }
 
 /// Scroll wheel test results.
@@ -299,8 +549,15 @@ pub struct ScrollExport {
     /// Wheel reports counted as skips: reversed within `skip_window_ms` of
     /// the previous report, faster than a finger turns the wheel back.
     pub skips: usize,
+    /// Reports that came alone, the wrong way, during a turn, slower than a
+    /// skip: a misread notch, or a quick correction by the finger.
+    pub lone_reversals: usize,
+    /// Reports that reversed within `skip_window_ms` as the wheel stopped,
+    /// as a healthy wheel let go between two clicks does; not in `skips`.
+    pub came_back_at_stops: usize,
     /// False without raw input: frame-timed notches cannot show a skip, so
-    /// `skips` and `consistency_percent` were not measured.
+    /// `skips`, `lone_reversals`, `came_back_at_stops` and
+    /// `consistency_percent` were not measured.
     pub skips_measured: bool,
     pub skip_window_ms: f64,
     /// What the panel concluded about the wheel.
@@ -316,7 +573,33 @@ fn csv_escape(value: &str) -> String {
     }
 }
 
+/// A name with a capital, for the start of a CSV section.
+pub fn capitalised(name: &str) -> String {
+    let mut chars = name.chars();
+    chars
+        .next()
+        .map_or(String::new(), |c| c.to_uppercase().chain(chars).collect())
+}
+
 impl TestResultsExport {
+    /// Every test, named as in the CSV, and whether it has results here.
+    pub fn tests(&self) -> [(&'static str, bool); 12] {
+        [
+            ("Auto Diagnostics", self.auto_diagnostics.is_some()),
+            ("Polling Rate", self.polling_rate.is_some()),
+            ("Stutter", self.stutter.is_some()),
+            ("Click Response", self.click_response.is_some()),
+            ("Click Sticky", self.click_sticky.is_some()),
+            ("Lift-Off", self.liftoff.is_some()),
+            ("Scroll", self.scroll.is_some()),
+            ("DPI", self.dpi.is_some()),
+            ("Angle Snap", self.angle_snap.is_some()),
+            ("Acceleration", self.acceleration.is_some()),
+            ("Double-Click", self.double_click.is_some()),
+            ("Jitter", self.jitter.is_some()),
+        ]
+    }
+
     /// An export with no test results.
     #[cfg(test)]
     pub(crate) fn empty_for_test() -> Self {
@@ -334,6 +617,8 @@ impl TestResultsExport {
             angle_snap: None,
             scroll: None,
             auto_diagnostics: None,
+            test_runs: Vec::new(),
+            tests_without_result: Vec::new(),
             reports_lost: Vec::new(),
         }
     }
@@ -365,6 +650,52 @@ impl TestResultsExport {
             "Info,Platform,{}\n",
             csv_escape(&self.export_info.platform)
         ));
+        csv.push_str(&format!(
+            "Info,Architecture,{}\n",
+            csv_escape(&self.export_info.arch)
+        ));
+        for device in &self.export_info.devices {
+            csv.push_str(&format!("Info,Device,{}\n", csv_escape(&device.label())));
+        }
+        if let Some(note) = &self.export_info.note {
+            csv.push_str(&format!("Info,Note,{}\n", csv_escape(note)));
+        }
+        if !self.export_info.tests_not_run.is_empty() {
+            csv.push_str(&format!(
+                "Info,Tests Not Run,{}\n",
+                csv_escape(&self.export_info.tests_not_run.join(", "))
+            ));
+        }
+        if !self.tests_without_result.is_empty() {
+            let names: Vec<&str> = self
+                .tests_without_result
+                .iter()
+                .map(|t| t.run.test.as_str())
+                .collect();
+            csv.push_str(&format!(
+                "Info,Tests Without a Result,{}\n",
+                csv_escape(&names.join(", "))
+            ));
+        }
+        let without_result = self.tests_without_result.iter().map(|t| &t.run);
+        for run in self.test_runs.iter().chain(without_result) {
+            let test = csv_escape(&run.test);
+            csv.push_str(&format!("{},Started,{}\n", test, csv_escape(&run.started)));
+            for device in &run.devices {
+                csv.push_str(&format!(
+                    "{},Device,{}\n",
+                    test,
+                    csv_escape(&device.label())
+                ));
+            }
+        }
+        for test in &self.tests_without_result {
+            csv.push_str(&format!(
+                "{},No Result,{}\n",
+                csv_escape(&test.run.test),
+                csv_escape(&test.reason)
+            ));
+        }
 
         // Polling rate
         if let Some(ref p) = self.polling_rate {
@@ -376,6 +707,18 @@ impl TestResultsExport {
             if p.batched_delivery {
                 csv.push_str("Polling Rate,Delivery,batched (rates are deliveries per second)\n");
             }
+            if let Some(hz) = p.delivered_hz {
+                csv.push_str(&format!("Polling Rate,Delivered Hz,{:.0}\n", hz));
+            }
+            if p.own_pace {
+                csv.push_str("Polling Rate,Report Clock,the mouse's own (slower than its port)\n");
+            }
+            if let Some([slow, fast]) = p.changed_between_hz {
+                csv.push_str(&format!(
+                    "Polling Rate,Changed Between (Hz),{} and {}\n",
+                    slow, fast
+                ));
+            }
         }
 
         // Stutter
@@ -385,6 +728,16 @@ impl TestResultsExport {
             csv.push_str(&format!(
                 "Stutter,Freezes That Lost the Movement,{}\n",
                 s.freezes_movement_lost
+            ));
+            csv.push_str(&format!("Stutter,Abrupt Stops,{}\n", s.abrupt_stops));
+            csv.push_str(&format!("Stutter,Gaps (0.1-1 s),{}\n", s.gaps));
+            csv.push_str(&format!(
+                "Stutter,Longest Gap (ms),{:.0}\n",
+                s.longest_gap_ms
+            ));
+            csv.push_str(&format!(
+                "Stutter,Time Lost To Late Reports (%),{:.2}\n",
+                s.lost_time_percent
             ));
             if s.batched_delivery {
                 csv.push_str("Stutter,Delivery,batched (intervals are per delivery)\n");
@@ -404,6 +757,15 @@ impl TestResultsExport {
                 "Stutter,Polling Rate (Hz),{:.0}\n",
                 s.polling_rate_hz
             ));
+            if let Some(hz) = s.delivered_hz {
+                csv.push_str(&format!("Stutter,Delivered Rate (Hz),{:.0}\n", hz));
+            }
+            if let Some([slow, fast]) = s.changed_between_hz {
+                csv.push_str(&format!(
+                    "Stutter,Rate Changed Between (Hz),{} and {}\n",
+                    slow, fast
+                ));
+            }
             csv.push_str(&format!(
                 "Stutter,Stutter Rate (%),{:.1}\n",
                 s.stutter_rate_percent
@@ -413,42 +775,34 @@ impl TestResultsExport {
         // Click Response
         if let Some(ref c) = self.click_response {
             csv.push_str(&format!("Click Response,Hold Timing,{}\n", c.hold_timing));
-            csv.push_str(&format!(
-                "Click Response (Left),Click Count,{}\n",
-                c.left.click_count
-            ));
-            csv.push_str(&format!("Click Response (Left),CPS,{:.1}\n", c.left.cps));
-            csv.push_str(&format!(
-                "Click Response (Left),Avg Hold (ms),{:.1}\n",
-                c.left.avg_hold_ms
-            ));
-            csv.push_str(&format!(
-                "Click Response (Right),Click Count,{}\n",
-                c.right.click_count
-            ));
-            csv.push_str(&format!("Click Response (Right),CPS,{:.1}\n", c.right.cps));
-            csv.push_str(&format!(
-                "Click Response (Right),Avg Hold (ms),{:.1}\n",
-                c.right.avg_hold_ms
-            ));
+            for b in [&c.left, &c.right].into_iter().chain(&c.others) {
+                let name = format!("Click Response ({})", capitalised(&b.button));
+                csv.push_str(&format!("{},Click Count,{}\n", name, b.click_count));
+                if b.bounces > 0 {
+                    csv.push_str(&format!("{},Accidental Presses,{}\n", name, b.bounces));
+                }
+                for (label, cps) in [
+                    ("Best CPS (any one second)", b.best_cps),
+                    ("Average CPS (first to last click)", b.avg_cps),
+                ] {
+                    if let Some(cps) = cps {
+                        csv.push_str(&format!("{},{},{:.1}\n", name, label, cps));
+                    }
+                }
+                csv.push_str(&format!("{},Avg Hold (ms),{:.1}\n", name, b.avg_hold_ms));
+            }
         }
 
         // Click Sticky
         if let Some(ref c) = self.click_sticky {
-            for (side, b) in [("Left", &c.left), ("Right", &c.right)] {
+            for b in [&c.left, &c.right].into_iter().chain(&c.others) {
+                let name = format!("Click Sticky ({})", capitalised(&b.button));
+                csv.push_str(&format!("{},Click Count,{}\n", name, b.click_count));
                 csv.push_str(&format!(
-                    "Click Sticky ({}),Click Count,{}\n",
-                    side, b.click_count
+                    "{},Long Holds (>{:.0} ms),{}\n",
+                    name, c.long_hold_threshold_ms, b.long_hold_count
                 ));
-                csv.push_str(&format!(
-                    "Click Sticky ({}),Long Holds (>{:.0} ms),{}\n",
-                    side, c.long_hold_threshold_ms, b.long_hold_count
-                ));
-                csv.push_str(&format!(
-                    "Click Sticky ({}),Verdict,{}\n",
-                    side,
-                    csv_escape(&b.verdict)
-                ));
+                csv.push_str(&format!("{},Verdict,{}\n", name, csv_escape(&b.verdict)));
             }
         }
 
@@ -484,7 +838,34 @@ impl TestResultsExport {
 
         // Jitter
         if let Some(ref j) = self.jitter {
+            for (i, sample) in j.samples.iter().enumerate() {
+                let n = i + 1;
+                csv.push_str(&format!(
+                    "Jitter,Sample {} Device,{}\n",
+                    n,
+                    csv_escape(&sample.device)
+                ));
+                csv.push_str(&format!(
+                    "Jitter,Sample {} Furthest From Start ({}),{:.2}\n",
+                    n, sample.distance_unit, sample.reach
+                ));
+                if let Some(dpi) = sample.dpi {
+                    csv.push_str(&format!("Jitter,Sample {} DPI,{:.0}\n", n, dpi));
+                }
+                csv.push_str(&format!(
+                    "Jitter,Sample {} Rating,{}\n",
+                    n,
+                    csv_escape(&sample.rating)
+                ));
+                csv.push_str(&format!(
+                    "Jitter,Sample {} In Rating,{}\n",
+                    n, sample.in_rating
+                ));
+            }
+            // The rows below are about the mouse of the last sample
+            csv.push_str(&format!("Jitter,Rated Device,{}\n", csv_escape(&j.device)));
             csv.push_str(&format!("Jitter,Sample Count,{}\n", j.sample_count));
+            csv.push_str(&format!("Jitter,Rated Samples,{}\n", j.rated_sample_count));
             csv.push_str(&format!("Jitter,Avg Events,{:.1}\n", j.avg_events));
             let unit = csv_escape(&j.distance_unit);
             csv.push_str(&format!(
@@ -495,14 +876,37 @@ impl TestResultsExport {
                 "Jitter,Max Jitter ({}),{:.2}\n",
                 unit, j.max_jitter_px
             ));
+            csv.push_str(&format!(
+                "Jitter,Furthest From Start ({}),{:.2}\n",
+                unit, j.max_reach
+            ));
+            if let Some(mm) = j.max_reach_mm {
+                csv.push_str(&format!("Jitter,Furthest From Start (mm),{:.3}\n", mm));
+            }
+            let rated = j.samples.iter().filter(|s| s.in_rating);
+            let drift = rated.filter_map(|s| s.drift_per_minute);
+            if let Some(fastest) = drift.reduce(f64::max) {
+                csv.push_str(&format!(
+                    "Jitter,Fastest Drift ({} per minute),{:.0}\n",
+                    unit, fastest
+                ));
+            }
+            csv.push_str(&format!(
+                "Jitter,Samples Set Aside,{}\n",
+                j.samples_set_aside
+            ));
             csv.push_str(&format!("Jitter,Rating,{}\n", csv_escape(&j.rating)));
         }
 
         // Double-click
         if let Some(ref d) = self.double_click {
+            csv.push_str(&format!(
+                "Double-Click,Verdict,{}\n",
+                csv_escape(&d.verdict)
+            ));
             csv.push_str(&format!("Double-Click,Total Clicks,{}\n", d.total_clicks));
             csv.push_str(&format!(
-                "Double-Click,Double-Clicks,{}\n",
+                "Double-Click,Intervals up to 500 ms (normal quick clicking),{}\n",
                 d.double_click_count
             ));
             if d.bounce_measured {
@@ -512,6 +916,16 @@ impl TestResultsExport {
                 ));
             } else {
                 csv.push_str("Double-Click,Accidental,not measured (no raw input)\n");
+            }
+            for b in &d.buttons {
+                let name = format!("Double-Click ({})", capitalised(&b.button));
+                csv.push_str(&format!("{},Clicks,{}\n", name, b.clicks));
+                if d.bounce_measured {
+                    csv.push_str(&format!(
+                        "{},Accidental,{}\n",
+                        name, b.accidental_double_clicks
+                    ));
+                }
             }
             csv.push_str(&format!(
                 "Double-Click,Avg Interval (ms),{:.1}\n",
@@ -525,12 +939,24 @@ impl TestResultsExport {
 
         // DPI
         if let Some(ref d) = self.dpi {
+            csv.push_str(&format!("DPI,Judged Device,{}\n", csv_escape(&d.device)));
             csv.push_str(&format!("DPI,Target DPI,{}\n", d.target_dpi));
+            csv.push_str(&format!("DPI,Target Assumed,{}\n", d.target_assumed));
             csv.push_str(&format!(
                 "DPI,Avg Accuracy (%),{:.1}\n",
                 d.avg_accuracy_percent
             ));
             for (i, sample) in d.samples.iter().enumerate() {
+                csv.push_str(&format!(
+                    "DPI,Sample {} Device,{}\n",
+                    i + 1,
+                    csv_escape(&sample.device)
+                ));
+                csv.push_str(&format!(
+                    "DPI,Sample {} Target DPI,{}\n",
+                    i + 1,
+                    sample.target_dpi
+                ));
                 csv.push_str(&format!(
                     "DPI,Sample {} Measured,{:.0}\n",
                     i + 1,
@@ -546,7 +972,38 @@ impl TestResultsExport {
                     i + 1,
                     csv_escape(&sample.rating)
                 ));
+                csv.push_str(&format!(
+                    "DPI,Sample {} Distance (mm),{:.1}\n",
+                    i + 1,
+                    sample.distance_mm
+                ));
+                csv.push_str(&format!(
+                    "DPI,Sample {} Deviation (%),{:.1}\n",
+                    i + 1,
+                    sample.deviation_percent
+                ));
+                csv.push_str(&format!(
+                    "DPI,Sample {} Placement Error (%),{:.1}\n",
+                    i + 1,
+                    sample.placement_error_percent
+                ));
+                csv.push_str(&format!(
+                    "DPI,Sample {} In Median,{}\n",
+                    i + 1,
+                    sample.in_median
+                ));
             }
+            csv.push_str(&format!("DPI,Median DPI,{:.0}\n", d.median_dpi));
+            csv.push_str(&format!(
+                "DPI,Median Deviation (%),{:.1}\n",
+                d.median_deviation_percent
+            ));
+            csv.push_str(&format!(
+                "DPI,Samples in Median,{}\n",
+                d.median_sample_count
+            ));
+            csv.push_str(&format!("DPI,Samples Agree,{}\n", d.samples_agree));
+            csv.push_str(&format!("DPI,Verdict,{}\n", csv_escape(&d.verdict)));
         }
 
         // Acceleration
@@ -561,6 +1018,16 @@ impl TestResultsExport {
                 "Acceleration,Confidence (%),{:.0}\n",
                 a.confidence_percent
             ));
+            csv.push_str(&format!(
+                "Acceleration,Passes Differ (%),{:.1}\n",
+                a.passes_differ_percent
+            ));
+            csv.push_str(&format!("Acceleration,Left Out,{}\n", a.left_out_count));
+            if let Some(limit) = a.clipped_at_counts {
+                csv.push_str(&format!(
+                    "Acceleration,Reports Clipped At (counts),{limit}\n"
+                ));
+            }
         }
 
         // Angle Snap
@@ -572,6 +1039,23 @@ impl TestResultsExport {
                 a.snap_strength_percent
             ));
             csv.push_str(&format!("Angle Snap,Strokes,{}\n", a.stroke_count));
+            csv.push_str(&format!("Angle Snap,Verdict,{}\n", csv_escape(&a.verdict)));
+            csv.push_str(&format!(
+                "Angle Snap,Usable Strokes,{}\n",
+                a.usable_stroke_count
+            ));
+            csv.push_str(&format!(
+                "Angle Snap,Too Quick Strokes,{}\n",
+                a.too_quick_stroke_count
+            ));
+            csv.push_str(&format!(
+                "Angle Snap,Strokes Without A Pause,{}\n",
+                a.without_pause_stroke_count
+            ));
+            csv.push_str(&format!(
+                "Angle Snap,Flat Stretches (%),{:.1}\n",
+                a.flat_stretch_percent
+            ));
         }
 
         // Scroll
@@ -590,6 +1074,14 @@ impl TestResultsExport {
                     s.skip_window_ms, s.skips
                 ));
                 csv.push_str(&format!(
+                    "Scroll,Lone Wrong-Way Notches,{}\n",
+                    s.lone_reversals
+                ));
+                csv.push_str(&format!(
+                    "Scroll,Came Back as the Wheel Stopped,{}\n",
+                    s.came_back_at_stops
+                ));
+                csv.push_str(&format!(
                     "Scroll,Reports Not Skipped (%),{}\n",
                     s.consistency_percent
                 ));
@@ -600,11 +1092,25 @@ impl TestResultsExport {
         }
 
         // Auto diagnostics
-        if let Some(ref r) = self.auto_diagnostics {
+        if let Some(ref auto) = self.auto_diagnostics {
+            let r = &auto.report;
             csv.push_str(&format!(
                 "Auto Diagnostics,Verdict,{}\n",
-                csv_escape(r.verdict.label())
+                csv_escape(&auto.verdict_label)
             ));
+            csv.push_str(&format!(
+                "Auto Diagnostics,Steps,{}\n",
+                csv_escape(&r.steps_line())
+            ));
+            for line in r.left_out_line().into_iter().chain(r.undecided_lines()) {
+                // "Not decided: Button clicks - ..."
+                let (metric, value) = line.split_once(": ").unwrap_or(("Note", &line));
+                csv.push_str(&format!(
+                    "Auto Diagnostics,{},{}\n",
+                    metric,
+                    csv_escape(value)
+                ));
+            }
             csv.push_str(&format!("Auto Diagnostics,Aborted,{}\n", r.aborted));
             csv.push_str(&format!(
                 "Auto Diagnostics,Duration (s),{:.1}\n",
@@ -613,12 +1119,32 @@ impl TestResultsExport {
             if let Some(hz) = r.metrics.polling_hz {
                 csv.push_str(&format!("Auto Diagnostics,Polling Rate (Hz),{}\n", hz));
             }
+            if let Some(hz) = r.metrics.delivered_hz {
+                csv.push_str(&format!("Auto Diagnostics,Delivered Rate (Hz),{}\n", hz));
+            }
+            if let (Some(slow), Some(fast)) = (r.metrics.rate_slow_hz, r.metrics.rate_fast_hz) {
+                csv.push_str(&format!(
+                    "Auto Diagnostics,Rate Changed Between (Hz),{} and {}\n",
+                    slow, fast
+                ));
+            }
             // A check that was not run or had too little data says so: a 0
             // would read as a measured pass.
             let or_not_tested = |v: Option<String>| v.unwrap_or_else(|| "not tested".to_string());
             csv.push_str(&format!(
                 "Auto Diagnostics,Stutter Rate (%),{}\n",
                 or_not_tested(r.stutter_rate_percent().map(|v| format!("{:.2}", v)))
+            ));
+            csv.push_str(&format!(
+                "Auto Diagnostics,Movement Freezes,{}\n",
+                or_not_tested(r.movement_freezes().map(|v| v.to_string()))
+            ));
+            csv.push_str(&format!(
+                "Auto Diagnostics,Movement Gaps (0.1-1 s),{}\n",
+                or_not_tested(
+                    r.movement_freezes()
+                        .map(|_| r.metrics.movement_gaps.to_string())
+                )
             ));
             csv.push_str(&format!(
                 "Auto Diagnostics,Rest Movement ({}),{:.1}\n",
@@ -632,6 +1158,10 @@ impl TestResultsExport {
             csv.push_str(&format!(
                 "Auto Diagnostics,Scroll Reversals,{}\n",
                 or_not_tested(r.scroll_reversals().map(|v| v.to_string()))
+            ));
+            csv.push_str(&format!(
+                "Auto Diagnostics,Lone Wrong-Way Notches,{}\n",
+                or_not_tested(r.scroll_lone_reversals().map(|v| v.to_string()))
             ));
             let split = r.lift_jump_split();
             csv.push_str(&format!(
@@ -649,6 +1179,10 @@ impl TestResultsExport {
                     csv_escape(&f.detail)
                 ));
             }
+            csv.push_str(&format!(
+                "Auto Diagnostics,Not covered,{}\n",
+                csv_escape(auto.not_covered.trim_start_matches("Not covered: "))
+            ));
         }
 
         // Runs that lost some of the mouse's reports
@@ -707,39 +1241,19 @@ mod tests {
 
     #[test]
     fn test_csv_includes_auto_diagnostics_findings_escaped() {
-        use mouse_testkit::analysis::diagnostics::{
-            Finding, Metrics, Phase, Report, Severity, Verdict,
-        };
-        let export = TestResultsExport {
-            export_info: ExportInfo::new(),
-            polling_rate: None,
-            stutter: None,
-            click_response: None,
-            click_sticky: None,
-            liftoff: None,
-            jitter: None,
-            double_click: None,
-            dpi: None,
-            acceleration: None,
-            angle_snap: None,
-            scroll: None,
-            auto_diagnostics: Some(Report {
-                verdict: Verdict::Attention,
-                findings: vec![Finding {
-                    severity: Severity::Warning,
-                    phase: Phase::Clicks,
-                    title: "Possible switch bounce".to_string(),
-                    detail: "1 press came within 25 ms, re-run".to_string(),
-                }],
-                metrics: Metrics::default(),
-                phases_completed: vec![Phase::Rest],
-                untested: vec![],
-                aborted: false,
-                timing_reliable: true,
-                duration_secs: 42.0,
-            }),
-            reports_lost: Vec::new(),
-        };
+        use mouse_testkit::analysis::diagnostics::{Finding, Phase, Severity, Verdict};
+        // Stopped after the rest step
+        let mut report = auto_report(true, 7.5, true);
+        report.verdict = Verdict::Attention;
+        report.findings = vec![Finding {
+            severity: Severity::Warning,
+            phase: Phase::Clicks,
+            title: "Possible switch bounce".to_string(),
+            detail: "1 press came within 25 ms, re-run".to_string(),
+            undecided: false,
+        }];
+        let mut export = empty_export();
+        export.auto_diagnostics = Some(report.into());
         let csv = export.to_csv();
         assert!(csv.contains("Auto Diagnostics,Verdict,Needs attention\n"));
         // Only the rest step ran: the other checks are not reported as 0
@@ -757,6 +1271,89 @@ mod tests {
             .contains("\"verdict\": \"Attention\""));
     }
 
+    /// A run in which nothing arrives, after `secs`, stopped then if `abort`.
+    fn auto_report(timing_reliable: bool, secs: f64, abort: bool) -> AutoDiagnosticsReport {
+        use mouse_testkit::analysis::diagnostics::{AutoTest, Config};
+        let mut engine = AutoTest::new(Config {
+            timing_reliable,
+            ..Config::default()
+        });
+        engine.start(0.0);
+        for tick in 0..=(secs * 10.0) as u32 {
+            engine.tick(f64::from(tick) / 10.0);
+        }
+        if abort {
+            engine.abort();
+        }
+        engine.report().expect("a finished run").clone()
+    }
+
+    #[test]
+    fn test_auto_diagnostics_export_carries_the_page_lines() {
+        use mouse_testkit::analysis::diagnostics::Verdict;
+        let mut export = empty_export();
+        export.auto_diagnostics = Some(auto_report(true, 120.0, false).into());
+        let csv = export.to_csv();
+        for row in [
+            "Auto Diagnostics,Verdict,Inconclusive\n",
+            "Auto Diagnostics,Steps,0 of 5 steps gave a result in ",
+            "Auto Diagnostics,Not decided,\"every step - nothing was received",
+            "Auto Diagnostics,Not covered,\"DPI accuracy, ",
+        ] {
+            assert!(csv.contains(row), "{row} in {csv}");
+        }
+
+        // Without the timing checks "Healthy" would claim too much: the
+        // label says so, the value older readers look for stays
+        let mut report = auto_report(false, 7.5, true);
+        report.verdict = Verdict::Healthy;
+        export.auto_diagnostics = Some(report.into());
+        assert!(export
+            .to_csv()
+            .contains("Auto Diagnostics,Verdict,No fault found (limited check)\n"));
+        let json = export.to_json().unwrap();
+        assert!(json.contains("\"verdict\": \"Healthy\""));
+        assert!(json.contains("\"verdict_label\": \"No fault found (limited check)\""));
+        assert!(json.contains("\"not_covered\": \"Not covered: DPI accuracy"));
+    }
+
+    #[test]
+    fn test_exports_name_the_devices_and_what_was_not_run() {
+        use mouse_testkit::device::Connection;
+        let mouse = |name, id| DeviceInfo::from_evdev(name, Connection::Usb, 0x046d, id);
+        let (a, b) = (mouse("G305", 0xc53f), mouse("Mouse, large", 0xc077));
+        let mut export = empty_export();
+        export.export_info.set_devices(vec![a.clone()]);
+        assert_eq!(export.export_info.note, None);
+        export.export_info.set_devices(vec![a.clone(), b.clone()]);
+        export.export_info.tests_not_run = vec!["Jitter".to_string(), "DPI".to_string()];
+        export.test_runs.push(TestRun {
+            test: "Stutter".to_string(),
+            started: "2026-01-02 03:04:05".to_string(),
+            devices: vec![b.clone()],
+        });
+        let csv = export.to_csv();
+        for row in [
+            "Info,Architecture,",
+            "Info,Device,\"G305 (046D:C53F, USB)\"\n",
+            "Info,Note,The tests measured 2 different devices",
+            "Info,Tests Not Run,\"Jitter, DPI\"\n",
+            "Stutter,Started,2026-01-02 03:04:05\n",
+            "Stutter,Device,\"Mouse, large (046D:C077, USB)\"\n",
+        ] {
+            assert!(csv.contains(row), "{row} in {csv}");
+        }
+        let json = export.to_json().unwrap();
+        assert!(json.contains("\"vid_pid\": \"046D:C53F\""), "{json}");
+        assert!(json.contains("\"tests_not_run\""));
+
+        // Two units of one model cannot be told apart by name: said
+        let same = "Devices with the same name";
+        assert!(!export.export_info.note.as_ref().unwrap().contains(same));
+        export.export_info.set_devices(vec![a.clone(), b, a]);
+        assert!(export.export_info.note.as_ref().unwrap().contains(same));
+    }
+
     fn empty_export() -> TestResultsExport {
         TestResultsExport::empty_for_test()
     }
@@ -765,19 +1362,36 @@ mod tests {
     fn test_csv_keeps_dpi_and_stutter_qualifiers() {
         let mut export = empty_export();
         export.dpi = Some(DpiExport {
+            device: "Mouse".to_string(),
             target_dpi: 800,
+            target_assumed: false,
             samples: vec![DpiSampleExport {
+                device: "Mouse".to_string(),
+                in_median: true,
                 target_dpi: 800,
+                target_assumed: false,
                 measured_dpi: 1600.0,
                 accuracy_percent: 0.0,
                 rating: "Check setup".to_string(),
+                distance_mm: 100.0,
+                deviation_percent: 100.0,
+                placement_error_percent: 2.0,
             }],
             avg_accuracy_percent: 0.0,
+            median_dpi: 1600.0,
+            median_deviation_percent: 100.0,
+            median_sample_count: 1,
+            samples_agree: true,
+            verdict: "Check setup".to_string(),
         });
         export.stutter = Some(StutterExport {
             rating: "Inconclusive".to_string(),
             freezes: 0,
             freezes_movement_lost: 0,
+            abrupt_stops: 0,
+            gaps: 0,
+            longest_gap_ms: 0.0,
+            lost_time_percent: 0.1,
             batched_delivery: false,
             clipped_at_counts: None,
             total_stutter_count: 3,
@@ -786,24 +1400,45 @@ mod tests {
             min_delta_ms: 1.0,
             max_delta_ms: 8.0,
             polling_rate_hz: 1000.0,
+            delivered_hz: Some(998.0),
+            changed_between_hz: None,
             threshold_multiplier: 2.0,
             stutter_rate_percent: 0.2,
             deltas: Vec::new(),
         });
         let csv = export.to_csv();
         assert!(csv.contains("DPI,Sample 1 Rating,Check setup\n"), "{}", csv);
+        assert!(csv.contains("DPI,Target Assumed,false\n"), "{}", csv);
+        assert!(csv.contains("DPI,Sample 1 Target DPI,800\n"), "{}", csv);
         assert!(csv.contains("Stutter,Rating,Inconclusive\n"), "{}", csv);
     }
 
     fn jitter(unit: &str) -> JitterExport {
         JitterExport {
+            device: "Mouse".to_string(),
+            rated_sample_count: 2,
             sample_count: 2,
             avg_events: 1.5,
             distance_unit: unit.to_string(),
             avg_distance_px: 2.0,
             max_jitter_px: 1.41,
+            max_reach: 2.0,
+            max_reach_mm: Some(0.0635),
+            dpi: Some(800.0),
             rating: "Good".to_string(),
-            samples: Vec::new(),
+            samples_set_aside: 1,
+            samples: vec![JitterSampleExport {
+                device: "Mouse".to_string(),
+                in_rating: true,
+                distance_unit: unit.to_string(),
+                dpi: Some(800.0),
+                events: 3,
+                total_distance: 4.0,
+                max_single: 1.41,
+                reach: 2.0,
+                drift_per_minute: Some(36.0),
+                rating: "Slow drift".to_string(),
+            }],
         }
     }
 
@@ -814,6 +1449,11 @@ mod tests {
         let csv = export.to_csv();
         assert!(csv.contains("Jitter,Avg Distance per Sample (counts),2.00\n"));
         assert!(csv.contains("Jitter,Max Jitter (counts),1.41\n"));
+        assert!(csv.contains("Jitter,Furthest From Start (counts),2.00\n"));
+        assert!(csv.contains("Jitter,Furthest From Start (mm),0.064\n"));
+        assert!(csv.contains("Jitter,Fastest Drift (counts per minute),36\n"));
+        assert!(csv.contains("Jitter,Samples Set Aside,1\n"));
+        assert!(csv.contains("Jitter,Sample 1 DPI,800\n"));
         assert!(!csv.contains("(px)"));
         let json = export.to_json().unwrap();
         assert!(json.contains("\"distance_unit\": \"counts\""));
@@ -828,10 +1468,12 @@ mod tests {
 
     #[test]
     fn test_sticky_export_says_long_holds_and_the_verdict() {
-        let button = |long, verdict: &str| StickyButtonExport {
+        let button = |button: &str, long, verdict: &str| StickyButtonExport {
+            button: button.to_string(),
             click_count: 6,
             sticky_count: long,
             long_hold_count: long,
+            held_at_stop_ms: None,
             verdict: verdict.to_string(),
             avg_hold_ms: 150.0,
             max_hold_ms: 400.0,
@@ -840,8 +1482,13 @@ mod tests {
         let mut export = empty_export();
         export.click_sticky = Some(ClickStickyExport {
             long_hold_threshold_ms: 250.0,
-            left: button(1, "One long click, usually the hand, not the switch"),
-            right: button(3, "Slow or sticky releases"),
+            left: button(
+                "left",
+                1,
+                "One long click, usually the hand, not the switch",
+            ),
+            right: button("right", 3, "Slow or sticky releases"),
+            others: vec![button("middle", 0, "No slow releases")],
         });
         let csv = export.to_csv();
         assert!(csv.contains("Click Sticky (Left),Long Holds (>250 ms),1\n"));
@@ -850,11 +1497,80 @@ mod tests {
         ));
         assert!(csv.contains("Click Sticky (Right),Long Holds (>250 ms),3\n"));
         assert!(csv.contains("Click Sticky (Right),Verdict,Slow or sticky releases\n"));
+        assert!(csv.contains("Click Sticky (Middle),Verdict,No slow releases\n"));
         assert!(!csv.contains("Sticky Count"));
         let json = export.to_json().unwrap();
         assert!(json.contains("\"long_hold_threshold_ms\": 250.0"));
         assert!(json.contains("\"long_hold_count\": 1"));
         assert!(json.contains("\"sticky_count\": 1"));
+    }
+
+    #[test]
+    fn test_click_export_gives_the_rates_of_the_run() {
+        let button = |button: &str, click_count, rates: Option<(f64, f64)>| ClickButtonExport {
+            button: button.to_string(),
+            click_count,
+            bounces: 0,
+            cps: 0.0,
+            best_cps: rates.map(|r| r.0),
+            avg_cps: rates.map(|r| r.1),
+            avg_hold_ms: 80.0,
+            min_hold_ms: 70.0,
+            max_hold_ms: 90.0,
+            hold_times: Vec::new(),
+        };
+        let mut export = empty_export();
+        export.click_response = Some(ClickResponseExport {
+            hold_timing: "device".to_string(),
+            left: button("left", 40, Some((8.0, 7.5))),
+            right: button("right", 0, None),
+            others: vec![button("side", 1, None)],
+        });
+        // The run was stopped after a pause: not "CPS 0.0"
+        let csv = export.to_csv();
+        assert!(csv.contains("Click Response (Left),Best CPS (any one second),8.0\n"));
+        assert!(csv.contains("Click Response (Left),Average CPS (first to last click),7.5\n"));
+        assert!(csv.contains("Click Response (Side),Click Count,1\n"));
+        assert!(!csv.contains("CPS,0.0") && !csv.contains("(Right),Best"));
+        let json = export.to_json().unwrap();
+        assert!(json.contains("\"cps\": 0.0") && json.contains("\"best_cps\": 8.0"));
+        assert!(json.contains("\"avg_cps\": null"));
+    }
+
+    #[test]
+    fn test_double_click_export_names_the_buttons() {
+        let button = |button: &str, accidental_double_clicks| DoubleClickButtonExport {
+            button: button.to_string(),
+            clicks: 20,
+            accidental_double_clicks,
+            bounced_clicks_percent: accidental_double_clicks as f64 * 5.0,
+            enough_clicks: true,
+        };
+        let mut export = empty_export();
+        export.double_click = Some(DoubleClickExport {
+            verdict: "Switch Issue".to_string(),
+            total_clicks: 43,
+            double_click_count: 38,
+            accidental_double_clicks: 3,
+            bounce_measured: true,
+            avg_interval_ms: 300.0,
+            min_interval_ms: 85.0,
+            max_interval_ms: 500.0,
+            threshold_ms: 50.0,
+            consistency_percent: 60.0,
+            intervals: Vec::new(),
+            buttons: vec![button("left", 0), button("right", 3)],
+        });
+        let csv = export.to_csv();
+        // Clicking twice within half a second is no fault
+        assert!(!csv.contains("Double-Click,Double-Clicks"));
+        assert!(csv.contains("Double-Click,Intervals up to 500 ms (normal quick clicking),38\n"));
+        assert!(csv.contains("Double-Click,Verdict,Switch Issue\n"));
+        assert!(csv.contains("Double-Click (Left),Accidental,0\n"));
+        assert!(csv.contains("Double-Click (Right),Accidental,3\n"));
+        let json = export.to_json().unwrap();
+        assert!(json.contains("\"double_click_count\": 38"));
+        assert!(json.contains("\"button\": \"right\""));
     }
 
     #[test]
@@ -868,12 +1584,16 @@ mod tests {
             avg_speed_sps: 30.0,
             consistency_percent: 85,
             skips: 8,
+            lone_reversals: 2,
+            came_back_at_stops: 1,
             skips_measured: true,
             skip_window_ms: 60.0,
             verdict: "Wheel is skipping".to_string(),
         });
         let csv = export.to_csv();
         assert!(csv.contains("Scroll,Skips (reversed within 60 ms),8\n"));
+        assert!(csv.contains("Scroll,Lone Wrong-Way Notches,2\n"));
+        assert!(csv.contains("Scroll,Came Back as the Wheel Stopped,1\n"));
         assert!(csv.contains("Scroll,Reports Not Skipped (%),85\n"));
         assert!(csv.contains("Scroll,Verdict,Wheel is skipping\n"));
         assert!(!csv.contains("Consistency"));

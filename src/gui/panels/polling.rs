@@ -13,11 +13,12 @@ use egui_plot::{Line, Plot, PlotPoints};
 use std::collections::VecDeque;
 use std::time::Instant;
 
+use super::clear_button;
 use crate::export::PollingRateExport;
 use crate::input_bridge::{RawInputEvent, RawInputKind};
+use mouse_testkit::analysis::diagnostics::raw_input_advice;
 use mouse_testkit::analysis::polling::{
-    batched_delivery, rate_hz, saturated_intervals_ms, usb_nominal_rate, Batching,
-    MIN_FAST_INTERVALS, USB_MIN_POLLING_HZ,
+    rate_notes, usb_nominal_rate, window_reading, Batching, DeliveredStats, RateWatch, Shortfall,
 };
 
 /// Tell the user plainly that a measurement needs raw input.
@@ -41,9 +42,11 @@ pub(super) fn raw_input_required_notice(ui: &mut egui::Ui, what: &str) {
                 what
             ));
             ui.label(
-                egui::RichText::new(
-                    "On Linux, add your user to the 'input' group (sudo usermod -aG input $USER) and log in again. Raw input is not available on macOS yet.",
-                )
+                egui::RichText::new(match std::env::consts::OS {
+                    // (the app's line above every test page)
+                    "linux" | "windows" => "The top of this page says why; the Dashboard has the details.",
+                    other => raw_input_advice(other),
+                })
                 .weak()
                 .size(11.0),
             );
@@ -64,16 +67,12 @@ pub(super) fn input_lost_notice(ui: &mut egui::Ui) {
     );
 }
 
-/// Shown for a reading of 110 Hz or more that is well above every standard
-/// USB rate (see `analysis::polling::usb_nominal_rate`).
-const NO_USB_RATE_FITS: &str = "No standard USB rate fits this reading: the computer polls a USB mouse on a fixed clock, so it measures at or just under its rate (125, 250, 500, 1000 Hz and up), never well above it. About 133 Hz is normal for a Bluetooth mouse on its shortest connection interval (7.5 ms).";
-
 /// Panel for measuring mouse polling rate.
 ///
 /// Calculates the polling rate from the median interval between consecutive
 /// reports in the last second, using only intervals where the mouse was
 /// moving fast enough to report at every poll (see
-/// `analysis::polling::saturated_intervals_ms`). Slow movement and reversals
+/// `analysis::polling::window_reading`). Slow movement and reversals
 /// legitimately skip polls; windows without enough fast movement publish
 /// nothing, so they cannot drag Min/Avg/Nominal down. Reports delivered in
 /// batches (a Bluetooth mouse, see `analysis::polling::batched_delivery`)
@@ -98,6 +97,12 @@ pub struct PollingPanel {
     /// ... and in any window of this run, so the readings are deliveries
     /// per second.
     ever_batched: bool,
+    /// How many reports really arrived, and why fewer than asked for.
+    delivered: DeliveredStats,
+    /// Whether the rate changed during the run: then the average is no rate
+    /// of the mouse. Its clock starts at `epoch`.
+    rate: RateWatch,
+    epoch: Option<Instant>,
     /// The run was ended because raw input stopped.
     stopped_for_input: bool,
 }
@@ -117,6 +122,9 @@ impl PollingPanel {
             last_hz_calc: None,
             batching: None,
             ever_batched: false,
+            delivered: DeliveredStats::default(),
+            rate: RateWatch::default(),
+            epoch: None,
             stopped_for_input: false,
         }
     }
@@ -124,7 +132,15 @@ impl PollingPanel {
     /// The standard USB rate the average corresponds to, if any. Deliveries
     /// of batched reports are connection events, not a USB rate.
     fn nominal_hz(&self) -> Option<u32> {
-        usb_nominal_rate(self.avg_hz).filter(|_| self.samples > 0 && !self.ever_batched)
+        let one_rate = self.samples > 0 && !self.ever_batched && self.rate.change().is_none();
+        usb_nominal_rate(self.avg_hz).filter(|_| one_rate)
+    }
+
+    /// The rate reports arrive at, when it is not about the average.
+    fn arriving(&self) -> Option<f64> {
+        self.delivered
+            .apart_from(self.avg_hz)
+            .filter(|_| self.rate.change().is_none())
     }
 
     pub fn is_running(&self) -> bool {
@@ -174,7 +190,7 @@ impl PollingPanel {
                 self.start();
             }
 
-            if ui.button("Reset").clicked() {
+            if clear_button(ui, "Reset") {
                 self.reset();
             }
         });
@@ -189,6 +205,17 @@ impl PollingPanel {
                 let measured = self.samples > 0;
                 let hz_or_dash = |hz: String| if measured { hz } else { "-".to_string() };
                 ui.horizontal(|ui| {
+                    // First, and only when it is not about the same as the
+                    // polling rate: this is what the user gets
+                    if let Some(delivered) = self.arriving() {
+                        self.stat_box(
+                            ui,
+                            "Arriving",
+                            &format!("{:.0} /s", delivered),
+                            egui::Color32::ORANGE,
+                        );
+                        ui.add_space(30.0);
+                    }
                     self.stat_box(
                         ui,
                         "Current",
@@ -248,22 +275,23 @@ impl PollingPanel {
             ));
         }
 
-        if self.samples > 0 && self.avg_hz < USB_MIN_POLLING_HZ as f64 {
-            ui.add_space(8.0);
-            ui.label(format!(
-                "Under {} Hz no USB rate fits. That is normal for a Bluetooth mouse, which reports once per connection interval (about 67-133 Hz). A USB mouse, wired or with a receiver, should report 125 Hz or more: check its polling rate setting.",
-                USB_MIN_POLLING_HZ
-            ));
-        } else if self.samples > 0 && !self.ever_batched && self.nominal_hz().is_none() {
-            ui.add_space(8.0);
-            ui.label(NO_USB_RATE_FITS);
+        if self.samples > 0 {
+            for note in rate_notes(
+                self.avg_hz,
+                &self.delivered,
+                self.ever_batched,
+                self.rate.change(),
+            ) {
+                ui.add_space(8.0);
+                ui.label(note);
+            }
         }
 
         if self.is_running && !self.live {
             ui.add_space(8.0);
             ui.label(
                 egui::RichText::new(
-                    "Move the mouse faster. A reading is only taken while it moves fast enough to send a report at every poll; slow movement and direction changes legitimately send fewer.",
+                    "Move the mouse faster, or raise its DPI to 1600 or more if it runs at 2000 Hz and up. A reading is only taken while it moves fast enough to send a report at every poll; slow movement and direction changes legitimately send fewer.",
                 )
                 .color(egui::Color32::YELLOW),
             );
@@ -313,7 +341,7 @@ impl PollingPanel {
                 );
                 ui.label(
                     egui::RichText::new(
-                        "Common polling rates: 125Hz, 250Hz, 500Hz, 1000Hz, 4000Hz, 8000Hz",
+                        "Common polling rates: 125Hz, 250Hz, 500Hz, 1000Hz, 2000Hz, 4000Hz, 8000Hz",
                     )
                     .weak(),
                 );
@@ -334,9 +362,13 @@ impl PollingPanel {
         for event in raw_events {
             if event.lost_before {
                 self.reports.clear();
+                self.rate.break_continuity();
             }
             if let RawInputKind::Move { dx, dy } = event.kind {
                 self.reports.push_back((event.timestamp, dx, dy));
+                let epoch = *self.epoch.get_or_insert(event.timestamp);
+                let at = event.timestamp.saturating_duration_since(epoch);
+                self.rate.report(at.as_secs_f64() * 1000.0, dx, dy);
             }
         }
         while let Some(&(front, ..)) = self.reports.front() {
@@ -377,11 +409,12 @@ impl PollingPanel {
                 )
             })
             .collect();
-        let intervals = saturated_intervals_ms(&reports);
-        match rate_hz(&intervals, MIN_FAST_INTERVALS) {
-            Some(hz) => {
-                self.batching = batched_delivery(&intervals);
+        match window_reading(&reports) {
+            Some(reading) => {
+                let hz = reading.poll_hz();
+                self.batching = reading.batching;
                 self.ever_batched |= self.batching.is_some();
+                self.delivered.update(&reading);
                 self.live = true;
                 self.current_hz = hz;
                 self.min_hz = self.min_hz.min(hz);
@@ -431,6 +464,9 @@ impl PollingPanel {
         self.last_hz_calc = None;
         self.batching = None;
         self.ever_batched = false;
+        self.delivered = DeliveredStats::default();
+        self.rate = RateWatch::default();
+        self.epoch = None;
         self.stopped_for_input = false;
     }
 
@@ -449,6 +485,10 @@ impl PollingPanel {
             avg_hz: self.avg_hz,
             samples: self.samples,
             batched_delivery: self.ever_batched,
+            delivered_hz: self.delivered.avg_hz(),
+            changed_between_hz: self.rate.change().map(|c| c.rates()),
+            own_pace: self.arriving().is_some()
+                && matches!(self.delivered.shortfall(), Shortfall::OwnPace { .. }),
             history: self.history.iter().cloned().collect(),
         })
     }
@@ -539,6 +579,72 @@ mod tests {
         let e = p.export().unwrap();
         assert!((7900..=8100).contains(&e.min_hz), "{}", e.min_hz);
         assert_eq!(nominal_rate(e.avg_hz), 8000);
+    }
+
+    #[test]
+    fn eight_khz_at_moderate_speed_reads_nothing_instead_of_4000() {
+        // Under a count a poll: most reports hold one count, now and then
+        // two of them hold 2 counts with an empty poll between
+        let mut p = PollingPanel::new();
+        p.start();
+        let t0 = Instant::now();
+        let mut poll = 0u64;
+        let mut events = Vec::new();
+        for i in 0..12_000 {
+            let (dx, polls) = if i % 10 < 3 { (2, 2) } else { (1, 1) };
+            events.push(mv(t0 + Duration::from_micros(125 * poll), dx, 0));
+            poll += polls;
+        }
+        drive(&mut p, &events);
+        assert!(p.export().is_none());
+        assert!(!p.live);
+    }
+
+    #[test]
+    fn a_mouse_at_its_own_pace_shows_the_reports_that_arrive() {
+        // A 1000 Hz port, a mouse with 750 reports a second: every fourth
+        // poll brings nothing
+        let mut p = PollingPanel::new();
+        p.start();
+        let t0 = Instant::now();
+        let events: Vec<_> = (0..4000u64)
+            .filter(|i| i % 4 != 3)
+            .map(|i| mv(t0 + Duration::from_millis(i), 9, 2))
+            .collect();
+        drive(&mut p, &events);
+        let e = p.export().unwrap();
+        assert!((e.avg_hz - 1000.0).abs() < 5.0, "{}", e.avg_hz);
+        let delivered = e.delivered_hz.unwrap();
+        assert!((delivered - 750.0).abs() < 10.0, "{}", delivered);
+        assert!(e.own_pace);
+    }
+
+    #[test]
+    fn a_rate_that_changes_is_named_instead_of_the_average() {
+        // 1000 and 500 Hz, two seconds each: 750 Hz is no rate of this mouse
+        let mut p = PollingPanel::new();
+        p.start();
+        let t0 = Instant::now();
+        let events: Vec<_> = (0..8000u64)
+            .filter(|i| i / 2000 % 2 == 0 || i % 2 == 0)
+            .map(|i| mv(t0 + Duration::from_millis(i), 9, 2))
+            .collect();
+        drive(&mut p, &events);
+        assert_eq!(p.nominal_hz(), None);
+        assert_eq!(p.arriving(), None);
+        let e = p.export().unwrap();
+        assert_eq!(e.changed_between_hz, Some([500, 1000]));
+        assert!(!e.own_pace);
+        let ctx = egui::Context::default();
+        let output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let c = ui.ctx().clone();
+            p.ui(ui, &c, &[], true);
+        });
+        let shown = format!("{:?}", output.shapes);
+        assert!(shown.contains("changed between 500 and 1000 Hz"));
+        assert!(!shown.contains("rates of their own"));
+        p.start();
+        assert_eq!(p.rate.change(), None);
     }
 
     #[test]

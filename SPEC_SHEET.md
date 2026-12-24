@@ -13,9 +13,9 @@ Mouse TRAP is a comprehensive mouse testing utility designed to analyze and diag
 | Specification | Description |
 |---------------|-------------|
 | Function | Guided one-minute check-up that looks for faults automatically |
-| Steps | Rest (2 s settle + 5 s), Movement (up to 12 s), Clicks (up to 20 s), Scroll (up to 12 s), Lift (10 s); each ends on its own once enough data is collected or its time is up |
-| Detects | Phantom clicks/scroll at rest, and movement at rest that recurs in 3+ separate seconds (a single bump is not a fault); stutters (time lost to reports later than 2.5x the poll period and at least 2 ms), unstable polling, a polling rate under 60 Hz (60-110 Hz is only noted: normal for Bluetooth, low for USB), Bluetooth batching (reports arriving two or more at a time on schedule, not after a gap; deliveries 5+ ms apart, at most 4 reports each on average (a delivery after missed connection events, which carries theirs too, is left out); noted, rate, stutters and stability judged per delivery, and no USB rate named), freezes (0.1-1 s gaps while the mouse kept moving, after which the held-back counts arrive in one report, which can point another way when circling; or, at 1 kHz and up, 0.1-1 s gaps with two full-speed reports on each side, which no hand produces; 1 = info, 2+ = warning), fast reports pinned at a report format limit of 127, 2047 or 32767 counts with none larger (warning: movement lost at high speed), timed only between same-direction reports with 2+ counts on an axis (fast enough to report every poll) that are not the small reports of a hand slowing to a stop, as in test 1; switch bounce (press within 25 ms of the previous release or 50 ms of the previous press; 1-2 = warning, 3+ = fault, as in test 10), presses under 3 ms, holds over 250 ms, buttons still down at the end; scroll notches reversed within 60 ms, not counting the notch that carries on the original way (1-2 = warning, 3+ = fault, as in the Scroll Wheel test); lift-off jumps as in test 6 (1 = info, 2+ that no hand could make = warning; 2+ that could also be the hand, or with the DPI unknown, = inconclusive; smooth hand movements are not judged) |
-| Output | Verdict (Healthy / Needs attention / Fault detected / Inconclusive), findings with severity and explanation, raw measurements; included in JSON/CSV export. A button or scroll direction that registered nothing, too little fast movement, or an aborted run gives Inconclusive, never Healthy |
+| Steps | Rest (2 s settle + 5 s), Movement (10 s of fast movement, up to 12 s), Clicks (20 s, or longer while clicks keep coming, up to 45 s), Scroll (up to 12 s), Lift (10 s); each ends on its own once enough data is collected or its time is up. Scroll and Lift can be left out before the run for a mouse without a wheel or a trackball |
+| Detects | **At rest** (test 11 rules): a cursor that jumps by itself, drift, trembling, phantom clicks (1 = warning, 2+ more than 0.5 s apart = fault) and phantom scrolls. **Moving** (test 1 rules): stutters by the time lost to them (up to 1% = info, up to 5% or repeatedly 4+ ms late = warning, more = fault), freezes of 0.1-3 s (1 = info, 2+ = warning), abrupt stops (2+ = undecided), lost reports (warning when 80% or less of the port's rate arrive), a report rate that changes (test 2 rule, warning), a rate under 60 Hz (warning; 60-110 Hz is only noted: normal for Bluetooth and PS/2), clipping. **Clicks** (tests 5 and 10 rules, every button): bounces (1-2 = warning, 3+ = fault), late releases, presses under 3 ms, buttons still down at the end. **Wheel** (test 12 rules): skips (1-2 = warning, 3+ = fault), lone wrong-way notches. **Lift** (test 6 rules): 2+ jumps no hand could make = warning |
+| Output | Verdict (Healthy / Needs attention / Fault detected / Inconclusive; without raw input at best "No fault found (limited check)"), the steps without a result and why, findings with severity and explanation, what is not covered, raw measurements; included in JSON/CSV export. A button or scroll direction that registered nothing, too little fast movement, or an aborted run gives Inconclusive, never Healthy. Stutters and lost reports in the faster stretches are reported even when the step as a whole shows no polling rate |
 | Availability | GUI panel and CLI menu option 13 (device timestamps per report). Without raw input (macOS) the Movement and Lift steps are left out and bounce, short-press and scroll-skip checks are not judged |
 
 ### 1. Stutter Detection & Graphing
@@ -23,7 +23,10 @@ Mouse TRAP is a comprehensive mouse testing utility designed to analyze and diag
 | Specification | Description |
 |---------------|-------------|
 | Function | Detects mouse movement stutter and irregularities |
-| Method | Judges report intervals only during fast, steady movement (slow movement, reversals and pauses legitimately skip polls; the small reports of a hand slowing to a brief stop are left out); stutter = more than the chosen multiple (default 2.5x) of the median interval and at least 2.5 ms; a freeze = a stutter of 0.1-1 s between full-size reports after which the held-back counts (3+ median reports' worth) arrive in one report, or (at 1 kHz and up, where a hand's slow-down of 4+ ms spans 3+ polls) with two full-speed reports on each side and the movement lost; 2+ rate the session at least Fair. Batched (Bluetooth) delivery is judged per delivery; reports pinned at a report format limit are shown as clipping, not stutters |
+| Method | Judges report intervals only during fast, steady movement (slow movement, reversals and pauses legitimately skip polls; the small reports of a hand slowing to a brief stop are left out); stutter = more than the chosen multiple (default 2.5x) of the median interval and at least 2.5 ms. Batched (Bluetooth) delivery is judged per delivery |
+| Rating | By the share of time lost to late reports: up to 1% Good, up to 5% Fair, above Poor; at most Good when more than a tenth of the reports never arrive, at most Fair from a fifth or when the report rate changed. 3 s of fast movement are needed |
+| Freezes | A gap of 0.1-1 s (Auto Diagnostics: 0.1-3 s) that begins at full speed, after which the held-back counts arrive within two reports, or the reports go on at full speed with the movement lost; 2+ rate the session at least Fair. With the DPI known, a slower gap counts too when stopping and starting would have needed more than 60 m/s^2 and the held-back movement arrives; with the movement lost it is an abrupt stop, as a mouse lifted at the edge of the pad looks the same. The DPI is not used for this when **Cannot be lifted** is ticked on the Auto Diagnostics page: a finger stops a ball faster than a hand stops a mouse. Several abrupt stops leave the result inconclusive. Gaps the hand slowed down for are only told |
+| Clipping | Fast reports pinned at 127, 255 (PS/2), 2047 or 32767 counts with none larger. A limit of the report format, not a stutter; a warning only when the known DPI puts it below 30 cm/s |
 | Output | Visual graph representation of stutter events |
 | Use Case | Identifying inconsistent tracking or frame drops |
 
@@ -32,8 +35,10 @@ Mouse TRAP is a comprehensive mouse testing utility designed to analyze and diag
 | Specification | Description |
 |---------------|-------------|
 | Function | Displays real-time mouse polling rate |
-| Measurement | Hz (polls per second), from the median interval of fast movement only (slow movement and reversals skip polls); deliveries per second when a Bluetooth mouse delivers reports in batches; GUI and CLI |
-| Common Values | 125Hz, 250Hz, 500Hz, 1000Hz, 4000Hz, 8000Hz; under 110 Hz no USB rate is named (normal for Bluetooth), nor more than 4% above a standard rate (133 Hz: Bluetooth at 7.5 ms) |
+| Measurement | Hz (polls per second), from the median interval of fast movement only (slow movement and reversals skip polls); deliveries per second when a Bluetooth mouse delivers reports in batches; GUI and CLI. Reports really arriving per second are shown beside it when they differ by more than 10%, with the reason (the mouse's own slower clock, reports being lost, or reports handed over in groups by the computer). No rate is shown when the movement was too slow to fill every poll, or for a rate no mouse can have; a reading needs 0.1 s of fast movement |
+| Own pace | "The mouse sets this pace itself" is only said when gaps over 3.5 polls take up at most 5% of the time, a shortfall of 5% or more remains and nothing else is wrong with the movement |
+| Changing rate | Fast movement is read in stretches of 0.4 s; two rates at least 1.5x apart that each hold for two stretches are both named, with the causes. Reports at the lower rate are then not counted as stutters |
+| Common Values | 125Hz, 250Hz, 500Hz, 1000Hz, 2000Hz, 4000Hz, 8000Hz; a USB rate is named from 8% below to 4% above it, and never under 110 Hz (normal for Bluetooth and PS/2) |
 | Use Case | Verifying advertised polling rates and consistency |
 
 ### 3. USB Conflict Detection
@@ -41,7 +46,7 @@ Mouse TRAP is a comprehensive mouse testing utility designed to analyze and diag
 | Specification | Description |
 |---------------|-------------|
 | Function | Shows each mouse's USB bus, hubs, link speed and what shares the bus (device types from interface descriptors) |
-| Purpose | Explain polling limits (low speed: about 125 Hz) and flag a mouse sharing a 12 Mbit/s hub with audio, video or storage devices; sharing a bus is reported as information |
+| Purpose | Explain polling limits (low speed: about 125 Hz; the interval the mouse itself asks for; the usbhid `mousepoll` option) and flag a mouse sharing a 12 Mbit/s hub with audio, video or storage devices; sharing a bus is reported as information. Bluetooth and PS/2 mice are not listed, and it says so |
 | Use Case | Checking how a mouse is connected when other tests show low polling or stutter |
 
 ### 4. Click Response Test
@@ -57,7 +62,7 @@ Mouse TRAP is a comprehensive mouse testing utility designed to analyze and diag
 | Specification | Description |
 |---------------|-------------|
 | Function | Tests for stuck or delayed click release |
-| Detection | Identifies switches that fail to release properly |
+| Detection | Per button (left, right, middle, side and further ones), from 10 clicks: two or more holds over 250 ms and over 2.5x the button's quick clicks that stand apart from the other clicks, or are over 5x as long = releases late; one is taken as the hand; a button down for over 1 s = possibly stuck |
 | Use Case | Diagnosing worn or faulty mouse switches |
 
 ### 6. Lift-Off Distance (LOD) Jump Test
@@ -75,8 +80,8 @@ Mouse TRAP is a comprehensive mouse testing utility designed to analyze and diag
 | Specification | Description |
 |---------------|-------------|
 | Function | Verifies mouse DPI matches advertised/configured value |
-| Method | Measures actual counts per physical distance moved |
-| Output | Actual DPI vs expected, accuracy percentage |
+| Method | Net counts from start mark to end mark over a distance measured with a ruler (default 10 cm / 4 in); placing the mouse by hand is taken as 2 mm. Median of the samples taken with the same settings |
+| Output | Measured DPI, signed deviation and placement error; within 5% = accurate, over 10% = far off. A reading that fits another common DPI setting within 4%, or is more than 25% off, is a question of the setup, not of the sensor. Movement clipped by the report size is not rated, and without a DPI entered by the user the reading is not judged. No result unless most samples agree; under about 4 cm never "off", only too short or a question of the setup |
 | Use Case | Validating sensor accuracy and DPI calibration |
 
 ### 8. Angle Snapping Detection
@@ -84,8 +89,8 @@ Mouse TRAP is a comprehensive mouse testing utility designed to analyze and diag
 | Specification | Description |
 |---------------|-------------|
 | Function | Detects if mouse has angle snapping/prediction enabled |
-| Method | Fits a line to slightly tilted near-horizontal/vertical strokes; perfectly straight on-axis strokes indicate snapping |
-| Detection | Identifies deviation from natural hand movement |
+| Method | Freehand lines of 5-10 cm tilted by 1-3 degrees, judged in short stretches (60 counts or 1/40 of the line): snapping flattens stretches near an axis completely |
+| Detection | 70% flat stretches on at least 75% of the usable lines = snapping; from 60% = inconclusive. Needs 3 usable lines (100 counts and 10 reports each) and 20 stretches; steeper lines cannot show snapping and are not a clean result. Without a verdict the reason is named: no pause between lines, too quick for the connection, too tilted, or too few lines |
 | Use Case | Verifying raw input for competitive gaming |
 
 ### 9. Acceleration Detection
@@ -93,8 +98,8 @@ Mouse TRAP is a comprehensive mouse testing utility designed to analyze and diag
 | Specification | Description |
 |---------------|-------------|
 | Function | Tests for unwanted acceleration curves in the mouse's sensor/firmware |
-| Method | Compares the median counts of slow and fast passes over the same distance; strokes that turn back on themselves are left out |
-| Output | Fast/slow count factor and verdict (acceleration above 1.15x, lost counts below 0.85x), with the input measured |
+| Method | Compares the median counts of slow and fast passes over the same distance (at least 3 each, 1.5x apart in duration) between two marks about 20 cm (8 in) apart or two hard stops. A pass runs from rest on one mark to rest on the other: a short correction before the next pass belongs to it (without its time), and two or three strokes the same way are one pass that halted when together they are within 15% of the pass before or after. Other short strokes and strokes that turn back on themselves are left out |
+| Output | Fast/slow count factor and verdict: none up to 5%, acceleration above 1.15x, lost counts (sensor outrun) below 0.85x, inconclusive in between, when a third of the fast passes are over 15% off the typical slow one, when passes at the same speed differ as much or the reports were clipped; with the input measured |
 | Scope | Raw counts are read before OS pointer acceleration, which is not covered |
 | Use Case | Ensuring the mouse itself reports 1:1 for precision tasks |
 
@@ -103,8 +108,8 @@ Mouse TRAP is a comprehensive mouse testing utility designed to analyze and diag
 | Specification | Description |
 |---------------|-------------|
 | Function | Detects faulty switches causing unintended double-clicks |
-| Method | Monitors for rapid unintended click events |
-| Threshold | Configurable debounce detection window |
+| Method | A press within the threshold of the previous press, or within 25 ms of its release, is a bounce when one of the two is under 0.6x the button's usual hold; judged per button. 1-2 = possible, 3+ = failing switch |
+| Threshold | 50 ms, adjustable in the GUI (10-100 ms) |
 | Use Case | Diagnosing switch degradation or defects |
 
 ### 11. Jitter Test
@@ -112,8 +117,8 @@ Mouse TRAP is a comprehensive mouse testing utility designed to analyze and diag
 | Specification | Description |
 |---------------|-------------|
 | Function | Measures micro-movements when mouse is stationary |
-| Method | Records position variance over time at rest |
-| Output | Jitter magnitude in raw counts, recorded after a 2 s settle period so the click that started it is not counted |
+| Method | How far the cursor gets from where it was, and how fast it drifts, over 5 s at rest; a sample disturbed by a bump or a touch is set aside |
+| Output | Noise up to 3 counts or 0.1 mm (whichever is more) is normal; from 5 counts and 0.6 mm in 3+ separate seconds is a fault; a throw of 1 mm or more, more abrupt than a hand (30 m/s^2) and still before and after, is a jump (2+ = fault, 1 or unclear = inconclusive); net movement of 3+ counts in one direction is drift, shown per minute. In mm when the DPI is known; when it is not, trembling is a fault only if it would be one at any DPI on sale (judged at 50,000), and otherwise the DPI is asked for. Recorded after a 2 s settle period so the click that started it is not counted |
 | Use Case | Evaluating sensor stability and noise floor |
 
 ### 12. Scroll Wheel Test
@@ -122,7 +127,7 @@ Mouse TRAP is a comprehensive mouse testing utility designed to analyze and diag
 |---------------|-------------|
 | Function | Counts wheel notches and checks for encoder faults |
 | Measurement | Notch count each way, speed (not rated), direction changes |
-| Detection | Notches reversed within 60 ms of the previous one (skipping, raw input only), a direction that never registers; lost notches are checked by the user counting detents |
+| Detection | Notches reversed within 60 ms while the wheel turns on (skipping, raw input only; 1-2 = possible, 3+ = fault), lone wrong-way notches at a slower pace (possible), notches that come back as the wheel stops (left open), a direction that never registers; lost notches are checked by the user counting detents |
 | Availability | GUI only |
 | Use Case | Validating scroll wheel reliability and encoder quality |
 
@@ -131,7 +136,7 @@ Mouse TRAP is a comprehensive mouse testing utility designed to analyze and diag
 | Specification | Description |
 |---------------|-------------|
 | Function | Executes complete test suite sequentially |
-| Coverage | All tests with comprehensive final report |
+| Coverage | CLI tests 1, 2 and 4-11 with a summary of what each found; Auto Diagnostics, the USB scanner and the scroll wheel are not part of it |
 | Use Case | Full mouse performance validation |
 
 ---

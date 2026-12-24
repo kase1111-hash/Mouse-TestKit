@@ -13,12 +13,18 @@
 //! information only: the host controller reserves bandwidth for each
 //! mouse's interrupt polling, so a busy disk or webcam on the same bus does
 //! not delay it. Only what the connection really limits is pointed out.
+//!
+//! How fast a mouse is polled is its own choice within what the link allows:
+//! the `bInterval` of its interface's interrupt endpoint
+//! (`1-2:1.0/ep_81/bInterval`).
 
 use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 
 const SYSFS_USB_DEVICES: &str = "/sys/bus/usb/devices";
+/// Set by the user to poll every USB mouse at another interval (0: not set).
+const USBHID_MOUSEPOLL: &str = "/sys/module/usbhid/parameters/mousepoll";
 
 // USB class codes (usb.org "Defined Class Codes")
 const CLASS_AUDIO: u8 = 0x01;
@@ -32,7 +38,7 @@ const HID_PROTOCOL_MOUSE: u8 = 2;
 
 /// USB low speed in Mbit/s. Low-speed interrupt endpoints may be polled at
 /// most every 10 ms by the USB 2.0 spec (hosts round it to 8 ms), so a
-/// low-speed mouse cannot report much faster than 125 Hz.
+/// low-speed mouse is not made to report much faster than 125 Hz.
 const LOW_SPEED_MBPS: f64 = 1.5;
 /// USB full speed (USB 1.1) in Mbit/s: polling down to 1 ms (1000 Hz).
 const FULL_SPEED_MBPS: f64 = 12.0;
@@ -54,7 +60,8 @@ pub fn scan() {
             println!("The USB scanner reads Linux sysfs and is only available on Linux.");
         }
     } else {
-        print!("{}", render(&devices));
+        let mousepoll = read_string_file(Path::new(USBHID_MOUSEPOLL)).and_then(|s| s.parse().ok());
+        print!("{}", render(&devices, mousepoll));
     }
 
     println!("\nPress Enter to return to menu...");
@@ -62,8 +69,9 @@ pub fn scan() {
     std::io::stdin().read_line(&mut input).ok();
 }
 
-/// The full scanner output for a set of devices.
-fn render(devices: &[UsbDevice]) -> String {
+/// The full scanner output for a set of devices. `mousepoll` is the usbhid
+/// setting of that name, if it can be read.
+fn render(devices: &[UsbDevice], mousepoll: Option<u16>) -> String {
     let mut out = String::new();
     let mut sorted: Vec<&UsbDevice> = devices.iter().collect();
     // Each bus starts with its root hub
@@ -79,14 +87,20 @@ fn render(devices: &[UsbDevice]) -> String {
 
     let mice: Vec<&UsbDevice> = sorted.iter().copied().filter(|d| d.is_mouse()).collect();
     if mice.is_empty() {
-        out.push_str("No device declares a USB boot-mouse interface. Mice on Bluetooth or PS/2,\n");
-        out.push_str("and the few USB mice without the boot protocol, are not listed here.\n");
+        out.push_str("No device declares a USB boot-mouse interface.\n\n");
     }
     for mouse in mice {
-        let report = assess_mouse(devices, mouse);
+        let report = assess_mouse(devices, mouse, mousepoll);
+        // Many keyboards have a mouse interface nobody uses, and a receiver
+        // has both for whatever is paired with it
+        let kind = if mouse.is_keyboard() {
+            "Keyboard or receiver with a mouse interface"
+        } else {
+            "Mouse"
+        };
         out.push_str(&format!(
-            "Mouse: {} ({:04x}:{:04x}, port {})\n",
-            mouse.name, mouse.vendor_id, mouse.product_id, mouse.sysfs_name
+            "{}: {} ({:04x}:{:04x}, port {})\n",
+            kind, mouse.name, mouse.vendor_id, mouse.product_id, mouse.sysfs_name
         ));
         for note in &report.notes {
             out.push_str(&format!("  - {}\n", note));
@@ -100,6 +114,13 @@ fn render(devices: &[UsbDevice]) -> String {
         out.push('\n');
     }
 
+    out.push_str(
+        "Not listed: mice on Bluetooth or PS/2, and USB mice that need another driver or do\n",
+    );
+    out.push_str(
+        "not declare themselves a standard (boot) mouse. If yours is missing above, nothing\n",
+    );
+    out.push_str("here is about it.\n\n");
     out.push_str(
         "Sharing a USB bus or controller with other devices is normal and not a problem\n",
     );
@@ -134,7 +155,12 @@ pub struct MouseReport {
 }
 
 /// Describe how `mouse` is connected, given every device on the system.
-pub fn assess_mouse(devices: &[UsbDevice], mouse: &UsbDevice) -> MouseReport {
+/// `mousepoll` is as for [`render`].
+pub fn assess_mouse(
+    devices: &[UsbDevice],
+    mouse: &UsbDevice,
+    mousepoll: Option<u16>,
+) -> MouseReport {
     let by_name: HashMap<&str, &UsbDevice> =
         devices.iter().map(|d| (d.sysfs_name.as_str(), d)).collect();
     let mut notes = Vec::new();
@@ -184,20 +210,23 @@ pub fn assess_mouse(devices: &[UsbDevice], mouse: &UsbDevice) -> MouseReport {
 
     match mouse.speed_mbps {
         Some(s) if s <= LOW_SPEED_MBPS => notes.push(
-            "Runs at USB low speed (1.5 Mbit/s), which limits polling to about 125 Hz. \
+            "Runs at USB low speed (1.5 Mbit/s), which is made for polling at about 125 Hz. \
              Normal for basic office mice; a mouse sold as 500 Hz or faster should not run at \
              low speed, so check what sits between it and the computer (KVM switch, adapter)."
                 .to_string(),
         ),
-        Some(s) if s <= FULL_SPEED_MBPS => {
-            notes.push("Runs at USB full speed (12 Mbit/s): polling up to 1000 Hz.".to_string())
-        }
+        Some(s) if s <= FULL_SPEED_MBPS => notes.push(
+            "Runs at USB full speed (12 Mbit/s): the link allows polling up to 1000 Hz. \
+                 A mouse or receiver sold as 2000 Hz or faster needs a 480 Mbit/s link."
+                .to_string(),
+        ),
         Some(s) => notes.push(format!(
-            "Runs at {} Mbit/s (USB high speed or faster): polling up to 8000 Hz.",
+            "Runs at {} Mbit/s (USB high speed or faster): the link allows polling up to 8000 Hz.",
             s
         )),
         None => {}
     }
+    notes.extend(polling_note(mouse, mousepoll));
 
     // A USB 1.1 (full-speed) hub gives everything behind it one shared
     // 12 Mbit/s link. Streaming or storage traffic behind the same hub is
@@ -238,6 +267,51 @@ pub fn assess_mouse(devices: &[UsbDevice], mouse: &UsbDevice) -> MouseReport {
     }
 
     MouseReport { notes, issues }
+}
+
+/// What the mouse itself asks for, which is often less than its link allows.
+/// It is no more than a request: the mouse can still answer less often.
+fn polling_note(mouse: &UsbDevice, mousepoll: Option<u16>) -> Option<String> {
+    let speed = mouse.speed_mbps?;
+    let Some(period) = mouse
+        .mouse_interval()
+        .and_then(|n| poll_period_ms(speed, n))
+    else {
+        return Some(
+            "How often it asks to be polled could not be read. The Polling Rate test shows its real rate."
+                .to_string(),
+        );
+    };
+    let up_to = |period: f64| format!("every {} ms: up to {:.0} Hz", period, 1000.0 / period);
+    let mut note = format!(
+        "Asks to be polled {} at its current setting.",
+        up_to(period)
+    );
+    let link_limit_ms = if speed <= FULL_SPEED_MBPS { 1.0 } else { 0.125 };
+    if period > link_limit_ms && speed > LOW_SPEED_MBPS {
+        note.push_str(" If it is sold as faster, raise the polling rate in its software.");
+    }
+    if let Some(set) = mousepoll.and_then(|n| poll_period_ms(speed, n)) {
+        note.push_str(&format!(
+            " This computer's usbhid mousepoll setting replaces that with {}.",
+            up_to(set)
+        ));
+    }
+    note.push_str(" The Polling Rate test shows its real rate.");
+    Some(note)
+}
+
+/// Time between polls, in ms, for an endpoint's `bInterval`: frames of 1 ms
+/// at low and full speed (which hosts round down to a power of two), a power
+/// of two of 0.125 ms from high speed up. `None` for 0, which is not valid.
+fn poll_period_ms(speed_mbps: f64, interval: u16) -> Option<f64> {
+    if interval == 0 {
+        None
+    } else if speed_mbps <= FULL_SPEED_MBPS {
+        Some(f64::from(1u16 << interval.ilog2()))
+    } else {
+        Some(0.125 * f64::from(1u32 << (interval.min(16) - 1)))
+    }
 }
 
 /// Pad or cut a name to `max_len` characters (not bytes, so product names
@@ -299,7 +373,24 @@ fn parse_interface(path: &Path) -> Option<UsbInterface> {
         class: read_hex_file(&path.join("bInterfaceClass"))? as u8,
         subclass: read_hex_file(&path.join("bInterfaceSubClass")).unwrap_or(0) as u8,
         protocol: read_hex_file(&path.join("bInterfaceProtocol")).unwrap_or(0) as u8,
+        interval: interrupt_in_interval(path),
     })
+}
+
+/// `bInterval` of the interface's interrupt-IN endpoint (its address has the
+/// top bit set), the one a mouse sends its reports on.
+fn interrupt_in_interval(interface: &Path) -> Option<u16> {
+    const TRANSFER_TYPE: u16 = 0x03;
+    const INTERRUPT: u16 = 0x03;
+    fs::read_dir(interface)
+        .ok()?
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with("ep_8"))
+        .map(|e| e.path())
+        .find(|ep| {
+            read_hex_file(&ep.join("bmAttributes")).is_some_and(|a| a & TRANSFER_TYPE == INTERRUPT)
+        })
+        .and_then(|ep| read_hex_file(&ep.join("bInterval")))
 }
 
 /// Bus number from a sysfs device name: `usb3` -> 3, `3-1.2` -> 3.
@@ -385,6 +476,8 @@ pub struct UsbInterface {
     pub class: u8,
     pub subclass: u8,
     pub protocol: u8,
+    /// `bInterval` of its interrupt-IN endpoint, if it has one.
+    pub interval: Option<u16>,
 }
 
 pub struct UsbDevice {
@@ -414,6 +507,14 @@ impl UsbDevice {
 
     pub fn is_mouse(&self) -> bool {
         self.has_hid_protocol(HID_PROTOCOL_MOUSE)
+    }
+
+    /// `bInterval` of the mouse interface's reports.
+    fn mouse_interval(&self) -> Option<u16> {
+        self.interfaces
+            .iter()
+            .filter(|i| i.class == CLASS_HID && i.protocol == HID_PROTOCOL_MOUSE)
+            .find_map(|i| i.interval)
     }
 
     pub fn is_keyboard(&self) -> bool {
@@ -504,6 +605,22 @@ mod tests {
     }
 
     #[test]
+    fn test_poll_period_follows_the_link_speed() {
+        let period = |speed, interval| poll_period_ms(speed, interval);
+        // Low and full speed: milliseconds, rounded down to a power of two
+        for (interval, ms) in [(1, 1.0), (2, 2.0), (4, 4.0), (8, 8.0), (10, 8.0)] {
+            assert_eq!(period(FULL_SPEED_MBPS, interval), Some(ms));
+            assert_eq!(period(LOW_SPEED_MBPS, interval), Some(ms));
+        }
+        // High speed: an exponent, at most 16
+        for (interval, ms) in [(1, 0.125), (4, 1.0), (7, 8.0), (16, 4096.0), (99, 4096.0)] {
+            assert_eq!(period(480.0, interval), Some(ms));
+        }
+        assert_eq!(period(12.0, 0), None);
+        assert_eq!(period(480.0, 0), None);
+    }
+
+    #[test]
     fn test_truncate_name_handles_non_ascii() {
         let name = "Souris sans fil – Édition très spéciale avec molette";
         let cut = truncate_name(name, 20);
@@ -575,6 +692,14 @@ mod tests {
                         ("bInterfaceSubClass", subclass),
                         ("bInterfaceProtocol", protocol),
                     ],
+                );
+            }
+
+            /// An interrupt endpoint of an interface.
+            fn endpoint(&self, interface: &str, address: &str, interval: &str) {
+                self.write(
+                    &format!("{}/ep_{}", interface, address),
+                    &[("bmAttributes", "03"), ("bInterval", interval)],
                 );
             }
 
@@ -670,16 +795,18 @@ mod tests {
         fn sharing_a_bus_is_information_not_a_problem() {
             let fs = desktop("shared");
             let devices = fs.devices();
-            let report = assess_mouse(&devices, find(&devices, "1-2"));
+            let report = assess_mouse(&devices, find(&devices, "1-2"), None);
             assert!(report.issues.is_empty(), "{:?}", report.issues);
             assert!(report
                 .notes
                 .iter()
                 .any(|n| n.starts_with("Shares bus 1") && n.contains("[Storage] Cruzer Blade")));
 
-            let text = render(&devices);
+            let text = render(&devices, None);
             assert!(text.contains("Mouse: G502 HERO Gaming Mouse"));
-            assert!(text.contains("Mouse: USB Receiver"));
+            assert!(text.contains("Keyboard or receiver with a mouse interface: USB Receiver"));
+            // Said also when mice are listed: the one in use may not be
+            assert!(text.contains("Not listed: mice on Bluetooth or PS/2"));
             assert!(text.contains("No USB connection problems found"));
             assert!(!text.contains("Possible issue"));
         }
@@ -697,7 +824,7 @@ mod tests {
             fs.interface("1-1.2:1.0", "01", "01", "00");
             fs.interface("1-1.2:1.3", "03", "00", "00");
             let devices = fs.devices();
-            let report = assess_mouse(&devices, find(&devices, "1-1.1"));
+            let report = assess_mouse(&devices, find(&devices, "1-1.1"), None);
             assert_eq!(report.issues.len(), 1, "{:?}", report.issues);
             assert!(report.issues[0].contains("[Audio] Headset"));
             assert!(report
@@ -722,9 +849,48 @@ mod tests {
             let mouse = find(&devices, "1-1.1");
             assert!(mouse.is_behind(find(&devices, "1-1")));
             assert!(!find(&devices, "1-1").is_behind(mouse));
-            let report = assess_mouse(&devices, mouse);
+            let report = assess_mouse(&devices, mouse, None);
             assert!(report.issues.is_empty(), "{:?}", report.issues);
             assert!(report.notes.iter().any(|n| n.contains("up to 1000 Hz")));
+        }
+
+        #[test]
+        fn the_rate_a_mouse_asks_for_is_not_the_link_limit() {
+            let fs = FakeSysfs::new("interval");
+            fs.root_hub(1, "480");
+            // Sold as 1000 Hz, set to 125 Hz: bInterval is hexadecimal
+            fs.device("1-2", ("046d", "c08b"), "Gaming Mouse", "00", "12");
+            fs.interface("1-2:1.0", "03", "01", "02");
+            fs.endpoint("1-2:1.0", "81", "0a");
+            // A receiver whose keyboard interface is polled less often
+            fs.device("1-3", ("1532", "00b3"), "8K Receiver", "00", "480");
+            fs.interface("1-3:1.0", "03", "01", "01");
+            fs.endpoint("1-3:1.0", "81", "04");
+            fs.interface("1-3:1.1", "03", "01", "02");
+            fs.endpoint("1-3:1.1", "02", "07");
+            fs.endpoint("1-3:1.1", "82", "01");
+            // No endpoint to read
+            fs.device("1-4", ("413c", "301a"), "Office Mouse", "00", "1.5");
+            fs.interface("1-4:1.0", "03", "01", "02");
+            let devices = fs.devices();
+            let note = |port: &str, mousepoll| {
+                let report = assess_mouse(&devices, find(&devices, port), mousepoll);
+                assert!(report.issues.is_empty(), "{:?}", report.issues);
+                let mut notes = report.notes.into_iter();
+                notes.find(|n| n.contains("asks") || n.contains("Asks"))
+            };
+            let slow = note("1-2", None).unwrap();
+            assert!(slow.starts_with("Asks to be polled every 8 ms: up to 125 Hz"));
+            assert!(slow.contains("raise the polling rate"), "{slow}");
+            assert!(slow.contains("Polling Rate test"), "{slow}");
+            assert!(!slow.contains("mousepoll"), "{slow}");
+            let fast = note("1-3", Some(0)).unwrap();
+            assert!(fast.starts_with("Asks to be polled every 0.125 ms: up to 8000 Hz"));
+            assert!(!fast.contains("raise") && !fast.contains("mousepoll"));
+            // Only mentioned when the user set it
+            let forced = note("1-2", Some(2)).unwrap();
+            assert!(forced.contains("mousepoll setting replaces that with every 2 ms: up to 500"));
+            assert!(note("1-4", None).unwrap().contains("could not be read"));
         }
 
         #[test]
@@ -733,8 +899,9 @@ mod tests {
             fs.root_hub(1, "480");
             fs.device("1-4", ("0781", "5567"), "Cruzer Blade", "00", "480");
             fs.interface("1-4:1.0", "08", "06", "50");
-            let text = render(&fs.devices());
+            let text = render(&fs.devices(), None);
             assert!(text.contains("No device declares a USB boot-mouse interface"));
+            assert!(text.contains("Not listed: mice on Bluetooth or PS/2"));
             assert!(text.contains("[Storage  ]"));
 
             let missing = fs.root.join("does-not-exist");

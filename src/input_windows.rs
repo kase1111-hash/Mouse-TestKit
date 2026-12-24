@@ -21,6 +21,7 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use mouse_testkit::device::{windows_device, DeviceInfo, NoRawInput, WindowsDevice};
 use winapi::shared::hidusage::{HID_USAGE_GENERIC_MOUSE, HID_USAGE_PAGE_GENERIC};
 use winapi::shared::minwindef::UINT;
 use winapi::um::libloaderapi::GetModuleHandleW;
@@ -45,6 +46,7 @@ pub use mouse_testkit::types::{DeviceLost, InputBatch, MouseButton, MouseEvent, 
 /// started by [`select_mouse`]. Read it with [`read_events`].
 pub struct MouseDevice {
     receiver: Receiver<RawMouseData>,
+    info: DeviceInfo,
     /// Reports received while waiting and not yet returned.
     pending: VecDeque<RawMouseData>,
     /// The raw-input thread has ended: the mouse was removed or reading
@@ -86,6 +88,11 @@ const RI_MOUSE_WHEEL: u16 = 0x0400;
 const WHEEL_DELTA: i32 = 120;
 
 impl MouseDevice {
+    /// Which mouse this is, for the report.
+    pub fn info(&self) -> &DeviceInfo {
+        &self.info
+    }
+
     /// Move everything the thread has sent into `pending`, noting when the
     /// thread has ended.
     fn take_sent(&mut self) {
@@ -191,12 +198,24 @@ pub fn fetch_timed_events(device: &mut MouseDevice) -> Vec<TimedEvent> {
 /// Device info for enumeration
 #[derive(Debug, Clone)]
 pub struct MouseDeviceInfo {
-    pub name: String,
+    pub device: WindowsDevice,
     pub handle: usize,
 }
 
-/// Find all mouse devices in the system
+/// Find all mouse devices in the system. When there is none, what to do
+/// about it is printed.
 pub fn find_mouse_devices() -> Vec<MouseDeviceInfo> {
+    let mice = list_mouse_devices();
+    if mice.is_empty() {
+        eprintln!(
+            "\nNo mouse can be tested.\n{}\n",
+            NoRawInput::NoMouse.explain()
+        );
+    }
+    mice
+}
+
+fn list_mouse_devices() -> Vec<MouseDeviceInfo> {
     let mut mice = Vec::new();
 
     unsafe {
@@ -245,16 +264,14 @@ pub fn find_mouse_devices() -> Vec<MouseDeviceInfo> {
                 &mut name_size,
             );
 
-            let name = String::from_utf16_lossy(&name_buf)
+            let path = String::from_utf16_lossy(&name_buf)
                 .trim_end_matches('\0')
                 .to_string();
-
-            // Extract friendly name from path
-            let friendly_name = extract_friendly_name(&name);
+            let handle = device.hDevice as usize;
 
             mice.push(MouseDeviceInfo {
-                name: friendly_name,
-                handle: device.hDevice as usize,
+                device: windows_device(&path, handle as u64),
+                handle,
             });
         }
     }
@@ -262,60 +279,28 @@ pub fn find_mouse_devices() -> Vec<MouseDeviceInfo> {
     mice
 }
 
-/// Extract a user-friendly name from the device path
-fn extract_friendly_name(path: &str) -> String {
-    // Windows device paths look like:
-    // \\?\HID#VID_046D&PID_C52B&MI_00#7&2a1b3c&0&0000#{...}
-    // VID/PID identify the model; the instance ID after it tells two units
-    // of the same model apart (it depends on the port they are plugged in).
-    if let Some(hid_start) = path.find("HID#") {
-        let remainder = &path[hid_start + 4..];
-        if let Some((vid_pid, rest)) = remainder.split_once('#') {
-            let vid_pid = vid_pid.replace('&', " ");
-            return match rest.split('#').next().filter(|i| !i.is_empty()) {
-                Some(instance) => format!("Mouse ({}, instance {})", vid_pid, instance),
-                None => format!("Mouse ({})", vid_pid),
-            };
-        }
-    }
-
-    // Fallback: use a truncated path
-    if path.len() > 50 {
-        format!("Mouse ({}...)", &path[..47])
-    } else {
-        format!("Mouse ({})", path)
-    }
-}
-
 /// Select a mouse device interactively
 pub fn select_mouse() -> Option<MouseDevice> {
     let mice = find_mouse_devices();
 
     if mice.is_empty() {
-        println!();
-        println!("╔═══════════════════════════════════════════════════════════════╗");
-        println!("║                    No Mouse Devices Found                     ║");
-        println!("╠═══════════════════════════════════════════════════════════════╣");
-        println!("║ This usually means one of the following:                      ║");
-        println!("║                                                               ║");
-        println!("║ 1. No mouse connected - Check your USB connection             ║");
-        println!("║                                                               ║");
-        println!("║ 2. Mouse driver issue - Try reconnecting the device           ║");
-        println!("║                                                               ║");
-        println!("║ 3. Administrator access may be required for some devices      ║");
-        println!("╚═══════════════════════════════════════════════════════════════╝");
-        println!();
+        // The reason was printed by the search
         return None;
     }
 
     // For simplicity, select the first mouse (or let user choose if multiple)
     let selected = if mice.len() == 1 {
-        println!("Found mouse: {}", mice[0].name);
+        println!("Found mouse: {}", mice[0].device.info.label());
         &mice[0]
     } else {
         println!("Found {} mouse devices:\n", mice.len());
         for (i, mouse) in mice.iter().enumerate() {
-            println!("  {}. {}", i + 1, mouse.name);
+            println!(
+                "  {}. {} - {}",
+                i + 1,
+                mouse.device.info.label(),
+                mouse.device.location
+            );
         }
 
         println!("\nSelect device (1-{}), or 0 to cancel: ", mice.len());
@@ -362,6 +347,7 @@ pub fn select_mouse() -> Option<MouseDevice> {
 
     Some(MouseDevice {
         receiver,
+        info: selected.device.info.clone(),
         pending: VecDeque::new(),
         gone: false,
         wheel_remainder: 0,
