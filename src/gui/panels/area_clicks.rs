@@ -69,6 +69,8 @@ impl AreaClicks {
                 let t = self.secs(e.timestamp);
                 match e.kind {
                     RawInputKind::ButtonPress(b) if in_area => self.log.press(t, b.into()),
+                    // Not counted, but no lost click either
+                    RawInputKind::ButtonPress(_) => self.log.ignored_press(),
                     RawInputKind::ButtonRelease(b) => {
                         self.log.release(t, b.into());
                     }
@@ -105,6 +107,8 @@ impl AreaClicks {
                     self.log.release(t, button);
                 } else if in_area {
                     self.log.press(t, button);
+                } else {
+                    self.log.ignored_press();
                 }
             }
         }
@@ -118,7 +122,7 @@ impl AreaClicks {
     /// A row of buttons to choose from: the usual ones, and any other that
     /// was clicked.
     pub fn button_selector(&self, ui: &mut egui::Ui, selected: &mut MouseButton) {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label("Test Button:");
             let others = self.log.buttons().filter(|b| !BUTTONS.contains(b));
             for button in BUTTONS.into_iter().chain(others) {
@@ -146,6 +150,10 @@ impl AreaClicks {
         ))
     }
 }
+
+/// Said on the click pages that do not look for lost clicks.
+pub(super) const LOST_CLICKS_ELSEWHERE: &str =
+    "Lost clicks are not looked for here: the Click Response page does that.";
 
 /// Said in the instructions of the click pages.
 pub(super) fn nothing_counted_note() -> String {

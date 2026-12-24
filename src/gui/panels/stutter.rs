@@ -3,7 +3,7 @@
 //! Detects late motion reports (stutters) while the mouse moves fast. A mouse
 //! only reports once a whole count has accumulated, so slow movement,
 //! direction reversals and pauses legitimately leave gaps; only intervals
-//! during fast, steady movement are judged, against their median. The
+//! during fast, steady movement are judged, against the typical one. The
 //! decision logic is `mouse_testkit::analysis::stutter::StutterDetector`;
 //! this panel only collects raw input and draws the result.
 
@@ -22,6 +22,8 @@ use mouse_testkit::analysis::stutter::{
 
 /// Judged intervals kept for the graph and the export.
 const GRAPH_SAMPLES: usize = 200;
+/// Between the numbers: all five fit in the window as it opens.
+const STAT_GAP: f32 = 4.0;
 
 /// Seconds from `epoch` to `t`, negative when `t` is earlier.
 fn secs_since(epoch: Instant, t: Instant) -> f64 {
@@ -46,7 +48,7 @@ fn rating_color(rating: StutterRating) -> egui::Color32 {
 /// Panel for detecting mouse movement stutters.
 ///
 /// Feeds raw motion reports to a [`StutterDetector`] and shows the judged
-/// intervals, the median-based threshold and a rating.
+/// intervals, the threshold that follows from the typical one and a rating.
 pub struct StutterPanel {
     is_running: bool,
     detector: StutterDetector,
@@ -155,7 +157,7 @@ impl StutterPanel {
         ui.add_space(15.0);
 
         // Controls
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             if self.is_running {
                 if ui.button("Stop").clicked() {
                     self.is_running = false;
@@ -180,7 +182,7 @@ impl StutterPanel {
             );
             ui.label(
                 egui::RichText::new(format!(
-                    "the median interval, at least {:.1} ms (lower = more sensitive)",
+                    "the typical interval, at least {:.1} ms (lower = more sensitive)",
                     MIN_STUTTER_GAP_MS
                 ))
                 .weak()
@@ -196,7 +198,7 @@ impl StutterPanel {
 
         ui.add_space(20.0);
 
-        let median = self.detector.median_interval_ms();
+        let typical = self.detector.median_interval_ms();
         let threshold = self.detector.threshold_ms();
 
         // Main stats
@@ -220,12 +222,12 @@ impl StutterPanel {
                             .strong(),
                         );
                     });
-                    ui.add_space(30.0);
+                    ui.add_space(STAT_GAP);
 
                     ui.vertical(|ui| {
-                        ui.label(egui::RichText::new("Median Interval").weak().size(12.0));
+                        ui.label(egui::RichText::new("Typical Interval").weak().size(12.0));
                         ui.label(
-                            egui::RichText::new(match median {
+                            egui::RichText::new(match typical {
                                 Some(m) => format!("{:.3} ms", m),
                                 None => "-".to_string(),
                             })
@@ -233,7 +235,7 @@ impl StutterPanel {
                             .strong(),
                         );
                     });
-                    ui.add_space(30.0);
+                    ui.add_space(STAT_GAP);
 
                     ui.vertical(|ui| {
                         ui.label(egui::RichText::new("Threshold").weak().size(12.0));
@@ -245,7 +247,7 @@ impl StutterPanel {
                             .size(16.0),
                         );
                     });
-                    ui.add_space(30.0);
+                    ui.add_space(STAT_GAP);
 
                     let count = self.detector.stutter_count();
                     // The rating says what they mean: a dozen barely late
@@ -260,7 +262,7 @@ impl StutterPanel {
                                 .strong(),
                         );
                     });
-                    ui.add_space(30.0);
+                    ui.add_space(STAT_GAP);
 
                     ui.vertical(|ui| {
                         ui.label(
@@ -320,9 +322,9 @@ impl StutterPanel {
             .include_y(0.0)
             .show(ui, |plot_ui| {
                 plot_ui.line(line);
-                if let Some(m) = median {
+                if let Some(m) = typical {
                     plot_ui.hline(
-                        HLine::new("Median", m).color(egui::Color32::from_rgb(100, 255, 100)),
+                        HLine::new("Typical", m).color(egui::Color32::from_rgb(100, 255, 100)),
                     );
                 }
                 if let Some(t) = threshold {
@@ -340,7 +342,7 @@ impl StutterPanel {
         ui.horizontal(|ui| {
             ui.colored_label(egui::Color32::from_rgb(100, 200, 255), "■ Interval");
             ui.add_space(15.0);
-            ui.colored_label(egui::Color32::from_rgb(100, 255, 100), "■ Median");
+            ui.colored_label(egui::Color32::from_rgb(100, 255, 100), "■ Typical");
             ui.add_space(15.0);
             ui.colored_label(
                 egui::Color32::from_rgb(255, 100, 100),

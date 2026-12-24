@@ -7,8 +7,8 @@
 //! 2. the **sensor** samples the position at its own frame rate and turns it
 //!    into counts at the mouse's DPI, keeping the fraction of a count;
 //! 3. the **report format** limits how many counts fit in one report;
-//! 4. the **link** (USB, 2.4 GHz receiver, Bluetooth) decides when a report
-//!    can leave, and drops or delays some;
+//! 4. the **link** (USB, 2.4 GHz receiver, Bluetooth, low-energy receiver)
+//!    decides when a report can leave, and drops or delays some;
 //! 5. the **computer** stamps the report, a little late and unevenly.
 //!
 //! Everything is seeded, so a run is repeatable. Nothing here knows about the
@@ -71,6 +71,16 @@ pub enum Link {
         sample_hz: f64,
         miss: f64,
     },
+    /// A receiver whose own radio link is a low-energy one: the mouse can
+    /// send one report every `interval_ms`, and the computer, which asks the
+    /// receiver every `asked_ms`, collects it the next time. In a slot missed
+    /// with probability `miss` nothing comes; its counts go out in the next
+    /// one.
+    LowEnergyReceiver {
+        interval_ms: f64,
+        asked_ms: f64,
+        miss: f64,
+    },
 }
 
 impl Link {
@@ -83,6 +93,7 @@ impl Link {
                 sample_hz,
                 ..
             } => (1000.0 / interval_ms).min(sample_hz),
+            Link::LowEnergyReceiver { interval_ms, .. } => 1000.0 / interval_ms,
         }
     }
 }
@@ -136,6 +147,21 @@ impl Mouse {
             },
             limit: 2047,
             stamp_noise_us: 150.0,
+            ..Mouse::usb(name, dpi, 125.0)
+        }
+    }
+
+    /// A receiver with a low-energy link (as an office mouse's can be), read
+    /// on Windows in every USB frame, 1 ms apart. Like the other receivers'
+    /// links, it misses one slot in 100.
+    pub fn low_energy_receiver(name: &'static str, dpi: f64, interval_ms: f64) -> Self {
+        Mouse {
+            link: Link::LowEnergyReceiver {
+                interval_ms,
+                asked_ms: 1.0,
+                miss: 0.01,
+            },
+            stamp_noise_us: 120.0,
             ..Mouse::usb(name, dpi, 125.0)
         }
     }
@@ -248,6 +274,33 @@ pub fn reports(
                 }
                 for (i, (dx, dy)) in queue.drain(..).enumerate() {
                     push(&mut out, mouse, t0 + t + i as f64 * 0.000_35, dx, dy, rng);
+                }
+            }
+        }
+        Link::LowEnergyReceiver {
+            interval_ms,
+            asked_ms,
+            miss,
+        } => {
+            let (interval, asked) = (interval_ms / 1000.0, asked_ms / 1000.0);
+            // Where the slots fall between the times it is asked
+            let frames = rng.unit() * asked;
+            for k in 0..(secs / interval) as usize {
+                let t = (k as f64 + phase) * interval;
+                match link(t) {
+                    LinkState::Holds => continue,
+                    LinkState::Loses => {
+                        sensor.discard(t);
+                        continue;
+                    }
+                    LinkState::Up => {}
+                }
+                if rng.chance(miss) {
+                    continue;
+                }
+                if let Some((dx, dy)) = sensor.report(t) {
+                    let frame = ((t + frames) / asked).ceil() * asked - frames;
+                    push(&mut out, mouse, t0 + frame, dx, dy, rng);
                 }
             }
         }
@@ -747,6 +800,9 @@ pub fn fleet() -> Vec<Mouse> {
         Mouse::bluetooth("Bluetooth, 15 ms, two a time", 1000.0, 15.0, 133.0),
         Mouse::bluetooth("Bluetooth, 15 ms, one a time", 1000.0, 15.0, 66.7),
         Mouse::bluetooth("Bluetooth, 11.25 ms, 4000 DPI", 4000.0, 11.25, 89.0),
+        // Receivers with a low-energy link of their own
+        Mouse::low_energy_receiver("low-energy receiver, 7.5 ms", 1000.0, 7.5),
+        Mouse::low_energy_receiver("low-energy receiver, 11.25 ms", 1600.0, 11.25),
     ];
     // Computers that stamp less evenly: a busy USB hub, a virtual machine
     fleet.push(Mouse::usb("1 kHz behind a busy hub", 1600.0, 1000.0).noise_us(120.0));

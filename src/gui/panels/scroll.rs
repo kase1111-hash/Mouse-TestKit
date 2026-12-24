@@ -4,11 +4,15 @@
 //! `mouse_testkit::analysis::scroll`: notches reported in the wrong direction
 //! (encoder skipping) and a direction that never registers. Scrolling speed
 //! is shown but not rated, since it describes the hand rather than the wheel.
+//! How long the wheel keeps turning after a flick is timed and explained, and
+//! never called a fault: with its clicks switched on, a wheel made to spin
+//! freely stops like any other.
 //! Without raw input, up and down are the window system's, which a "natural
 //! scrolling" setting swaps, so a dead direction is then not named; and the
 //! wheel events only carry the display frame's time, too coarse to time a
-//! reversal, so skips are not judged (as in Auto Diagnostics). A run reads
-//! one input source: if it changes once notches were counted, the run ends.
+//! reversal or a spin, so neither is judged (as in Auto Diagnostics). A run
+//! reads one input source: if it changes once notches were counted, the run
+//! ends.
 
 use eframe::egui;
 use std::collections::VecDeque;
@@ -19,6 +23,10 @@ use super::clear_button;
 use crate::export::ScrollExport;
 use crate::input_bridge::{RawInputEvent, RawInputKind};
 use mouse_testkit::analysis::scroll::{WheelCheck, WheelVerdict, LOST_NOTCHES};
+
+/// Said instead of [`mouse_testkit::analysis::scroll::FreeSpin::title`]
+/// without raw input.
+const SPIN_NOT_MEASURED: &str = "Free spin not measured";
 
 pub struct ScrollPanel {
     is_running: bool,
@@ -117,7 +125,7 @@ impl ScrollPanel {
         ui.heading("Scroll Wheel Test");
         ui.add_space(5.0);
         ui.label(
-            "Counts wheel notches and checks for skipping (notches reported in the wrong direction) and a direction that does not register.",
+            "Counts wheel notches and checks for skipping (notches reported in the wrong direction) and a direction that does not register. Longest Spin is how long the wheel kept turning after a flick: for a wheel that can spin freely.",
         );
         if !has_bridge {
             ui.label(
@@ -296,6 +304,13 @@ impl ScrollPanel {
                                 .color(egui::Color32::YELLOW),
                         );
                     });
+                    ui.add_space(30.0);
+                    // What it means is said further down, out of view in a
+                    // small window, and the wheel under test scrolls there
+                    ui.vertical(|ui| {
+                        ui.label("Longest Spin");
+                        ui.label(egui::RichText::new(self.longest_spin()).size(24.0).strong());
+                    });
                 });
                 ui.add_space(5.0);
                 ui.label(egui::RichText::new(LOST_NOTCHES).weak());
@@ -388,6 +403,21 @@ impl ScrollPanel {
                 });
         }
 
+        // How long the wheel turns by itself: described, never a fault
+        if self.step_count > 0 {
+            ui.add_space(10.0);
+            let (title, message) = self.spin_text();
+            egui::Frame::dark_canvas(ui.style())
+                .inner_margin(15.0)
+                .corner_radius(8.0)
+                .show(ui, |ui| {
+                    ui.label("Longest Spin");
+                    ui.label(egui::RichText::new(title).size(18.0).strong());
+                    ui.add_space(5.0);
+                    ui.label(message);
+                });
+        }
+
         ui.add_space(20.0);
 
         // Instructions
@@ -409,6 +439,7 @@ impl ScrollPanel {
                     skip_ms
                 ));
                 ui.label("4. To find lost notches, press Reset and Start and roll the wheel slowly down by 10 clicks you can feel: Scroll Down should rise by 10 and Scroll Up stay the same (9 to 11 is fine on a high-resolution wheel). Then the same upwards");
+                ui.label("5. If your wheel can spin freely, switch its clicks off, flick it hard once and let go: Longest Spin shows how long it keeps turning (with raw input only)");
                 ui.add_space(5.0);
                 ui.label(
                     egui::RichText::new(
@@ -423,6 +454,9 @@ impl ScrollPanel {
             if has_bridge {
                 // Use raw input events from the input bridge (no hover check needed)
                 for event in raw_events {
+                    if event.lost_before {
+                        self.wheel.input_gap();
+                    }
                     if let RawInputKind::Scroll { delta } = &event.kind {
                         self.record(event.timestamp, *delta, true);
                     }
@@ -604,6 +638,25 @@ impl ScrollPanel {
         }
     }
 
+    /// How long the wheel turned after a flick, "-" without one or when it
+    /// cannot be timed.
+    fn longest_spin(&self) -> String {
+        let spin = self.wheel.free_spin().longest().filter(|_| self.run_raw);
+        spin.map_or("-".to_string(), |spin| spin.time())
+    }
+
+    /// Title and explanation of how long the wheel turns after a flick.
+    fn spin_text(&self) -> (String, String) {
+        if !self.run_raw {
+            return (
+                SPIN_NOT_MEASURED.to_string(),
+                "Timing how long the wheel keeps turning needs raw input: the system's wheel events only carry the time of the display frame.".to_string(),
+            );
+        }
+        let spin = self.wheel.free_spin();
+        (spin.title(), spin.text())
+    }
+
     /// What was checked, and what the notches do not tell.
     fn no_fault_text(&self) -> String {
         let w = &self.wheel;
@@ -655,6 +708,8 @@ impl ScrollPanel {
         let consistency =
             ((1.0 - self.wheel.skips as f64 / self.step_count as f64) * 100.0).round() as u32;
 
+        let spin = self.wheel.free_spin().longest().filter(|_| self.run_raw);
+
         Some(ScrollExport {
             total_steps: self.step_count,
             scroll_up: self.total_up,
@@ -668,6 +723,9 @@ impl ScrollPanel {
             skips_measured: self.run_raw,
             skip_window_ms: mouse_testkit::analysis::diagnostics::Config::default()
                 .scroll_reversal_ms,
+            longest_spin_secs: spin.map(|s| s.secs),
+            longest_spin_notches: spin.map(|s| s.notches),
+            free_spin: self.spin_text().0,
             verdict: self.export_verdict(),
         })
     }
@@ -770,6 +828,74 @@ mod tests {
         assert_eq!(export.skips, 8);
         assert_eq!(export.consistency_percent, 85);
         assert_eq!(export.verdict, "Wheel is skipping");
+    }
+
+    /// A wheel pushed at `ms` that then coasts: it starts at 100 notches a
+    /// second and stands still after 3 s.
+    fn coast(ms: u64, dir: i32) -> Vec<(u64, i32)> {
+        (0..=148)
+            .map(|i| 1.0 - (1.0 - i as f64 / 150.0).sqrt())
+            .map(|share| (ms + (3000.0 * share) as u64, dir))
+            .collect()
+    }
+
+    #[test]
+    fn a_wheel_that_turns_freely_is_timed() {
+        let mut panel = ScrollPanel::new();
+        panel.start_for_test();
+        let mut notches = coast(0, -1);
+        notches.extend(coast(5000, 1));
+        run(&mut panel, &notches);
+        assert_eq!(panel.verdict_text().0, "No skipping detected");
+        let (title, message) = panel.spin_text();
+        assert_eq!(title, "The wheel turned freely for 2.6 s");
+        assert!(message.contains("2.6 s (149 notches)"), "{}", message);
+        let export = panel.export().unwrap();
+        assert_eq!(export.free_spin, title);
+        assert_eq!(panel.longest_spin(), "2.6 s");
+        assert_eq!(export.longest_spin_notches, Some(149));
+        assert!((export.longest_spin_secs.unwrap() - 2.65).abs() < 0.01);
+    }
+
+    #[test]
+    fn a_wheel_that_stops_soon_is_no_fault() {
+        // Quick strokes on a wheel with clicks
+        let mut panel = ScrollPanel::new();
+        panel.start_for_test();
+        let notches: Vec<(u64, i32)> = (0..48)
+            .map(|i| (i * 20 + i / 8 * 250, if i < 24 { -1 } else { 1 }))
+            .collect();
+        run(&mut panel, &notches);
+        let (title, message) = panel.spin_text();
+        assert_eq!(title, "No free spin seen");
+        assert!(message.contains("0.1 s (8 notches)"), "{}", message);
+        assert!(message.contains("that is normal"), "{}", message);
+        assert!(message.contains("switch its clicks off"), "{}", message);
+        assert_eq!(panel.export().unwrap().verdict, "No skipping detected");
+    }
+
+    #[test]
+    fn a_spin_is_not_timed_across_lost_reports() {
+        let mut panel = ScrollPanel::new();
+        panel.start_for_test();
+        let start = Instant::now();
+        let events: Vec<RawInputEvent> = coast(0, -1)
+            .into_iter()
+            .enumerate()
+            .map(|(i, (ms, delta))| RawInputEvent {
+                kind: RawInputKind::Scroll { delta },
+                timestamp: start + Duration::from_millis(ms),
+                lost_before: i == 60,
+            })
+            .collect();
+        let ctx = egui::Context::default();
+        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let ctx = ui.ctx().clone();
+            panel.ui(ui, &ctx, &events, true);
+        });
+        // 0.68 s before the hole, 1.97 s after it
+        let secs = panel.export().unwrap().longest_spin_secs.unwrap();
+        assert!((1.9..2.0).contains(&secs), "{}", secs);
     }
 
     #[test]
@@ -889,6 +1015,9 @@ mod tests {
         let export = panel.export().unwrap();
         assert!(!export.skips_measured);
         assert_eq!(export.verdict, "Both directions register");
+        assert_eq!(export.free_spin, SPIN_NOT_MEASURED);
+        assert_eq!(panel.longest_spin(), "-");
+        assert_eq!(export.longest_spin_secs, None);
     }
 
     #[test]

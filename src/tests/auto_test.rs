@@ -385,10 +385,13 @@ fn measurements(report: &Report) -> Vec<String> {
         )
     });
     let clicks = format!(
-        "left {}, right {}, other {}; bounces {}, micro-presses {}, long holds {}, stuck {}; hold avg {:.0} ms / max {:.0} ms",
+        "left {}, right {}, other {}; possibly lost {}, bounces {}, micro-presses {}, long holds {}, stuck {}; hold avg {:.0} ms / max {:.0} ms",
         m.left_clicks,
         m.right_clicks,
         m.other_clicks,
+        report
+            .missing_clicks()
+            .unwrap_or_else(|| "not tested".to_string()),
         or_not_tested(report.bounce_events()),
         or_not_tested(report.micro_presses()),
         m.sticky_releases,
@@ -533,7 +536,7 @@ mod tests {
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(lines[0], "Verdict: INCONCLUSIVE");
         assert!(lines[1].starts_with("Not decided: every step - nothing was received"));
-        assert_eq!(lines[2], "Mouse: Spare Receiver (046D:C52B, USB)");
+        assert_eq!(lines[2], "Mouse: Spare Receiver (046D:C52B, USB receiver)");
         assert!(lines[3].starts_with("0 of 5 steps gave a result"));
         assert!(!text.contains('✓'), "{text}");
         // No single part is suspected, and an empty sum is no "-0.0 s"

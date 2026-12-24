@@ -24,6 +24,9 @@
 //!   was full is not.
 //! - Windows: reports are told apart by `RAWINPUTHEADER::hDevice` and stamped
 //!   when `WM_INPUT` is received (Raw Input carries no hardware timestamp).
+//!   Raw Input does not say what a mouse is called and finding out can take
+//!   seconds, so a device is announced under a plain name at once and
+//!   renamed later ([`BridgeMessage::Named`], `mouse_testkit::mouse_name`).
 //! - [`PointerCrossCheck`] notices when the window-system pointer keeps moving
 //!   while the measured device reports nothing (a touchpad, tablet or remote
 //!   session is driving the pointer), so the GUI does not present a silent
@@ -48,6 +51,8 @@ use std::sync::mpsc::TrySendError;
 
 pub use mouse_testkit::analysis::coalesce::EventCoalescer;
 use mouse_testkit::device::{DeviceInfo, NoRawInput};
+#[cfg(any(target_os = "windows", test))]
+use mouse_testkit::mouse_name::{self, Named, Request};
 #[cfg(target_os = "linux")]
 use mouse_testkit::types::{MouseButton, MouseEvent, TimedEvent};
 
@@ -164,6 +169,27 @@ impl InputDevice {
     }
 }
 
+/// A device goes by another name since the last [`InputBridge::poll`]. It is
+/// the same device.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Renamed {
+    /// Its [`InputDevice::unit`].
+    pub unit: String,
+    pub was: DeviceInfo,
+    pub now: DeviceInfo,
+}
+
+impl Renamed {
+    /// Put the new name into `info`, noted for the mouse `unit`, if that is
+    /// this mouse under its old name. Results of the unit under yet another
+    /// name keep it: that was the mouse behind the receiver at the time.
+    pub fn apply(&self, unit: Option<&str>, info: &mut DeviceInfo) {
+        if unit == Some(&self.unit) && *info == self.was {
+            info.clone_from(&self.now);
+        }
+    }
+}
+
 /// Which input the tests measure.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum DeviceChoice {
@@ -186,6 +212,14 @@ pub enum BridgeMessage {
     /// A mouse-capable device was found (also sent for devices present at
     /// start-up).
     Added(InputDevice),
+    /// What the device is really called. Dropped if the device has gone, or
+    /// if its ID (Windows uses them again) belongs to another `unit` now.
+    #[cfg_attr(target_os = "linux", allow(dead_code))]
+    Named {
+        id: DeviceId,
+        unit: String,
+        info: DeviceInfo,
+    },
     /// The device disconnected or failed; no more events will come from it.
     Removed(DeviceId),
     /// An event from a device.
@@ -370,6 +404,8 @@ pub struct InputBridge {
     receiver: mpsc::Receiver<BridgeMessage>,
     /// Connected devices, in `/dev/input/eventN` numeric order on Linux.
     devices: Vec<InputDevice>,
+    /// Devices renamed in the last poll.
+    renamed: Vec<Renamed>,
     selector: DeviceSelector,
     cross_check: PointerCrossCheck,
     /// Where reports of the measured device were lost in the last poll.
@@ -401,6 +437,7 @@ impl InputBridge {
         Self {
             receiver,
             devices: Vec::new(),
+            renamed: Vec::new(),
             selector: DeviceSelector::new(),
             cross_check: PointerCrossCheck::new(),
             gaps: Vec::new(),
@@ -426,6 +463,7 @@ impl InputBridge {
         let measured_before = self.selector.active();
         let mut events = Vec::new();
         self.gaps.clear();
+        self.renamed.clear();
         while let Ok(message) = self.receiver.try_recv() {
             match message {
                 BridgeMessage::Added(device) => {
@@ -433,6 +471,7 @@ impl InputBridge {
                     self.devices.push(device);
                     self.devices.sort_by_key(device_sort_key);
                 }
+                BridgeMessage::Named { id, unit, info } => self.rename(id, unit, info),
                 BridgeMessage::Removed(id) => {
                     self.devices.retain(|d| d.id != id);
                     self.selector.device_removed(id);
@@ -471,6 +510,21 @@ impl InputBridge {
             self.pending_gap = None;
         }
         events
+    }
+
+    fn rename(&mut self, id: DeviceId, unit: String, now: DeviceInfo) {
+        let is_it = |d: &&mut InputDevice| d.id == id && d.unit == unit && d.info != now;
+        if let Some(device) = self.devices.iter_mut().find(is_it) {
+            let was = std::mem::replace(&mut device.info, now.clone());
+            self.renamed.push(Renamed { unit, was, now });
+            self.devices.sort_by_key(device_sort_key);
+        }
+    }
+
+    /// The devices that got another name in the last [`Self::poll`], oldest
+    /// first: whatever has noted the old one has to be told.
+    pub fn renamed(&self) -> &[Renamed] {
+        &self.renamed
     }
 
     /// Where reports of the measured device were lost (the system dropped
@@ -1013,6 +1067,26 @@ fn windows_input_device(path: &str, id: DeviceId) -> InputDevice {
     }
 }
 
+/// Find out what the devices asked about are called and tell the GUI, until
+/// the raw input thread (which asks) or the GUI is gone. Runs on a thread of
+/// its own: the raw input thread stamps the reports and must never wait.
+#[cfg(any(target_os = "windows", test))]
+fn name_devices(
+    requests: &mpsc::Receiver<Request>,
+    sender: &SyncSender<BridgeMessage>,
+    look_up: impl FnMut(&Request) -> Named,
+) {
+    let again = &mouse_name::LOOK_AGAIN_AFTER;
+    mouse_name::serve(requests, again, look_up, |request, named| {
+        let message = BridgeMessage::Named {
+            id: request.id,
+            unit: request.path.clone(),
+            info: named.info,
+        };
+        sender.send(message).is_ok()
+    });
+}
+
 /// Which Raw Input handles the GUI has been told about.
 ///
 /// Windows can still deliver a `WM_INPUT` from a device after its
@@ -1110,10 +1184,11 @@ mod windows {
     ];
 
     /// Devices announced to the GUI and their wheel remainders.
-    #[derive(Default)]
     struct State {
         devices: DeviceRegistry,
         wheels: HashMap<DeviceId, WheelAccumulator>,
+        /// Asks for the devices' names.
+        names: mpsc::Sender<Request>,
     }
 
     /// The Raw Input device path (`\\?\HID#...`), if available.
@@ -1176,11 +1251,19 @@ mod windows {
             .collect()
     }
 
-    /// Announce a device to the GUI. Returns `false` if the GUI is gone.
+    /// Announce a device to the GUI, and ask for its name without waiting
+    /// for it. Returns `false` if the GUI is gone.
     unsafe fn add_device(id: DeviceId, sender: &EventSender, state: &mut State) -> bool {
         let path = device_path(id).unwrap_or_default();
         state.devices.add(id);
-        sender.send_control(BridgeMessage::Added(windows_input_device(&path, id)))
+        let device = windows_input_device(&path, id);
+        let plain = device.info.clone();
+        let gui_alive = sender.send_control(BridgeMessage::Added(device));
+        if gui_alive && !path.is_empty() {
+            // Without the naming thread the plain name stays
+            let _ = state.names.send(Request { id, path, plain });
+        }
+        gui_alive
     }
 
     /// Handle `WM_INPUT_DEVICE_CHANGE`. Returns `false` if the GUI is gone.
@@ -1293,8 +1376,13 @@ mod windows {
     }
 
     /// Create the hidden window, register for raw mouse input and pump
-    /// messages. Reports registration success through `ready` first.
-    pub(super) fn event_loop(sender: SyncSender<BridgeMessage>, ready: mpsc::Sender<bool>) {
+    /// messages. Reports registration success through `ready` first. Asks
+    /// for the devices' names through `names`.
+    pub(super) fn event_loop(
+        sender: SyncSender<BridgeMessage>,
+        ready: mpsc::Sender<bool>,
+        names: mpsc::Sender<Request>,
+    ) {
         unsafe {
             let class_name: Vec<u16> = "MouseTrapInputBridge\0".encode_utf16().collect();
             let hinstance = GetModuleHandleW(ptr::null());
@@ -1347,7 +1435,11 @@ mod windows {
             }
 
             let mut sender = EventSender::new(sender);
-            let mut state = State::default();
+            let mut state = State {
+                devices: DeviceRegistry::default(),
+                wheels: HashMap::new(),
+                names,
+            };
             for id in enumerate_mice() {
                 if !add_device(id, &sender, &mut state) {
                     let _ = ready.send(false);
@@ -1397,9 +1489,17 @@ impl InputBridge {
     pub fn start() -> Result<Self, NoRawInput> {
         let (sender, receiver) = mpsc::sync_channel(CHANNEL_CAPACITY);
         let (ready_sender, ready) = mpsc::channel();
+        let (names, requests) = mpsc::channel();
+        let named = sender.clone();
+        let naming = thread::Builder::new()
+            .name("input-bridge-names".into())
+            .spawn(move || name_devices(&requests, &named, mouse_name::windows::look_up));
+        if let Err(e) = naming {
+            eprintln!("InputBridge: mice keep their plain names: {e}");
+        }
         let thread = thread::Builder::new()
             .name("input-bridge-rawinput".into())
-            .spawn(move || windows::event_loop(sender, ready_sender))
+            .spawn(move || windows::event_loop(sender, ready_sender, names))
             .map_err(|_| NoRawInput::RegistrationFailed)?;
         if ready.recv() != Ok(true) {
             return Err(NoRawInput::RegistrationFailed);
@@ -1903,6 +2003,134 @@ mod tests {
         // A device whose arrival notice was missed is still picked up
         assert_eq!(devices.input_from(TRACKPOINT), InputSource::New);
         assert!(!devices.removal(TRACKPOINT));
+    }
+
+    const HID_MOUSE: &str = "#{378de44c-56ef-11d1-bc8c-00a0c91405dd}";
+
+    /// The bridge with a Bolt receiver under the handle `MOUSE`, and what
+    /// asks for its name.
+    fn bridge_with_receiver() -> (InputBridge, SyncSender<BridgeMessage>, Request) {
+        let (mut bridge, sender) = InputBridge::for_test();
+        let path = format!(r"\\?\HID#VID_046D&PID_C548&MI_01&Col01#8&2f0d&0&0000{HID_MOUSE}");
+        let device = windows_input_device(&path, MOUSE);
+        let request = Request {
+            id: MOUSE,
+            path,
+            plain: device.info.clone(),
+        };
+        sender.send(BridgeMessage::Added(device)).unwrap();
+        bridge.poll();
+        (bridge, sender, request)
+    }
+
+    fn named(request: &Request, name: &str) -> BridgeMessage {
+        BridgeMessage::Named {
+            id: request.id,
+            unit: request.path.clone(),
+            info: request.plain.with_name(name),
+        }
+    }
+
+    #[test]
+    fn a_device_is_renamed_once_its_name_is_known() {
+        let (mut bridge, sender, request) = bridge_with_receiver();
+        assert_eq!(bridge.devices()[0].info.name, "Logi Bolt receiver");
+        // In use already: the reports do not wait for the name
+        let press = ev(RawInputKind::ButtonPress(RawButton::Left), Instant::now());
+        sender
+            .send(BridgeMessage::Event(MOUSE, press.clone()))
+            .unwrap();
+        assert_eq!(bridge.poll().len(), 1);
+        let unit = bridge.active_device().unwrap().unit.clone();
+
+        // The receiver says nothing at first, then what is paired
+        let (ask, requests) = mpsc::channel();
+        ask.send(request.clone()).unwrap();
+        let naming = sender.clone();
+        let looking = thread::spawn(move || {
+            let mut looked = 0;
+            name_devices(&requests, &naming, |request| {
+                looked += 1;
+                let paired = looked == 2;
+                let name = if paired {
+                    "MX Master 3S"
+                } else {
+                    "Logi Bolt receiver"
+                };
+                Named {
+                    info: request.plain.with_name(name),
+                    settled: paired,
+                }
+            });
+        });
+        let waiting = Instant::now();
+        while bridge.renamed().is_empty() {
+            assert!(waiting.elapsed() < Duration::from_secs(20));
+            thread::sleep(Duration::from_millis(5));
+            bridge.poll();
+        }
+        // The raw input thread ends, and the naming thread with it
+        drop(ask);
+        looking.join().unwrap();
+
+        let device = bridge.active_device().expect("still measured");
+        assert_eq!(
+            device.info.label(),
+            "MX Master 3S (046D:C548, USB receiver)"
+        );
+        assert!(device.label().contains("MI_01 COL01"), "{}", device.label());
+        assert_eq!(device.unit, unit, "the same mouse for the settings");
+        assert_eq!(
+            bridge.renamed(),
+            [Renamed {
+                unit,
+                was: request.plain.clone(),
+                now: device.info.clone(),
+            }]
+        );
+        // Told once, and only when it changes something
+        sender.send(named(&request, "MX Master 3S")).unwrap();
+        bridge.poll();
+        assert!(bridge.renamed().is_empty());
+    }
+
+    #[test]
+    fn a_late_name_does_not_reach_another_device() {
+        let (mut bridge, sender, request) = bridge_with_receiver();
+        // Unplugged before the name was found
+        sender.send(BridgeMessage::Removed(MOUSE)).unwrap();
+        sender.send(named(&request, "MX Master 3S")).unwrap();
+        bridge.poll();
+        assert!(bridge.devices().is_empty() && bridge.renamed().is_empty());
+        // Windows gives its handle to another mouse
+        let path = format!(r"\\?\HID#VID_1532&PID_0084&MI_00#7&2a1b&0&0000{HID_MOUSE}");
+        let other = windows_input_device(&path, MOUSE);
+        sender.send(BridgeMessage::Added(other.clone())).unwrap();
+        sender.send(named(&request, "MX Master 3S")).unwrap();
+        bridge.poll();
+        assert_eq!(bridge.devices(), [other]);
+        assert!(bridge.renamed().is_empty());
+    }
+
+    #[test]
+    fn a_new_name_goes_where_the_old_one_was_noted() {
+        let info = |name| DeviceInfo::from_evdev(name, Connection::Usb, 0x046d, 0xc548);
+        let renamed = Renamed {
+            unit: "port 1".to_string(),
+            was: info("Mouse"),
+            now: info("MX Master 3S"),
+        };
+        for (unit, name, expected) in [
+            (Some("port 1"), "Mouse", "MX Master 3S"),
+            (Some("port 2"), "Mouse", "Mouse"),
+            (None, "Mouse", "Mouse"),
+            // Another mouse was paired with the receiver at the time
+            (Some("port 1"), "M650", "M650"),
+        ] {
+            let mut noted = info(name);
+            renamed.apply(unit, &mut noted);
+            assert_eq!(noted.name, expected, "{unit:?} {name}");
+        }
     }
 
     #[test]

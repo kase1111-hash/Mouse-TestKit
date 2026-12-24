@@ -17,7 +17,8 @@ use std::time::Instant;
 
 use super::accel::take_whole_points;
 use super::dpi_setting::DpiSetting;
-use crate::input_bridge::{RawInputEvent, RawInputKind};
+use crate::export::ExportFormat;
+use crate::input_bridge::{RawInputEvent, RawInputKind, Renamed};
 use crate::theme::ThemeColors;
 use mouse_testkit::analysis::diagnostics::{
     AutoTest, Config, Phase, Report, Severity, StepState, Verdict,
@@ -52,6 +53,8 @@ pub struct AutoTestPanel {
     no_lift: bool,
     /// What the next run measures, for its report (`Config::device`).
     device: Option<DeviceInfo>,
+    /// The user asked on this page to save the results.
+    export: Option<ExportFormat>,
 }
 
 /// Which input feeds the engine this frame.
@@ -178,7 +181,13 @@ impl AutoTestPanel {
             no_wheel: false,
             no_lift: false,
             device: None,
+            export: None,
         }
+    }
+
+    /// The kind of file the user asked to save the results as, once.
+    pub fn take_export(&mut self) -> Option<ExportFormat> {
+        self.export.take()
     }
 
     /// The mouse's DPI, for judging distances in mm. Until the user has
@@ -235,6 +244,14 @@ impl AutoTestPanel {
         self.measured = device.map(str::to_owned);
         if self.engine.is_running() && self.last_run_raw {
             self.engine.input_lost();
+        }
+    }
+
+    /// A mouse got its real name: a run on it goes on, and its report uses
+    /// the name.
+    pub fn mouse_renamed(&mut self, renamed: &Renamed) {
+        if let Some(device) = self.engine.device_mut() {
+            renamed.apply(self.run_mouse.as_deref(), device);
         }
     }
 
@@ -371,7 +388,11 @@ impl AutoTestPanel {
     pub fn ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, has_bridge: bool) {
         ui.heading("Auto Diagnostics");
         ui.add_space(5.0);
-        ui.label("Runs a short guided check-up and looks for faults by itself: phantom input, stutters, switch bounce, sticky buttons, scroll skips and lift-off jumps.");
+        // Not during a run: what to do, and the place to click, must be in view
+        // in the window as it opens
+        if !self.engine.is_running() {
+            ui.label("Runs a short guided check-up and looks for faults by itself: phantom input, stutters, switch bounce, lost clicks, sticky buttons, scroll skips and lift-off jumps.");
+        }
         if !has_bridge {
             ui.label(
                 egui::RichText::new(
@@ -417,14 +438,26 @@ impl AutoTestPanel {
                 {
                     self.start(has_bridge);
                 }
-                ui.add_space(10.0);
-                ui.label(
-                    egui::RichText::new(
-                        "Takes about one minute. Follow the instruction shown for each step.",
-                    )
-                    .weak()
-                    .size(11.0),
-                );
+                if self.engine.report().is_some() {
+                    for format in [ExportFormat::Json, ExportFormat::Csv] {
+                        let save = ui
+                            .button(format!("Save as {}", format.name()))
+                            .on_hover_text("Save the results of every test to a file");
+                        if save.clicked() {
+                            self.export = Some(format);
+                        }
+                    }
+                } else {
+                    // Beside the buttons above there is no room for it
+                    ui.add_space(10.0);
+                    ui.label(
+                        egui::RichText::new(
+                            "Takes about one minute. Follow the instruction shown for each step.",
+                        )
+                        .weak()
+                        .size(11.0),
+                    );
+                }
             }
         });
 
@@ -537,9 +570,8 @@ impl AutoTestPanel {
                     .color(egui::Color32::GREEN),
                 );
                 ui.add_space(8.0);
-                ui.label(
-                    egui::RichText::new(self.engine.config().instruction(status.phase)).size(18.0),
-                );
+                let instruction = self.engine.config().short_instruction(status.phase);
+                ui.label(egui::RichText::new(instruction).size(18.0));
                 ui.add_space(12.0);
                 ui.add(
                     egui::ProgressBar::new(status.progress as f32)
@@ -575,10 +607,14 @@ impl AutoTestPanel {
             ui.painter().text(
                 rect.center(),
                 egui::Align2::CENTER_CENTER,
-                "Point here and click",
+                "Point here and click in a steady beat",
                 egui::FontId::proportional(22.0),
                 egui::Color32::WHITE,
             );
+        }
+        if let Some(details) = status.phase.details() {
+            ui.add_space(8.0);
+            ui.label(egui::RichText::new(details).weak());
         }
 
         // Findings so far
@@ -805,6 +841,10 @@ impl AutoTestPanel {
                                 (
                                     "Clicks: micro presses",
                                     or_not_tested(report.micro_presses().map(|v| v.to_string())),
+                                ),
+                                (
+                                    "Clicks: possibly lost",
+                                    or_not_tested(report.missing_clicks()),
                                 ),
                                 ("Clicks: long holds", m.sticky_releases.to_string()),
                                 ("Clicks: stuck buttons", m.stuck_buttons.to_string()),
@@ -1263,6 +1303,29 @@ mod tests {
         ] {
             assert!(text_center(&out, &text).is_some(), "not shown: {text}");
         }
+    }
+
+    #[test]
+    fn a_finished_run_can_be_saved_from_its_own_page() {
+        let ctx = egui::Context::default();
+        let mut panel = AutoTestPanel::new();
+        let out = run_frame(&ctx, &mut panel, Vec::new());
+        assert!(text_center(&out, "Save as JSON").is_none(), "nothing yet");
+        panel.start_for_test(false);
+        let out = run_frame(&ctx, &mut panel, Vec::new());
+        assert!(text_center(&out, "Save as JSON").is_none(), "running");
+        panel.engine.abort();
+        for (label, format) in [
+            ("Save as JSON", ExportFormat::Json),
+            ("Save as CSV", ExportFormat::Csv),
+        ] {
+            let out = run_frame(&ctx, &mut panel, Vec::new());
+            let button = text_center(&out, label).expect(label);
+            click_at(&ctx, &mut panel, button, egui::PointerButton::Primary);
+            assert_eq!(panel.take_export(), Some(format));
+            assert_eq!(panel.take_export(), None, "asked once");
+        }
+        assert!(!panel.is_running());
     }
 
     #[test]

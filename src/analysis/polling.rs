@@ -11,11 +11,12 @@
 //! [`fast_intervals`] extracts them and [`read_rate`] turns them into a
 //! reading.
 //!
-//! The median of those intervals is the poll period. It hides polls that
-//! brought nothing (until half of them do), so a reading also counts the
-//! reports that really arrive, and tells a mouse that makes fewer reports
-//! than the computer asks for from one whose reports get lost (see
-//! [`Shortfall`]).
+//! The median of those intervals is the poll period. (With a slow radio link
+//! behind a USB receiver it is only near it: see [`without_frame_steps`].)
+//! It hides polls that brought nothing (until half of them do), so a reading
+//! also counts the reports that really arrive, and tells a mouse that makes
+//! fewer reports than the computer asks for from one whose reports get lost
+//! (see [`Shortfall`]).
 //!
 //! A Bluetooth mouse can deliver two or more reports at once, one connection
 //! event apart (see [`batched_delivery`]); its rate and steadiness are then
@@ -38,9 +39,10 @@ pub const MIN_FAST_INTERVALS: usize = 20;
 const MIN_WINDOW_MS: f64 = 100.0;
 
 /// The slowest rate a USB mouse runs at is 125 Hz; this leaves room for
-/// timing error. Below it a mouse is on Bluetooth, where one report per
-/// 7.5-15 ms connection interval (67-133 Hz) is normal, or is a USB mouse
-/// set to a low rate. No USB rate is named for such a reading, nor for one
+/// timing error. Below it a mouse is on a low-energy wireless link (Bluetooth,
+/// or a receiver that works like it), where one report per 7.5-15 ms
+/// connection interval (67-133 Hz) is normal, or is a USB mouse set to a low
+/// rate. No USB rate is named for such a reading, nor for one
 /// well above a USB rate, such as 133 Hz (see [`usb_nominal_rate`]).
 pub const USB_MIN_POLLING_HZ: u32 = 110;
 
@@ -227,7 +229,7 @@ pub fn window_hz(reports: &[(f64, i32, i32)]) -> Option<u32> {
 /// How often reports come during fast movement.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Reading {
-    /// Median interval (ms) between reports, or between deliveries when they
+    /// Typical interval (ms) between reports, or between deliveries when they
     /// arrive batched: the poll period.
     pub period_ms: f64,
     pub batching: Option<Batching>,
@@ -500,6 +502,7 @@ fn shortfall(intervals: &[FastInterval], period_ms: f64) -> Shortfall {
         Some(short) if fits(short) || !fits(one_poll) || one_poll > 1.7 * short => short,
         _ => one_poll,
     };
+    let poll = without_frame_steps(intervals, poll);
     // Lost at random, this share of the intervals would be over two polls
     let empty_polls = (1.0 - poll / mean).max(0.0);
     let at_random = empty_polls * empty_polls;
@@ -686,6 +689,82 @@ fn stamped_together(timed: &[FastInterval], period_ms: f64, mean_hz: f64, full: 
         && (period_ms < SHORTEST_POLL_MS || !half_missing())
 }
 
+/// The period (ms) of reports whose typical interval is `typical_ms`.
+///
+/// A receiver is asked for reports in the frames of the USB clock, 1 ms
+/// apart. One with a radio link that brings a report every 7.5 ms passes them
+/// on after 7 or 8 ms, and the median is one of the two or, with uneven time
+/// stamps, anything in between: 7.8 ms would read as a 125 Hz mouse. The
+/// average of the intervals of one period is right whatever the steps, and
+/// for a mouse on the USB clock it is the same as the median. Where periods
+/// are short the steps are the periods themselves (see [`shortfall`]).
+fn without_frame_steps(intervals: &[FastInterval], typical_ms: f64) -> f64 {
+    if typical_ms < MIN_EVENT_PERIOD_MS {
+        return typical_ms;
+    }
+    // Asked only every 4 ms, the same receiver passes them on after 4 or 8 ms
+    let wide = LONG_STEP_MS.min(LONG_STEP_SHARE * typical_ms);
+    let average = average_within(intervals, typical_ms, wide);
+    if is_steady_clock(intervals, typical_ms, wide, average) {
+        average
+    } else {
+        average_within(intervals, typical_ms, WITHIN_A_FRAME_MS)
+    }
+}
+
+/// An interval this near the typical one (ms) is as long, but for a frame
+/// more or less and a report that is stamped a little late. Two periods are
+/// further apart, and so are the slots of a Bluetooth link.
+const WITHIN_A_FRAME_MS: f64 = 2.5;
+
+/// The same with steps of 4 ms, the longest in which a port asks that are not
+/// the period itself, but less than this share of the typical interval. Two
+/// rates can be this close: see [`is_steady_clock`].
+const LONG_STEP_MS: f64 = 5.5;
+const LONG_STEP_SHARE: f64 = 0.65;
+
+/// Average of the intervals (ms) no further than `within` from `typical_ms`.
+fn average_within(intervals: &[FastInterval], typical_ms: f64, within: f64) -> f64 {
+    let (mut sum, mut n) = (0.0, 0.0);
+    for i in intervals {
+        if (i.ms - typical_ms).abs() <= within {
+            sum += i.ms;
+            n += 1.0;
+        }
+    }
+    if n > 0.0 {
+        sum / n
+    } else {
+        typical_ms
+    }
+}
+
+/// Whether the intervals within `within` of `typical_ms` are one period of
+/// `period_ms`, passed on in steps. A step makes one interval longer and a
+/// next one shorter, so that a few in a row take as many periods, give or take
+/// one step. A rate that goes up and down has several long ones in a row.
+fn is_steady_clock(
+    intervals: &[FastInterval],
+    typical_ms: f64,
+    within: f64,
+    period_ms: f64,
+) -> bool {
+    let (mut off, mut n) = (0, 0);
+    for w in intervals.windows(REPORTS_IN_A_ROW) {
+        let in_a_row = w[1..].iter().all(|i| i.follows);
+        if in_a_row && w.iter().all(|i| (i.ms - typical_ms).abs() <= within) {
+            let took: f64 = w.iter().map(|i| i.ms).sum();
+            off += usize::from((took - w.len() as f64 * period_ms).abs() > LONG_STEP_MS);
+            n += 1;
+        }
+    }
+    n >= MIN_ROWS && off * 10 <= n
+}
+
+/// Intervals in a row that are added up for it, and the fewest such sums.
+const REPORTS_IN_A_ROW: usize = 4;
+const MIN_ROWS: usize = 8;
+
 /// Rate reading from fast-movement intervals (see [`fast_intervals`]) and
 /// the intervals (ms) between all motion reports of the same stretch, both
 /// in arrival order. `None` when there are fewer than `min_intervals`, or
@@ -706,8 +785,9 @@ pub fn read_rate(fast: &[FastInterval], all_ms: &[f64], min_intervals: usize) ->
         Some(_) => (per_delivery(&fast), event_intervals_ms(all_ms)),
         None => (fast, all_ms.to_vec()),
     };
-    let period_ms = median_in_place(&mut timed.iter().map(|i| i.ms).collect::<Vec<_>>())
+    let median_ms = median_in_place(&mut timed.iter().map(|i| i.ms).collect::<Vec<_>>())
         .filter(|&ms| ms > 0.0)?;
+    let period_ms = without_frame_steps(&timed, median_ms);
     if period_ms >= MIN_EVENT_PERIOD_MS {
         // Catch-ups again, here without the gaps they followed
         all = all
@@ -914,11 +994,12 @@ pub fn usb_port_rate(shortfall: Shortfall, batched: bool) -> Option<u32> {
 
 /// What to do about reports that do not arrive at a poll rate of `port_hz`.
 pub fn loss_advice(port_hz: f64, batched: bool) -> &'static str {
-    // Bluetooth is slower than this. A faster rate that fits no USB one is a
-    // USB rate read badly, with that many reports missing
+    // Bluetooth, and a receiver like it, is slower than this. A faster rate
+    // that fits no USB one is a USB rate read badly, with that many reports
+    // missing
     let bluetooth = port_hz < 1000.0 / MIN_EVENT_PERIOD_MS && usb_nominal_rate(port_hz).is_none();
     if batched || bluetooth {
-        "Move the mouse closer to the computer and away from other wireless devices, charge it, and re-pair it if this stays."
+        "Move the mouse closer to the computer or its receiver and away from other wireless devices, charge it, and re-pair it if this stays."
     } else if port_hz >= 1500.0 {
         "Plug the mouse or its receiver straight into the computer (no hub), keep the receiver close to the mouse and close heavy programs. If it stays, choose a lower polling rate."
     } else {
@@ -950,9 +1031,20 @@ pub fn rate_notes(
     let port_named = apart.is_some() && usb_port_rate(shortfall, batched).is_some();
     if (arriving < USB_MIN_POLLING_HZ as f64 && !port_named) || (apart.is_none() && !batched) {
         let hint = || usb_nominal_rate(poll_hz).and_then(low_setting_hint);
-        notes.extend(no_usb_rate_note(arriving).or_else(hint).map(str::to_string));
+        let rate = apart.map_or(poll_hz, |hz| rate_without_loss(hz, shortfall));
+        notes.extend(no_usb_rate_note(rate).or_else(hint).map(str::to_string));
     }
     notes
+}
+
+/// The rate (Hz) to explain when `arriving_hz` reports a second arrive: the
+/// one the mouse is asked at when reports get lost. What is left of them is
+/// no pace that is normal for some mice.
+pub fn rate_without_loss(arriving_hz: f64, shortfall: Shortfall) -> f64 {
+    match shortfall {
+        Shortfall::Loss { port_hz } => port_hz,
+        _ => arriving_hz,
+    }
 }
 
 /// Fast movement (ms) and fewest intervals in a stretch of [`RateWatch`]. The
@@ -1318,37 +1410,57 @@ pub fn rate_hz(intervals_ms: &[f64], min_samples: usize) -> Option<u32> {
 /// and still be named that rate. The host polls a USB mouse on its own
 /// frame clock (1 ms, or 125 us at high speed), so a missed or late report
 /// can lengthen an interval but none is shorter than the poll; the median
-/// keeps timestamp noise to a percent or two. A 7.5 ms Bluetooth
-/// connection interval reads 133 Hz, 6.7% above 125.
+/// keeps timestamp noise to a percent or two.
 const MAX_ABOVE_NOMINAL: f64 = 0.04;
 
 /// ... and how far below. A link that loses a third of its reports at
 /// 8 kHz still reads within 7% of it; the next real rates below a standard
-/// one are 8.75 ms Bluetooth intervals (114 Hz, 8.6% below 125), PS/2 mice
-/// (200 Hz) and firmware with rates of its own.
+/// one are PS/2 mice (200 Hz) and firmware with rates of its own.
 const MAX_BELOW_NOMINAL: f64 = 0.08;
+
+/// The same two for 125 Hz, where the reading is an average (see
+/// [`without_frame_steps`]): over a second it is within 1% for a mouse on
+/// the USB clock, or 2% on a computer that stamps reports a millisecond
+/// late. Low-energy wireless links are close by on both sides: a connection
+/// interval of 7.5 ms reads 133 Hz, 6.7% above, one of 8.75 ms 114 Hz, 8.6%
+/// below, or a little more when it is read unevenly.
+const MAX_ABOVE_125_HZ: f64 = 0.025;
+const MAX_BELOW_125_HZ: f64 = 0.04;
 
 /// The standard USB rate a measurement corresponds to, or `None` when none
 /// does: below [`USB_MIN_POLLING_HZ`] (there "nominal 125 Hz" would read as
 /// a USB mouse running slow, while the rate is normal for Bluetooth), and
-/// when it is not close to the nearest one (see [`MAX_ABOVE_NOMINAL`] and
-/// [`MAX_BELOW_NOMINAL`]).
+/// when it is not close to the nearest one (see [`MAX_ABOVE_NOMINAL`],
+/// [`MAX_BELOW_NOMINAL`] and [`MAX_ABOVE_125_HZ`]).
 pub fn usb_nominal_rate(hz: f64) -> Option<u32> {
     let nominal = nominal_rate(hz);
-    let above = hz / nominal as f64 - 1.0;
-    (hz >= USB_MIN_POLLING_HZ as f64 && (-MAX_BELOW_NOMINAL..=MAX_ABOVE_NOMINAL).contains(&above))
+    let close = match nominal {
+        125 => -MAX_BELOW_125_HZ..=MAX_ABOVE_125_HZ,
+        _ => -MAX_BELOW_NOMINAL..=MAX_ABOVE_NOMINAL,
+    };
+    close
+        .contains(&(hz / nominal as f64 - 1.0))
         .then_some(nominal)
+}
+
+/// Whether a rate (Hz) from [`USB_MIN_POLLING_HZ`] up is the pace of a
+/// low-energy wireless link: a report every 7.5 ms (133 Hz) or 8.75 ms (114
+/// Hz), give or take what the time stamps add. The rates in between that a
+/// USB mouse reads at are named first (see [`usb_nominal_rate`]).
+fn is_low_energy_pace(hz: f64) -> bool {
+    hz <= 1000.0 / SHORTEST_CONNECTION_MS * (1.0 + MAX_ABOVE_NOMINAL)
 }
 
 /// Why no standard USB rate is named for a measured rate; `None` when one
 /// is. Deliveries of batched reports are never a USB rate: say that instead.
+/// Only the pace is known, not what kind of link the mouse is on.
 pub fn no_usb_rate_note(hz: f64) -> Option<&'static str> {
     if usb_nominal_rate(hz).is_some() {
         None
     } else if hz < USB_MIN_POLLING_HZ as f64 {
-        Some("Under 110 Hz no USB rate fits. That is normal for a Bluetooth mouse, which reports once per connection interval (about 67-133 Hz), and a PS/2 mouse can run at 100 Hz. A USB mouse, wired or with a receiver, should report 125 Hz or more: check its polling rate setting.")
-    } else if hz < 160.0 {
-        Some("No standard USB rate fits this reading. A Bluetooth mouse reports once per connection interval: 7.5 ms gives 133 Hz, 8.75 ms gives 114 Hz.")
+        Some("Under 110 Hz no USB rate fits. That is normal for a mouse on a low-energy wireless link (Bluetooth, or a receiver that works like it), which reports about 67-133 times a second, and a PS/2 mouse can run at 100 Hz. A wired mouse, or one with a gaming receiver, should report 125 Hz or more: check its polling rate setting.")
+    } else if is_low_energy_pace(hz) {
+        Some("No USB rate fits this reading. It is the pace of a low-energy wireless link: Bluetooth, or a receiver that works like it, brings a report every 7.5 ms (133 Hz) or 8.75 ms (114 Hz). That is normal for an office mouse, and no setting raises it. A gaming mouse can be faster on its cable or its own receiver.")
     } else if (190.0..=210.0).contains(&hz) {
         Some("No standard USB rate (125, 250, 500, 1000 Hz and up) fits this reading. A mouse on a PS/2 port can report 200 times a second, and some mice use rates of their own.")
     } else {
@@ -1600,7 +1712,10 @@ mod tests {
         assert_eq!(usb_nominal_rate(109.9), None);
         // 8.75 ms connection interval
         assert_eq!(usb_nominal_rate(114.0), None);
-        assert_eq!(usb_nominal_rate(118.0), Some(125));
+        // ... read unevenly
+        assert_eq!(usb_nominal_rate(116.0), None);
+        assert_eq!(usb_nominal_rate(118.0), None);
+        assert_eq!(usb_nominal_rate(122.0), Some(125));
         assert_eq!(usb_nominal_rate(986.0), Some(1000));
         // A USB rate is never measured well above itself: 133 Hz is a
         // Bluetooth mouse on a 7.5 ms connection interval
@@ -1615,6 +1730,43 @@ mod tests {
         assert_eq!(usb_nominal_rate(7463.0), Some(8000));
         assert_eq!(usb_nominal_rate(200.0), None);
         assert_eq!(usb_nominal_rate(3200.0), None);
+    }
+
+    #[test]
+    fn test_a_low_energy_link_through_usb_frames_is_not_125_hz() {
+        // A report ready every `period` ms leaves with the next USB frame,
+        // stamped up to 0.3 ms late, and one slot in 30 stays empty
+        let read = |period: f64, slots: usize| {
+            let reports: Vec<(f64, i32, i32)> = (0..slots)
+                .filter(|i| i % 30 != 7)
+                .map(|i| (i as f64 * period).ceil() + (i * 7 % 11) as f64 * 0.03)
+                .map(|ms| (ms, 40, 3))
+                .collect();
+            let (fast, all) = fast_intervals(&reports);
+            1000.0 / read_rate(&fast, &all, 20).expect("a reading").period_ms
+        };
+        for slots in [40, 130, 1300] {
+            let link = read(7.5, slots);
+            assert!((link - 133.3).abs() < 2.0, "{slots}: {}", link);
+            assert_eq!(usb_nominal_rate(link), None, "{slots}");
+            let usb = read(8.0, slots);
+            assert!((usb - 125.0).abs() < 1.5, "{slots}: {}", usb);
+            assert_eq!(usb_nominal_rate(usb), Some(125), "{slots}");
+        }
+        // Of two rates that take turns the average is neither, however close
+        let mut ms = 0.0;
+        let reports: Vec<(f64, i32, i32)> = (0..1300)
+            .map(|i| {
+                ms += if i % 45 < 27 { 7.5 } else { 11.25 };
+                (ms, 40, 3)
+            })
+            .collect();
+        let (fast, all) = fast_intervals(&reports);
+        let hz = 1000.0 / read_rate(&fast, &all, 20).expect("a reading").period_ms;
+        assert!((hz - 133.3).abs() < 1.0, "{hz}");
+        let note = no_usb_rate_note(read(7.5, 1300)).unwrap();
+        assert!(note.contains("no setting raises it"), "{note}");
+        assert!(note.contains("a receiver that works like it"), "{note}");
     }
 
     #[test]

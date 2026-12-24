@@ -13,8 +13,8 @@ Mouse TRAP is a comprehensive mouse testing utility designed to analyze and diag
 | Specification | Description |
 |---------------|-------------|
 | Function | Guided one-minute check-up that looks for faults automatically |
-| Steps | Rest (2 s settle + 5 s), Movement (10 s of fast movement, up to 12 s), Clicks (20 s, or longer while clicks keep coming, up to 45 s), Scroll (up to 12 s), Lift (10 s); each ends on its own once enough data is collected or its time is up. Scroll and Lift can be left out before the run for a mouse without a wheel or a trackball |
-| Detects | **At rest** (test 11 rules): a cursor that jumps by itself, drift, trembling, phantom clicks (1 = warning, 2+ more than 0.5 s apart = fault) and phantom scrolls. **Moving** (test 1 rules): stutters by the time lost to them (up to 1% = info, up to 5% or repeatedly 4+ ms late = warning, more = fault), freezes of 0.1-3 s (1 = info, 2+ = warning), abrupt stops (2+ = undecided), lost reports (warning when 80% or less of the port's rate arrive), a report rate that changes (test 2 rule, warning), a rate under 60 Hz (warning; 60-110 Hz is only noted: normal for Bluetooth and PS/2), clipping. **Clicks** (tests 5 and 10 rules, every button): bounces (1-2 = warning, 3+ = fault), late releases, presses under 3 ms, buttons still down at the end. **Wheel** (test 12 rules): skips (1-2 = warning, 3+ = fault), lone wrong-way notches. **Lift** (test 6 rules): 2+ jumps no hand could make = warning |
+| Steps | Rest (2 s settle + 5 s), Movement (10 s of fast movement, up to 12 s), Clicks (20 s, or longer while clicks keep coming, up to 60 s), Scroll (up to 12 s), Lift (10 s); each ends on its own once enough data is collected or its time is up. Scroll and Lift can be left out before the run for a mouse without a wheel or a trackball |
+| Detects | **At rest** (test 11 rules): a cursor that jumps by itself, drift, trembling, phantom clicks (1 = warning, 2+ more than 0.5 s apart = fault) and phantom scrolls. **Moving** (test 1 rules): stutters by the time lost to them (up to 1% = info, up to 5% or repeatedly 4+ ms late = warning, more = fault), freezes of 0.1-3 s (1 = info, 2+ = warning), abrupt stops (2+ = undecided), lost reports (warning when 80% or less of the port's rate arrive), a report rate that changes (test 2 rule, warning), a rate under 60 Hz (warning; 60-110 Hz is only noted: normal for a low-energy wireless link and PS/2), clipping. **Clicks** (tests 5 and 10 rules, every button): bounces (1-2 = warning, 3+ = fault), late releases, presses under 3 ms, buttons still down at the end, gaps in a steady beat that a lost click would leave (1 = info, 2+ = undecided). **Wheel** (test 12 rules): skips (1-2 = warning, 3+ = fault), lone wrong-way notches. **Lift** (test 6 rules): 2+ jumps no hand could make = warning |
 | Output | Verdict (Healthy / Needs attention / Fault detected / Inconclusive; without raw input at best "No fault found (limited check)"), the steps without a result and why, findings with severity and explanation, what is not covered, raw measurements; included in JSON/CSV export. A button or scroll direction that registered nothing, too little fast movement, or an aborted run gives Inconclusive, never Healthy. Stutters and lost reports in the faster stretches are reported even when the step as a whole shows no polling rate |
 | Availability | GUI panel and CLI menu option 13 (device timestamps per report). Without raw input (macOS) the Movement and Lift steps are left out and bounce, short-press and scroll-skip checks are not judged |
 
@@ -23,7 +23,7 @@ Mouse TRAP is a comprehensive mouse testing utility designed to analyze and diag
 | Specification | Description |
 |---------------|-------------|
 | Function | Detects mouse movement stutter and irregularities |
-| Method | Judges report intervals only during fast, steady movement (slow movement, reversals and pauses legitimately skip polls; the small reports of a hand slowing to a brief stop are left out); stutter = more than the chosen multiple (default 2.5x) of the median interval and at least 2.5 ms. Batched (Bluetooth) delivery is judged per delivery |
+| Method | Judges report intervals only during fast, steady movement (slow movement, reversals and pauses legitimately skip polls; the small reports of a hand slowing to a brief stop are left out); stutter = more than the chosen multiple (default 2.5x) of the typical interval (see Measurement under test 2) and at least 2.5 ms. Batched (Bluetooth) delivery is judged per delivery |
 | Rating | By the share of time lost to late reports: up to 1% Good, up to 5% Fair, above Poor; at most Good when more than a tenth of the reports never arrive, at most Fair from a fifth or when the report rate changed. 3 s of fast movement are needed |
 | Freezes | A gap of 0.1-1 s (Auto Diagnostics: 0.1-3 s) that begins at full speed, after which the held-back counts arrive within two reports, or the reports go on at full speed with the movement lost; 2+ rate the session at least Fair. With the DPI known, a slower gap counts too when stopping and starting would have needed more than 60 m/s^2 and the held-back movement arrives; with the movement lost it is an abrupt stop, as a mouse lifted at the edge of the pad looks the same. The DPI is not used for this when **Cannot be lifted** is ticked on the Auto Diagnostics page: a finger stops a ball faster than a hand stops a mouse. Several abrupt stops leave the result inconclusive. Gaps the hand slowed down for are only told |
 | Clipping | Fast reports pinned at 127, 255 (PS/2), 2047 or 32767 counts with none larger. A limit of the report format, not a stutter; a warning only when the known DPI puts it below 30 cm/s |
@@ -35,10 +35,10 @@ Mouse TRAP is a comprehensive mouse testing utility designed to analyze and diag
 | Specification | Description |
 |---------------|-------------|
 | Function | Displays real-time mouse polling rate |
-| Measurement | Hz (polls per second), from the median interval of fast movement only (slow movement and reversals skip polls); deliveries per second when a Bluetooth mouse delivers reports in batches; GUI and CLI. Reports really arriving per second are shown beside it when they differ by more than 10%, with the reason (the mouse's own slower clock, reports being lost, or reports handed over in groups by the computer). No rate is shown when the movement was too slow to fill every poll, or for a rate no mouse can have; a reading needs 0.1 s of fast movement |
+| Measurement | Hz (polls per second), from the median interval of fast movement only (slow movement and reversals skip polls), or for intervals of 5 ms and more the average of those near the median: within 2.5 ms, or 5.5 ms when they are one steady period passed on in steps (a low-energy receiver passes 7.5 ms reports on after 7 or 8 ms, or after 4 or 8 ms); deliveries per second when a Bluetooth mouse delivers reports in batches; GUI and CLI. Reports really arriving per second are shown beside it when they differ by more than 10%, with the reason (the mouse's own slower clock, reports being lost, or reports handed over in groups by the computer). No rate is shown when the movement was too slow to fill every poll, or for a rate no mouse can have; a reading needs 0.1 s of fast movement |
 | Own pace | "The mouse sets this pace itself" is only said when gaps over 3.5 polls take up at most 5% of the time, a shortfall of 5% or more remains and nothing else is wrong with the movement |
 | Changing rate | Fast movement is read in stretches of 0.4 s; two rates at least 1.5x apart that each hold for two stretches are both named, with the causes. Reports at the lower rate are then not counted as stutters |
-| Common Values | 125Hz, 250Hz, 500Hz, 1000Hz, 2000Hz, 4000Hz, 8000Hz; a USB rate is named from 8% below to 4% above it, and never under 110 Hz (normal for Bluetooth and PS/2) |
+| Common Values | 125Hz, 250Hz, 500Hz, 1000Hz, 2000Hz, 4000Hz, 8000Hz; a USB rate is named from 8% below to 4% above it (125 Hz: from 4% below to 2.5% above), and never under 110 Hz (normal for a low-energy wireless link and PS/2). 114 and 133 Hz are named as the pace of such a link: Bluetooth or a receiver that works like it |
 | Use Case | Verifying advertised polling rates and consistency |
 
 ### 3. USB Conflict Detection
@@ -55,13 +55,15 @@ Mouse TRAP is a comprehensive mouse testing utility designed to analyze and diag
 |---------------|-------------|
 | Function | Measures click reaction time (human reaction plus display and input delay, not the mouse's own latency) |
 | Measurement | Milliseconds (ms) |
+| GUI page | Counts clicks and measures hold times and clicks per second instead, and looks for lost clicks |
+| Lost clicks | (GUI page, CLI test 5, Auto Diagnostics.) Judged per button by the beat of the clicking, taken from up to 5 gaps on either side: a gap of 2 or 3 beats among even ones = a click may be missing, named by the click before it. No result with fewer than 7 gaps in a row or 4 ordinary beats, clicks over 16% off the beat on average (down to 11% with few clicks or many long gaps), or many gaps of other lengths. Other long gaps are named as the hand's ("No clear sign"): any other length, slower stretches at the start, the end or for 3 and more beats, a single gap of 3 beats, a held button. Not judged: gaps across lost input or another button's click, late clicks delivered together by the link. Never a fault, because a hand can skip a beat: 2+ gaps, and more than 1 in 40 beats, leave the result open |
 | Use Case | Checking that clicks register and gauging overall reaction time |
 
 ### 5. Click Stickiness Test
 
 | Specification | Description |
 |---------------|-------------|
-| Function | Tests for stuck or delayed click release |
+| Function | Tests for stuck or delayed click release; the CLI test also looks for lost clicks (see test 4), and 2+ gaps (in long runs more than 1 in 40 beats) make it inconclusive |
 | Detection | Per button (left, right, middle, side and further ones), from 10 clicks: two or more holds over 250 ms and over 2.5x the button's quick clicks that stand apart from the other clicks, or are over 5x as long = releases late; one is taken as the hand; a button down for over 1 s = possibly stuck |
 | Use Case | Diagnosing worn or faulty mouse switches |
 
@@ -126,8 +128,9 @@ Mouse TRAP is a comprehensive mouse testing utility designed to analyze and diag
 | Specification | Description |
 |---------------|-------------|
 | Function | Counts wheel notches and checks for encoder faults |
-| Measurement | Notch count each way, speed (not rated), direction changes |
+| Measurement | Notch count each way, speed (not rated), direction changes, longest spin after a flick (seconds and notches; raw input only) |
 | Detection | Notches reversed within 60 ms while the wheel turns on (skipping, raw input only; 1-2 = possible, 3+ = fault), lone wrong-way notches at a slower pace (possible), notches that come back as the wheel stops (left open), a direction that never registers; lost notches are checked by the user counting detents |
+| Free spin | After a flick (5 notches within 0.15 s) and with no sign of a new push. Turned freely: at least 2 s, with 25 notches in the first half second or 75 in all, slowing down (or 120 at any pace). Ran on: 30 notches within the first second, slowing down (or 45 at any pace); more than one push of a finger, less than a free wheel usually does. Otherwise 1 s or more is not clear, and less is normal for an ordinary wheel. A lone wrong-way report during a spin does not end it. Never a fault |
 | Availability | GUI only |
 | Use Case | Validating scroll wheel reliability and encoder quality |
 
@@ -138,6 +141,15 @@ Mouse TRAP is a comprehensive mouse testing utility designed to analyze and diag
 | Function | Executes complete test suite sequentially |
 | Coverage | CLI tests 1, 2 and 4-11 with a summary of what each found; Auto Diagnostics, the USB scanner and the scroll wheel are not part of it |
 | Use Case | Full mouse performance validation |
+
+### Mouse Identification
+
+| Specification | Description |
+|---------------|-------------|
+| Shown | Name, vendor and product ID, connection (USB, USB receiver, Bluetooth, PS/2); in the GUI, the CLI, reports and JSON/CSV exports. Never a serial number, Bluetooth address or system path |
+| Linux | The name the kernel gives |
+| Windows | USB: the mouse's own strings. Bluetooth: the name in the device list, else the model number. Logitech Bolt, Unifying and Lightspeed receivers: the paired devices, read from the receiver (HID++ 1.0 register 0xB5, never written) until the list comes out the same twice in a row, as other programs ask it too. Several mice paired: the name lists up to two and counts the rest, as Windows does not tell them apart |
+| Look-up | On its own thread, up to 4 times within about 15 s; a test does not wait for it and does not end by it. The CLI waits at most 3 s. Without an answer: the receiver's name, or "Mouse" (with the maker if known) and the ID |
 
 ---
 

@@ -20,7 +20,7 @@ use super::clear_button;
 use super::dpi_setting::DpiSetting;
 use super::measured_mouse::{self, MeasuredMouse};
 use crate::export::{JitterExport, JitterSampleExport};
-use crate::input_bridge::{RawInputEvent, RawInputKind};
+use crate::input_bridge::{RawInputEvent, RawInputKind, Renamed};
 
 /// Seconds between clicking "Take Sample" and the start of recording: time to
 /// release the button and take the hand off the mouse.
@@ -217,6 +217,14 @@ impl JitterPanel {
     pub fn input_changed(&mut self, mouse: &MeasuredMouse) {
         self.end_sample_for_input();
         self.mouse = mouse.clone();
+    }
+
+    /// A mouse got its real name: the samples taken with it use it too.
+    pub fn mouse_renamed(&mut self, renamed: &Renamed) {
+        let taken_with = self.samples.iter_mut().map(|s| &mut s.mouse);
+        for mouse in taken_with.chain([&mut self.mouse, &mut self.last_sampled]) {
+            mouse.renamed(renamed);
+        }
     }
 
     fn end_sample_for_input(&mut self) {
