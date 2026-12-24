@@ -7,12 +7,12 @@
 
 use eframe::egui;
 
-use super::area_clicks::{nothing_counted_note, AreaClicks};
+use super::area_clicks::{nothing_counted_note, AreaClicks, LOST_CLICKS_ELSEWHERE};
 use super::{clear_button, input_changed_notice};
 use crate::config::DOUBLE_CLICK_THRESHOLD_RANGE;
 use crate::export::{capitalised, DoubleClickButtonExport, DoubleClickExport};
 use crate::input_bridge::RawInputEvent;
-use mouse_testkit::analysis::clicks::{by_button, PressPair, LOST_CLICKS};
+use mouse_testkit::analysis::clicks::{by_button, PressPair};
 use mouse_testkit::analysis::diagnostics::{bounce_verdict, BounceVerdict, Config as DiagConfig};
 
 /// Two presses of a button up to this far apart count as a double-click in
@@ -227,7 +227,7 @@ impl DoubleClickPanel {
                     ui.label(button_line(button, self.run_raw));
                 }
                 ui.add_space(5.0);
-                ui.label(egui::RichText::new(LOST_CLICKS).weak());
+                ui.label(egui::RichText::new(LOST_CLICKS_ELSEWHERE).weak());
             });
 
         ui.add_space(20.0);

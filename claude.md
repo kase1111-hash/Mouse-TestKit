@@ -57,7 +57,7 @@ src/
 │   ├── mod.rs
 │   ├── acceleration.rs       # Slow-vs-fast stroke comparison
 │   ├── angle_snap.rs         # Stroke straightness / snapping detection
-│   ├── clicks.rs             # Clicks, bounces and holds per button (ClickLog)
+│   ├── clicks.rs             # Clicks, bounces, holds and lost clicks per button (ClickLog)
 │   ├── coalesce.rs           # Merges evdev REL_X/REL_Y into one report
 │   ├── diagnostics.rs        # Auto Diagnostics engine (phases, findings, report)
 │   ├── dpi.rs                # DPI verdict and the parsers for typed DPIs and distances
@@ -117,6 +117,7 @@ tests/                        # Whole-program tests on simulated mice
 ├── fleet_rest_lift.rs        # Rest and lift steps
 ├── fleet_buttons_wheel.rs    # Clicks and wheel
 ├── fleet_precision.rs        # DPI, acceleration, angle snapping
+├── click_rhythm.rs           # Lost clicks: rates on a model of the hand
 └── fleet_reports.rs          # What the report says around the findings
 ```
 

@@ -14,7 +14,7 @@ Mouse TRAP is a comprehensive mouse testing utility designed to analyze and diag
 |---------------|-------------|
 | Function | Guided one-minute check-up that looks for faults automatically |
 | Steps | Rest (2 s settle + 5 s), Movement (10 s of fast movement, up to 12 s), Clicks (20 s, or longer while clicks keep coming, up to 45 s), Scroll (up to 12 s), Lift (10 s); each ends on its own once enough data is collected or its time is up. Scroll and Lift can be left out before the run for a mouse without a wheel or a trackball |
-| Detects | **At rest** (test 11 rules): a cursor that jumps by itself, drift, trembling, phantom clicks (1 = warning, 2+ more than 0.5 s apart = fault) and phantom scrolls. **Moving** (test 1 rules): stutters by the time lost to them (up to 1% = info, up to 5% or repeatedly 4+ ms late = warning, more = fault), freezes of 0.1-3 s (1 = info, 2+ = warning), abrupt stops (2+ = undecided), lost reports (warning when 80% or less of the port's rate arrive), a report rate that changes (test 2 rule, warning), a rate under 60 Hz (warning; 60-110 Hz is only noted: normal for Bluetooth and PS/2), clipping. **Clicks** (tests 5 and 10 rules, every button): bounces (1-2 = warning, 3+ = fault), late releases, presses under 3 ms, buttons still down at the end. **Wheel** (test 12 rules): skips (1-2 = warning, 3+ = fault), lone wrong-way notches. **Lift** (test 6 rules): 2+ jumps no hand could make = warning |
+| Detects | **At rest** (test 11 rules): a cursor that jumps by itself, drift, trembling, phantom clicks (1 = warning, 2+ more than 0.5 s apart = fault) and phantom scrolls. **Moving** (test 1 rules): stutters by the time lost to them (up to 1% = info, up to 5% or repeatedly 4+ ms late = warning, more = fault), freezes of 0.1-3 s (1 = info, 2+ = warning), abrupt stops (2+ = undecided), lost reports (warning when 80% or less of the port's rate arrive), a report rate that changes (test 2 rule, warning), a rate under 60 Hz (warning; 60-110 Hz is only noted: normal for Bluetooth and PS/2), clipping. **Clicks** (tests 5 and 10 rules, every button): bounces (1-2 = warning, 3+ = fault), late releases, presses under 3 ms, buttons still down at the end, gaps in a steady beat that a lost click would leave (1 = info, 2+ = undecided). **Wheel** (test 12 rules): skips (1-2 = warning, 3+ = fault), lone wrong-way notches. **Lift** (test 6 rules): 2+ jumps no hand could make = warning |
 | Output | Verdict (Healthy / Needs attention / Fault detected / Inconclusive; without raw input at best "No fault found (limited check)"), the steps without a result and why, findings with severity and explanation, what is not covered, raw measurements; included in JSON/CSV export. A button or scroll direction that registered nothing, too little fast movement, or an aborted run gives Inconclusive, never Healthy. Stutters and lost reports in the faster stretches are reported even when the step as a whole shows no polling rate |
 | Availability | GUI panel and CLI menu option 13 (device timestamps per report). Without raw input (macOS) the Movement and Lift steps are left out and bounce, short-press and scroll-skip checks are not judged |
 
@@ -55,13 +55,15 @@ Mouse TRAP is a comprehensive mouse testing utility designed to analyze and diag
 |---------------|-------------|
 | Function | Measures click reaction time (human reaction plus display and input delay, not the mouse's own latency) |
 | Measurement | Milliseconds (ms) |
+| GUI page | Counts clicks and measures hold times and clicks per second instead, and looks for lost clicks |
+| Lost clicks | (GUI page, CLI test 5, Auto Diagnostics.) Judged per button by the beat of the clicking, taken from up to 5 gaps on either side: a gap of 2 or 3 beats among even ones = a click may be missing, named by the click before it. No result with fewer than 7 ordinary beats, clicks over 16% off the beat on average, clicks in groups, or as many pauses of other lengths. Not counted: gaps across lost input or another button's click, a late click with the next one right behind it, the first and the last gap. Never a fault, because a hand can skip a beat |
 | Use Case | Checking that clicks register and gauging overall reaction time |
 
 ### 5. Click Stickiness Test
 
 | Specification | Description |
 |---------------|-------------|
-| Function | Tests for stuck or delayed click release |
+| Function | Tests for stuck or delayed click release; the CLI test also looks for lost clicks (see test 4), and 2+ gaps make it inconclusive |
 | Detection | Per button (left, right, middle, side and further ones), from 10 clicks: two or more holds over 250 ms and over 2.5x the button's quick clicks that stand apart from the other clicks, or are over 5x as long = releases late; one is taken as the hand; a button down for over 1 s = possibly stuck |
 | Use Case | Diagnosing worn or faulty mouse switches |
 

@@ -9,7 +9,7 @@
 use super::standard::{self, TestOutcome};
 use crate::terminal;
 use crossterm::event::{self, Event, KeyCode, KeyEvent};
-use mouse_testkit::analysis::clicks::{by_button, ClickLog, PressPair, LOST_CLICKS};
+use mouse_testkit::analysis::clicks::{by_button, ClickLog, PressPair};
 use mouse_testkit::analysis::diagnostics::{bounce_verdict, BounceVerdict, Config};
 use std::io::{self, Write};
 use std::time::{Duration, Instant};
@@ -200,7 +200,10 @@ fn verdict(log: &ClickLog, min_clicks: usize) -> (TestOutcome, Vec<String>) {
                 TestOutcome::NoIssues
             };
             lines.extend(few);
-            lines.push(format!("  {}", LOST_CLICKS));
+            lines.push(
+                "  Lost clicks are not looked for here: the Click Stickiness Test does that."
+                    .to_string(),
+            );
             (outcome, lines)
         }
     }

@@ -385,10 +385,11 @@ fn measurements(report: &Report) -> Vec<String> {
         )
     });
     let clicks = format!(
-        "left {}, right {}, other {}; bounces {}, micro-presses {}, long holds {}, stuck {}; hold avg {:.0} ms / max {:.0} ms",
+        "left {}, right {}, other {}; possibly lost {}, bounces {}, micro-presses {}, long holds {}, stuck {}; hold avg {:.0} ms / max {:.0} ms",
         m.left_clicks,
         m.right_clicks,
         m.other_clicks,
+        or_not_tested(report.missing_clicks()),
         or_not_tested(report.bounce_events()),
         or_not_tested(report.micro_presses()),
         m.sticky_releases,

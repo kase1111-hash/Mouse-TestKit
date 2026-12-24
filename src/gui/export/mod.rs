@@ -5,6 +5,7 @@
 //! containing all relevant metrics and raw data.
 
 use chrono::{DateTime, Local};
+use mouse_testkit::analysis::clicks::Rhythm;
 use mouse_testkit::analysis::diagnostics::Report as AutoDiagnosticsReport;
 use mouse_testkit::device::DeviceInfo;
 use serde::Serialize;
@@ -248,6 +249,14 @@ pub struct ClickButtonExport {
     pub min_hold_ms: f64,
     pub max_hold_ms: f64,
     pub hold_times: Vec<f64>,
+    /// The time from each click to the next (ms, rounded to 0.1): the first is
+    /// from click 1 to click 2. `null` where something in between was not
+    /// recorded (lost input, a click outside the test area).
+    pub click_intervals_ms: Vec<Option<f64>>,
+    /// What those say about lost clicks, in one line as on the page...
+    pub lost_clicks: String,
+    /// ... and the numbers behind it.
+    pub rhythm: Rhythm,
 }
 
 /// Click stickiness test results (buttons failing to release properly).
@@ -806,6 +815,13 @@ impl TestResultsExport {
                     }
                 }
                 csv.push_str(&format!("{},Avg Hold (ms),{:.1}\n", name, b.avg_hold_ms));
+                if b.click_count > 0 {
+                    csv.push_str(&format!(
+                        "{},Lost Clicks,{}\n",
+                        name,
+                        csv_escape(&b.lost_clicks)
+                    ));
+                }
             }
         }
 
@@ -1172,6 +1188,10 @@ impl TestResultsExport {
                 or_not_tested(r.bounce_events().map(|v| v.to_string()))
             ));
             csv.push_str(&format!(
+                "Auto Diagnostics,Clicks Possibly Lost,{}\n",
+                or_not_tested(r.missing_clicks().map(|v| v.to_string()))
+            ));
+            csv.push_str(&format!(
                 "Auto Diagnostics,Scroll Reversals,{}\n",
                 or_not_tested(r.scroll_reversals().map(|v| v.to_string()))
             ));
@@ -1534,6 +1554,9 @@ mod tests {
             min_hold_ms: 70.0,
             max_hold_ms: 90.0,
             hold_times: Vec::new(),
+            click_intervals_ms: vec![Some(133.3), None],
+            lost_clicks: "2 clicks may be missing, after click 14 and 31".to_string(),
+            rhythm: Rhythm::default(),
         };
         let mut export = empty_export();
         export.click_response = Some(ClickResponseExport {
@@ -1547,6 +1570,10 @@ mod tests {
         assert!(csv.contains("Click Response (Left),Best CPS (any one second),8.0\n"));
         assert!(csv.contains("Click Response (Left),Average CPS (first to last click),7.5\n"));
         assert!(csv.contains("Click Response (Side),Click Count,1\n"));
+        assert!(csv.contains(
+            "Click Response (Left),Lost Clicks,\"2 clicks may be missing, after click 14 and 31\"\n"
+        ));
+        assert!(!csv.contains("133.3"));
         assert!(!csv.contains("CPS,0.0") && !csv.contains("(Right),Best"));
         let json = export.to_json().unwrap();
         assert!(json.contains("\"cps\": 0.0") && json.contains("\"best_cps\": 8.0"));
