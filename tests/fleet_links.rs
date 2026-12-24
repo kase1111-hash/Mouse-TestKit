@@ -603,6 +603,7 @@ fn a_sensor_that_dozes_between_movements_is_not_a_fault() {
         "Bluetooth, 7.5 ms",
         "Bluetooth, 11.25 ms",
         "Bluetooth, 15 ms, two a time",
+        "low-energy receiver, 7.5 ms",
     ];
     for (i, name) in battery.into_iter().enumerate() {
         let m = mouse(name);
@@ -823,6 +824,152 @@ fn a_very_slow_pace_is_not_called_fine() {
     }
 }
 
+/// A receiver whose own radio link brings a report every 7.5 ms is asked
+/// every millisecond: its reports are 7 or 8 ms apart, and the middle one of
+/// such intervals can be anything between. That is 133 Hz, no 125 Hz mouse,
+/// however uneven the computer's time stamps are, and no setting raises it.
+/// Nor is one with a report every 8.75 ms, which is as close to 125 Hz from
+/// below, nor one that the computer asks less often.
+#[test]
+fn a_low_energy_receiver_is_no_125_hz_mouse() {
+    let mut wrong = Vec::new();
+    for (i, noise_us) in [0.0, 40.0, 120.0, 300.0, 600.0, 1000.0]
+        .into_iter()
+        .enumerate()
+    {
+        for (k, (interval_ms, asked_ms, miss)) in [
+            (7.5, 1.0, 0.0),
+            (7.5, 1.0, 0.015),
+            (7.5, 1.0, 0.03),
+            (7.5, 2.0, 0.015),
+            (7.5, 4.0, 0.015),
+            (8.75, 1.0, 0.0),
+            (8.75, 1.0, 0.02),
+            (8.75, 2.0, 0.02),
+            (8.75, 4.0, 0.02),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let hand = [BRISK, VIGOROUS, GENTLE][(i + k) % 3];
+            let mut m = mouse("low-energy receiver, 7.5 ms").noise_us(noise_us);
+            m.link = Link::LowEnergyReceiver {
+                interval_ms,
+                asked_ms,
+                miss,
+            };
+            let motion = healthy(&m, &hand.circles(), &mut Rng((i * 9 + k) as u64));
+            let j = judge(&m, true, &motion);
+            let p = poll(&motion);
+            let rate = j.found("Polling rate measured").unwrap_or_default();
+            let right = |hz: f64| (hz * interval_ms / 1000.0 - 1.0).abs() < 0.015;
+            let page = p.notes().join("\n");
+            // No second of it reads as a USB rate either
+            let live = [
+                p.stats.min_hz,
+                p.stats.max_hz,
+                p.stats.avg_hz.round() as u32,
+            ];
+            if !j.is_clean()
+                || j.auto.verdict != Verdict::Healthy
+                || j.auto.metrics.polling_nominal_hz.is_some()
+                || !j.auto.metrics.polling_hz.is_some_and(|hz| right(hz.into()))
+                || !right(p.stats.avg_hz)
+                || live.iter().any(|&hz| usb_nominal_rate(hz.into()).is_some())
+                || [rate, &page].iter().any(|text| {
+                    !text.contains("low-energy wireless link")
+                        || !text.contains("no setting raises it")
+                        || text.contains("raise the setting")
+                        || text.contains("running at")
+                })
+            {
+                wrong.push(format!(
+                    "every {} ms, asked every {}, stamps {} us, {} empty: {}\n{}",
+                    interval_ms,
+                    asked_ms,
+                    noise_us,
+                    miss,
+                    j.told(),
+                    p.told()
+                ));
+            }
+        }
+        // On the same computer a mouse on the USB clock is a 125 Hz one
+        let m = Mouse::usb("office", 1000.0, 125.0).noise_us(noise_us);
+        let motion = healthy(&m, &BRISK.circles(), &mut Rng(i as u64));
+        let (j, p) = (judge(&m, true, &motion), poll(&motion));
+        if j.auto.metrics.polling_nominal_hz != Some(125)
+            || usb_nominal_rate(p.stats.avg_hz) != Some(125)
+            || !p.notes().join(" ").contains("raise the setting there")
+        {
+            wrong.push(format!(
+                "125 Hz, stamps {} us: {}\n{}",
+                noise_us,
+                j.told(),
+                p.told()
+            ));
+        }
+    }
+    report_all(wrong);
+}
+
+/// What goes wrong on such a link is found all the same, and told of its own
+/// rate: reports lost, and stalls.
+#[test]
+fn faults_of_a_low_energy_receiver_are_found() {
+    let mut wrong = Vec::new();
+    let receiver = mouse("low-energy receiver, 7.5 ms");
+    for (miss, noise_us) in [(0.25, 0.0), (0.25, 120.0), (0.35, 300.0), (0.4, 40.0)] {
+        let mut m = receiver.clone().noise_us(noise_us);
+        m.link = Link::LowEnergyReceiver {
+            interval_ms: 7.5,
+            asked_ms: 1.0,
+            miss,
+        };
+        let motion = healthy(&m, &BRISK.circles(), &mut Rng(6));
+        let (j, p) = (judge(&m, true, &motion), poll(&motion));
+        let auto = j.found("Reports are being lost").unwrap_or_default();
+        let page = j.page.notes().into_iter().map(|(note, _)| note);
+        let page = page.collect::<Vec<_>>().join("\n");
+        let of_link = |text: &str| text.contains(" of 133 reports") || text.contains(" of 134 ");
+        if !of_link(auto)
+            || !of_link(&page)
+            || !auto.contains("closer to the computer or its receiver")
+            || !matches!(j.page.rating(), StutterRating::Lossy | StutterRating::Poor)
+            // What is left of the reports is not the pace of anything
+            || j.found("Low polling rate").is_some()
+            || p.notes().iter().any(|note| note.contains("Under 110 Hz"))
+        {
+            wrong.push(format!(
+                "{} lost, {} us: {}\n{}",
+                miss,
+                noise_us,
+                j.told(),
+                p.told()
+            ));
+        }
+    }
+    for (every_s, ms) in [(1.0, 50.0), (0.5, 60.0), (0.3, 40.0)] {
+        for how in [LinkState::Holds, LinkState::Loses] {
+            let link = outages(every_s, ms, how);
+            let circle = BRISK.circles();
+            let motion = reports(&receiver, 0.0, STEP_SECS, &circle, &link, &mut Rng(7));
+            let j = judge(&receiver, true, &motion);
+            let page = matches!(j.page.rating(), StutterRating::Fair | StutterRating::Poor);
+            if j.found("stutters").is_none() || !j.alarmed() || !page {
+                wrong.push(format!(
+                    "{} ms every {} s, {:?}: {}",
+                    ms,
+                    every_s,
+                    how,
+                    j.told()
+                ));
+            }
+        }
+    }
+    report_all(wrong);
+}
+
 #[test]
 fn lost_reports_are_told_apart_from_a_slower_clock() {
     let mut wrong = Vec::new();
@@ -997,8 +1144,9 @@ fn lost_reports_are_told_of_the_rate_of_the_port() {
         let odd = [
             "re-pair",
             "No standard USB rate",
+            "No USB rate",
             "Under 110 Hz",
-            "normal for a Bluetooth",
+            "low-energy",
         ];
         // A loss of one in eight is worth a note, not a warning
         let blamed = j.found("being lost").is_some();
@@ -1670,7 +1818,7 @@ fn a_steady_rate_is_not_said_to_change() {
 
 // ── Freezes ────────────────────────────────────────────────────────────
 
-const FREEZE_MICE: [&str; 9] = [
+const FREEZE_MICE: [&str; 10] = [
     "receiver, 125 Hz, 12-bit",
     "receiver, 250 Hz",
     "receiver, 500 Hz",
@@ -1680,6 +1828,7 @@ const FREEZE_MICE: [&str; 9] = [
     "wireless gaming, 8 kHz, 3200 DPI",
     "Bluetooth, 7.5 ms",
     "Bluetooth, 15 ms, two a time",
+    "low-energy receiver, 7.5 ms",
 ];
 
 /// Freezes are a warning, or (`may_be_open`) at least keep the run from

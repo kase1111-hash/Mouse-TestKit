@@ -44,9 +44,10 @@ use crate::analysis::liftoff::{
 };
 use crate::analysis::polling::{
     delivered_note, event_intervals_ms, is_saturated_pair, loss_advice, low_setting_hint,
-    median_in_place, no_usb_rate_note, none_missing, read_rate, usb_nominal_rate, usb_port_rate,
-    without_catch_up, FastInterval, RateChange, Shortfall, CHOPPY_POLLING_HZ, LOSS_NOT_CHECKED,
-    MAX_POLL_INTERVAL_MS, MIN_EVENT_PERIOD_MS, MIN_FAST_INTERVALS, USB_MIN_POLLING_HZ,
+    median_in_place, no_usb_rate_note, none_missing, rate_without_loss, read_rate,
+    usb_nominal_rate, usb_port_rate, without_catch_up, FastInterval, RateChange, Shortfall,
+    CHOPPY_POLLING_HZ, LOSS_NOT_CHECKED, MAX_POLL_INTERVAL_MS, MIN_EVENT_PERIOD_MS,
+    MIN_FAST_INTERVALS, USB_MIN_POLLING_HZ,
 };
 use crate::analysis::rest::{self, PhantomInput, RestRecording, Scale};
 use crate::analysis::scroll::{WheelCheck, LOST_NOTCHES, SKIP_FAULT_COUNT};
@@ -203,9 +204,11 @@ pub struct Metrics {
     /// changed.
     pub polling_hz: Option<u32>,
     /// The standard USB rate (125, 250, 500, 1000 ... Hz) nearest
-    /// `polling_hz`. None below 110 Hz, where no USB rate fits: that is the
-    /// Bluetooth range or a USB mouse running slow. None too when reports
-    /// arrive batched (`batched_delivery`): the rate is then deliveries.
+    /// `polling_hz`. None when none is near: the pace of a low-energy
+    /// wireless link (Bluetooth or a receiver that works like it: 133 Hz,
+    /// 114 Hz and less), or below 110 Hz a USB mouse running slow. None too
+    /// when reports arrive batched (`batched_delivery`): the rate is then
+    /// deliveries.
     pub polling_nominal_hz: Option<u32>,
     /// Reports (deliveries when batched) that really arrived per second of
     /// fast movement; `polling_hz` is the typical spacing and hides the
@@ -511,9 +514,16 @@ impl Report {
                 format!(" lost clicks{} ({}),", which, first.rhythm.why_unknown())
             }
         };
+        // Said of the wheel that was turned, not of a mouse without one. The
+        // page that times it needs device timestamps, as every check here
+        let wheel = match (self.step_ran(Phase::Scroll), self.timing_reliable) {
+            (true, true) => " free spinning of the wheel (the app's Scroll Wheel page times it),",
+            (true, false) => " free spinning of the wheel,",
+            (false, _) => "",
+        };
         format!(
-            "Not covered: DPI accuracy, angle snapping and acceleration (each has its own test), click latency,{} and {}.",
-            lost_clicks, buttons
+            "Not covered: DPI accuracy, angle snapping and acceleration (each has its own test), click latency,{}{} and {}.",
+            lost_clicks, wheel, buttons
         )
     }
 
@@ -831,7 +841,7 @@ fn low_polling_finding(hz: u32, usb: bool) -> Option<(Severity, &'static str, St
                 if usb {
                     ""
                 } else {
-                    "A Bluetooth mouse normally reports at 67-133 Hz: this slow, it is likely in a power-saving mode (charge it) or the computer set up a slow Bluetooth connection (re-pair it). "
+                    "A mouse on Bluetooth, or on a receiver that works like it, normally reports at 67-133 Hz: this slow, it is likely in a power-saving mode (charge it) or was given a slow connection (re-pair it). "
                 },
                 if usb { "charge it if it has a battery, " } else { "" }
             ),
@@ -841,7 +851,7 @@ fn low_polling_finding(hz: u32, usb: bool) -> Option<(Severity, &'static str, St
             Severity::Info,
             "Low polling rate",
             format!(
-                "{} Hz is normal for a Bluetooth mouse, which reports once per connection interval (about 67-133 Hz), and for one on a PS/2 port (100 Hz). A USB mouse, wired or with a receiver, should report 125 Hz or more: if this is one, check the polling rate in its software and try another USB port.",
+                "{} Hz is normal for a mouse on a low-energy wireless link (Bluetooth, or a receiver that works like it), which reports about 67-133 times a second, and for one on a PS/2 port (100 Hz). A wired mouse, or one with a gaming receiver, should report 125 Hz or more: if this is one, check the polling rate in its software and try another USB port.",
                 hz
             ),
         ))
@@ -867,10 +877,10 @@ struct TimedInterval {
 /// The report rate is unsteady when more than this percentage of the
 /// intervals are off the typical one...
 const MAX_UNSTABLE_PERCENT: f64 = 10.0;
-/// ... or this, over Bluetooth, while hardly any report is missing. A mouse
-/// that makes 125 reports a second skips one event in fifteen of a 7.5 ms
-/// connection, and an ordinary link misses a few more.
-const MAX_UNSTABLE_PERCENT_BLUETOOTH: f64 = 20.0;
+/// ... or this, over Bluetooth or a receiver like it, while hardly any
+/// report is missing. A mouse that makes 125 reports a second skips one event
+/// in fifteen of a 7.5 ms connection, and an ordinary link misses a few more.
+const MAX_UNSTABLE_PERCENT_LOW_ENERGY: f64 = 20.0;
 
 const DROPOUT_ADVICE: &str = "The connection is dropping out: move a wireless receiver closer and away from USB 3 ports and cables, charge the mouse, re-pair a Bluetooth mouse, or try another USB port, hub or cable.";
 
@@ -1281,6 +1291,7 @@ impl AutoTest {
         self.gap_tracker.break_continuity();
         self.detector.break_continuity();
         self.clicks.input_gap();
+        self.wheel.input_gap();
         if self.lift.is_some() {
             let (dpi, _) = self.lift_dpi();
             self.lift = Some(LiftDetector::new(dpi).watching_from(t));
@@ -1952,12 +1963,12 @@ impl AutoTest {
             "reports"
         };
         // Saturated reports come once per poll, so their typical interval is
-        // the poll period itself.
+        // the poll period itself (or that of the radio link behind the port).
         let period = reading.period_ms;
         let hz = reading.poll_hz();
         // Deliveries 5+ ms apart are connection events, not a USB rate
         let nominal = usb_nominal_rate(hz as f64).filter(|_| batching.is_none());
-        let bluetooth = period >= MIN_EVENT_PERIOD_MS && nominal.is_none();
+        let low_energy = period >= MIN_EVENT_PERIOD_MS && nominal.is_none();
         // How many reports arrive, and why not all. When the typical report
         // of the step holds too few counts, its faster stretches still tell.
         let faster = self.detector.delivered();
@@ -2052,12 +2063,20 @@ impl AutoTest {
             );
         }
         let arriving = apart.map_or(hz, |delivered| delivered.round() as u32);
-        if let Some((severity, title, detail)) = low_polling_finding(arriving, port_known) {
+        // In visible steps whatever the reason; otherwise the losses have a
+        // finding of their own
+        let judged = match apart {
+            Some(delivered) if arriving >= CHOPPY_POLLING_HZ => {
+                rate_without_loss(delivered, shortfall).round() as u32
+            }
+            _ => arriving,
+        };
+        if let Some((severity, title, detail)) = low_polling_finding(judged, port_known) {
             self.push(severity, Phase::Movement, title, detail);
         }
         // Stutters and an unsteady rate, below, say what they cost
-        let limit = if bluetooth && apart.is_none() && delivered_hz.is_some() {
-            MAX_UNSTABLE_PERCENT_BLUETOOTH
+        let limit = if low_energy && apart.is_none() && delivered_hz.is_some() {
+            MAX_UNSTABLE_PERCENT_LOW_ENERGY
         } else {
             MAX_UNSTABLE_PERCENT
         };
@@ -4034,7 +4053,7 @@ mod tests {
         assert_eq!(r.left_out_line(), None);
         assert_eq!(
             r.not_covered_line(),
-            "Not covered: DPI accuracy, angle snapping and acceleration (each has its own test), click latency, and every button except left and right."
+            "Not covered: DPI accuracy, angle snapping and acceleration (each has its own test), click latency, free spinning of the wheel (the app's Scroll Wheel page times it), and every button except left and right."
         );
         // Findings are sorted most severe first; all Info here
         assert!(r.findings.iter().all(|f| f.severity == Severity::Info));
@@ -4064,6 +4083,16 @@ mod tests {
         sim.at.abort();
         let mut r = sim.at.report().unwrap().clone();
         assert!(r.not_covered_line().ends_with("and every button."));
+        // The wheel's free spin is named once the wheel was looked at
+        assert!(!r.not_covered_line().contains("wheel"));
+        // Without raw input the page that is named cannot time it either
+        r.phases_completed.push(Phase::Scroll);
+        assert!(r
+            .not_covered_line()
+            .contains("(the app's Scroll Wheel page times it)"));
+        r.timing_reliable = false;
+        let line = r.not_covered_line();
+        assert!(line.contains(" free spinning of the wheel, and "), "{line}");
         r.metrics.left_clicks = 12;
         assert!(r
             .not_covered_line()
