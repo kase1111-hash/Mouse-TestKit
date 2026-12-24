@@ -125,7 +125,7 @@ impl ScrollPanel {
         ui.heading("Scroll Wheel Test");
         ui.add_space(5.0);
         ui.label(
-            "Counts wheel notches and checks for skipping (notches reported in the wrong direction) and a direction that does not register.",
+            "Counts wheel notches and checks for skipping (notches reported in the wrong direction) and a direction that does not register. Longest Spin is how long the wheel kept turning after a flick: for a wheel that can spin freely.",
         );
         if !has_bridge {
             ui.label(
@@ -303,6 +303,13 @@ impl ScrollPanel {
                                 .size(24.0)
                                 .color(egui::Color32::YELLOW),
                         );
+                    });
+                    ui.add_space(30.0);
+                    // What it means is said further down, out of view in a
+                    // small window, and the wheel under test scrolls there
+                    ui.vertical(|ui| {
+                        ui.label("Longest Spin");
+                        ui.label(egui::RichText::new(self.longest_spin()).size(24.0).strong());
                     });
                 });
                 ui.add_space(5.0);
@@ -631,6 +638,13 @@ impl ScrollPanel {
         }
     }
 
+    /// How long the wheel turned after a flick, "-" without one or when it
+    /// cannot be timed.
+    fn longest_spin(&self) -> String {
+        let spin = self.wheel.free_spin().longest().filter(|_| self.run_raw);
+        spin.map_or("-".to_string(), |spin| spin.time())
+    }
+
     /// Title and explanation of how long the wheel turns after a flick.
     fn spin_text(&self) -> (String, String) {
         if !self.run_raw {
@@ -834,11 +848,12 @@ mod tests {
         run(&mut panel, &notches);
         assert_eq!(panel.verdict_text().0, "No skipping detected");
         let (title, message) = panel.spin_text();
-        assert_eq!(title, "The wheel turned freely for 2.7 s");
-        assert!(message.contains("2.7 s (148 notches)"), "{}", message);
+        assert_eq!(title, "The wheel turned freely for 2.6 s");
+        assert!(message.contains("2.6 s (149 notches)"), "{}", message);
         let export = panel.export().unwrap();
         assert_eq!(export.free_spin, title);
-        assert_eq!(export.longest_spin_notches, Some(148));
+        assert_eq!(panel.longest_spin(), "2.6 s");
+        assert_eq!(export.longest_spin_notches, Some(149));
         assert!((export.longest_spin_secs.unwrap() - 2.65).abs() < 0.01);
     }
 
@@ -853,7 +868,7 @@ mod tests {
         run(&mut panel, &notches);
         let (title, message) = panel.spin_text();
         assert_eq!(title, "No free spin seen");
-        assert!(message.contains("0.1 s (7 notches)"), "{}", message);
+        assert!(message.contains("0.1 s (8 notches)"), "{}", message);
         assert!(message.contains("that is normal"), "{}", message);
         assert!(message.contains("switch its clicks off"), "{}", message);
         assert_eq!(panel.export().unwrap().verdict, "No skipping detected");
@@ -1001,6 +1016,7 @@ mod tests {
         assert!(!export.skips_measured);
         assert_eq!(export.verdict, "Both directions register");
         assert_eq!(export.free_spin, SPIN_NOT_MEASURED);
+        assert_eq!(panel.longest_spin(), "-");
         assert_eq!(export.longest_spin_secs, None);
     }
 

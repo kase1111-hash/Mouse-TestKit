@@ -72,15 +72,16 @@ pub enum Link {
         miss: f64,
     },
     /// A receiver whose own radio link is a low-energy one: the mouse can
-    /// send one report every `interval_ms`, and the computer collects it at
-    /// its next USB frame, 1 ms apart. In a slot missed with probability
-    /// `miss` nothing comes; its counts go out in the next one.
-    LowEnergyReceiver { interval_ms: f64, miss: f64 },
+    /// send one report every `interval_ms`, and the computer, which asks the
+    /// receiver every `asked_ms`, collects it the next time. In a slot missed
+    /// with probability `miss` nothing comes; its counts go out in the next
+    /// one.
+    LowEnergyReceiver {
+        interval_ms: f64,
+        asked_ms: f64,
+        miss: f64,
+    },
 }
-
-/// Time between two USB frames (s): a full-speed receiver is asked for
-/// reports once in each.
-const USB_FRAME_S: f64 = 0.001;
 
 impl Link {
     /// Rate the cursor can move at.
@@ -151,11 +152,13 @@ impl Mouse {
     }
 
     /// A receiver with a low-energy link (as an office mouse's can be), read
-    /// on Windows. Like the other receivers' links, it misses one slot in 100.
+    /// on Windows in every USB frame, 1 ms apart. Like the other receivers'
+    /// links, it misses one slot in 100.
     pub fn low_energy_receiver(name: &'static str, dpi: f64, interval_ms: f64) -> Self {
         Mouse {
             link: Link::LowEnergyReceiver {
                 interval_ms,
+                asked_ms: 1.0,
                 miss: 0.01,
             },
             stamp_noise_us: 120.0,
@@ -274,10 +277,14 @@ pub fn reports(
                 }
             }
         }
-        Link::LowEnergyReceiver { interval_ms, miss } => {
-            let interval = interval_ms / 1000.0;
-            // Where the slots fall in the computer's frames
-            let frames = rng.unit() * USB_FRAME_S;
+        Link::LowEnergyReceiver {
+            interval_ms,
+            asked_ms,
+            miss,
+        } => {
+            let (interval, asked) = (interval_ms / 1000.0, asked_ms / 1000.0);
+            // Where the slots fall between the times it is asked
+            let frames = rng.unit() * asked;
             for k in 0..(secs / interval) as usize {
                 let t = (k as f64 + phase) * interval;
                 match link(t) {
@@ -292,7 +299,7 @@ pub fn reports(
                     continue;
                 }
                 if let Some((dx, dy)) = sensor.report(t) {
-                    let frame = ((t + frames) / USB_FRAME_S).ceil() * USB_FRAME_S - frames;
+                    let frame = ((t + frames) / asked).ceil() * asked - frames;
                     push(&mut out, mouse, t0 + frame, dx, dy, rng);
                 }
             }

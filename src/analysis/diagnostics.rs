@@ -493,11 +493,12 @@ impl Report {
         } else {
             format!("every button except {}", clicked.join(" and "))
         };
-        // Said of the wheel that was turned, not of a mouse without one
-        let wheel = if self.step_ran(Phase::Scroll) {
-            " free spinning of the wheel (the app's Scroll Wheel page times it),"
-        } else {
-            ""
+        // Said of the wheel that was turned, not of a mouse without one. The
+        // page that times it needs device timestamps, as every check here
+        let wheel = match (self.step_ran(Phase::Scroll), self.timing_reliable) {
+            (true, true) => " free spinning of the wheel (the app's Scroll Wheel page times it),",
+            (true, false) => " free spinning of the wheel,",
+            (false, _) => "",
         };
         format!(
             "Not covered: DPI accuracy, angle snapping and acceleration (each has its own test), click latency,{} and {}.",
@@ -3874,6 +3875,14 @@ mod tests {
         assert!(r.not_covered_line().ends_with("and every button."));
         // The wheel's free spin is named once the wheel was looked at
         assert!(!r.not_covered_line().contains("wheel"));
+        // Without raw input the page that is named cannot time it either
+        r.phases_completed.push(Phase::Scroll);
+        assert!(r
+            .not_covered_line()
+            .contains("(the app's Scroll Wheel page times it)"));
+        r.timing_reliable = false;
+        let line = r.not_covered_line();
+        assert!(line.contains(" free spinning of the wheel, and "), "{line}");
         r.metrics.left_clicks = 12;
         assert!(r
             .not_covered_line()

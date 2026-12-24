@@ -702,11 +702,35 @@ fn without_frame_steps(intervals: &[FastInterval], typical_ms: f64) -> f64 {
     if typical_ms < MIN_EVENT_PERIOD_MS {
         return typical_ms;
     }
-    let one_period = |ms: &f64| (ms - typical_ms).abs() <= WITHIN_A_FRAME_MS;
+    // Asked only every 4 ms, the same receiver passes them on after 4 or 8 ms
+    let wide = LONG_STEP_MS.min(LONG_STEP_SHARE * typical_ms);
+    let average = average_within(intervals, typical_ms, wide);
+    if is_steady_clock(intervals, typical_ms, wide, average) {
+        average
+    } else {
+        average_within(intervals, typical_ms, WITHIN_A_FRAME_MS)
+    }
+}
+
+/// An interval this near the typical one (ms) is as long, but for a frame
+/// more or less and a report that is stamped a little late. Two periods are
+/// further apart, and so are the slots of a Bluetooth link.
+const WITHIN_A_FRAME_MS: f64 = 2.5;
+
+/// The same with steps of 4 ms, the longest in which a port asks that are not
+/// the period itself, but less than this share of the typical interval. Two
+/// rates can be this close: see [`is_steady_clock`].
+const LONG_STEP_MS: f64 = 5.5;
+const LONG_STEP_SHARE: f64 = 0.65;
+
+/// Average of the intervals (ms) no further than `within` from `typical_ms`.
+fn average_within(intervals: &[FastInterval], typical_ms: f64, within: f64) -> f64 {
     let (mut sum, mut n) = (0.0, 0.0);
-    for ms in intervals.iter().map(|i| i.ms).filter(one_period) {
-        sum += ms;
-        n += 1.0;
+    for i in intervals {
+        if (i.ms - typical_ms).abs() <= within {
+            sum += i.ms;
+            n += 1.0;
+        }
     }
     if n > 0.0 {
         sum / n
@@ -715,10 +739,31 @@ fn without_frame_steps(intervals: &[FastInterval], typical_ms: f64) -> f64 {
     }
 }
 
-/// An interval this near the typical one (ms) is as long, but for a frame
-/// more or less and a report that is stamped a little late. Two periods are
-/// further apart, and so are the slots of a Bluetooth link.
-const WITHIN_A_FRAME_MS: f64 = 2.5;
+/// Whether the intervals within `within` of `typical_ms` are one period of
+/// `period_ms`, passed on in steps. A step makes one interval longer and a
+/// next one shorter, so that a few in a row take as many periods, give or take
+/// one step. A rate that goes up and down has several long ones in a row.
+fn is_steady_clock(
+    intervals: &[FastInterval],
+    typical_ms: f64,
+    within: f64,
+    period_ms: f64,
+) -> bool {
+    let (mut off, mut n) = (0, 0);
+    for w in intervals.windows(REPORTS_IN_A_ROW) {
+        let in_a_row = w[1..].iter().all(|i| i.follows);
+        if in_a_row && w.iter().all(|i| (i.ms - typical_ms).abs() <= within) {
+            let took: f64 = w.iter().map(|i| i.ms).sum();
+            off += usize::from((took - w.len() as f64 * period_ms).abs() > LONG_STEP_MS);
+            n += 1;
+        }
+    }
+    n >= MIN_ROWS && off * 10 <= n
+}
+
+/// Intervals in a row that are added up for it, and the fewest such sums.
+const REPORTS_IN_A_ROW: usize = 4;
+const MIN_ROWS: usize = 8;
 
 /// Rate reading from fast-movement intervals (see [`fast_intervals`]) and
 /// the intervals (ms) between all motion reports of the same stretch, both
@@ -1368,33 +1413,33 @@ pub fn rate_hz(intervals_ms: &[f64], min_samples: usize) -> Option<u32> {
 /// keeps timestamp noise to a percent or two.
 const MAX_ABOVE_NOMINAL: f64 = 0.04;
 
-/// The same for 125 Hz, where the reading is an average (see
-/// [`without_frame_steps`]): over a second it is within 1% for a mouse on
-/// the USB clock, or 2% on a computer that stamps reports a millisecond
-/// late. A low-energy wireless link with its 7.5 ms connection interval
-/// reads 133 Hz, 6.7% above.
-const MAX_ABOVE_125_HZ: f64 = 0.025;
-
 /// ... and how far below. A link that loses a third of its reports at
 /// 8 kHz still reads within 7% of it; the next real rates below a standard
-/// one are 8.75 ms Bluetooth intervals (114 Hz, 8.6% below 125), PS/2 mice
-/// (200 Hz) and firmware with rates of its own.
+/// one are PS/2 mice (200 Hz) and firmware with rates of its own.
 const MAX_BELOW_NOMINAL: f64 = 0.08;
+
+/// The same two for 125 Hz, where the reading is an average (see
+/// [`without_frame_steps`]): over a second it is within 1% for a mouse on
+/// the USB clock, or 2% on a computer that stamps reports a millisecond
+/// late. Low-energy wireless links are close by on both sides: a connection
+/// interval of 7.5 ms reads 133 Hz, 6.7% above, one of 8.75 ms 114 Hz, 8.6%
+/// below, or a little more when it is read unevenly.
+const MAX_ABOVE_125_HZ: f64 = 0.025;
+const MAX_BELOW_125_HZ: f64 = 0.04;
 
 /// The standard USB rate a measurement corresponds to, or `None` when none
 /// does: below [`USB_MIN_POLLING_HZ`] (there "nominal 125 Hz" would read as
 /// a USB mouse running slow, while the rate is normal for Bluetooth), and
 /// when it is not close to the nearest one (see [`MAX_ABOVE_NOMINAL`],
-/// [`MAX_ABOVE_125_HZ`] and [`MAX_BELOW_NOMINAL`]).
+/// [`MAX_BELOW_NOMINAL`] and [`MAX_ABOVE_125_HZ`]).
 pub fn usb_nominal_rate(hz: f64) -> Option<u32> {
     let nominal = nominal_rate(hz);
-    let above = hz / nominal as f64 - 1.0;
-    let max_above = if nominal == 125 {
-        MAX_ABOVE_125_HZ
-    } else {
-        MAX_ABOVE_NOMINAL
+    let close = match nominal {
+        125 => -MAX_BELOW_125_HZ..=MAX_ABOVE_125_HZ,
+        _ => -MAX_BELOW_NOMINAL..=MAX_ABOVE_NOMINAL,
     };
-    (hz >= USB_MIN_POLLING_HZ as f64 && (-MAX_BELOW_NOMINAL..=max_above).contains(&above))
+    close
+        .contains(&(hz / nominal as f64 - 1.0))
         .then_some(nominal)
 }
 
@@ -1667,7 +1712,10 @@ mod tests {
         assert_eq!(usb_nominal_rate(109.9), None);
         // 8.75 ms connection interval
         assert_eq!(usb_nominal_rate(114.0), None);
-        assert_eq!(usb_nominal_rate(118.0), Some(125));
+        // ... read unevenly
+        assert_eq!(usb_nominal_rate(116.0), None);
+        assert_eq!(usb_nominal_rate(118.0), None);
+        assert_eq!(usb_nominal_rate(122.0), Some(125));
         assert_eq!(usb_nominal_rate(986.0), Some(1000));
         // A USB rate is never measured well above itself: 133 Hz is a
         // Bluetooth mouse on a 7.5 ms connection interval
@@ -1705,6 +1753,17 @@ mod tests {
             assert!((usb - 125.0).abs() < 1.5, "{slots}: {}", usb);
             assert_eq!(usb_nominal_rate(usb), Some(125), "{slots}");
         }
+        // Of two rates that take turns the average is neither, however close
+        let mut ms = 0.0;
+        let reports: Vec<(f64, i32, i32)> = (0..1300)
+            .map(|i| {
+                ms += if i % 45 < 27 { 7.5 } else { 11.25 };
+                (ms, 40, 3)
+            })
+            .collect();
+        let (fast, all) = fast_intervals(&reports);
+        let hz = 1000.0 / read_rate(&fast, &all, 20).expect("a reading").period_ms;
+        assert!((hz - 133.3).abs() < 1.0, "{hz}");
         let note = no_usb_rate_note(read(7.5, 1300)).unwrap();
         assert!(note.contains("no setting raises it"), "{note}");
         assert!(note.contains("a receiver that works like it"), "{note}");

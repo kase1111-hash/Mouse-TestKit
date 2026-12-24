@@ -28,7 +28,9 @@
 //! of many mice coasts for seconds. Its notches then come at a rate that only
 //! ever falls, while a hand turns the wheel in strokes and pauses each time
 //! the finger goes back. A ratchet that is on, a mouse without free spin and
-//! a wheel that something holds back all stop at once, so that is no fault.
+//! a wheel that something holds fast all stop at once, so that is no fault.
+//! A wheel that runs on further than one push of a finger takes it, but not
+//! for long, is told apart from both ([`FreeSpin::RunsOn`]).
 
 use super::diagnostics::Config;
 use std::collections::VecDeque;
@@ -65,8 +67,10 @@ const TURN_NOTCHES: usize = 4;
 const TURN_AGREE: usize = 3;
 
 /// A wheel that turns freely keeps turning for at least this long (s) without
-/// a new push. With its ratchet on it stops within a few tenths of a second.
-const FREE_SPIN_SECS: f64 = 1.0;
+/// a new push: after a hard flick it usually goes on for several seconds. Two
+/// fingers that take turns on a wheel with clicks can pass for one that goes
+/// by itself, but not for much more than a second.
+const FREE_SPIN_SECS: f64 = 2.0;
 
 /// It makes this many notches in its first half second, or this many in all.
 /// A finger gets ten or fifteen out of one stroke, and has to go back for
@@ -82,13 +86,24 @@ const MANY_NOTCHES: f64 = 75.0;
 const FREE_SPIN_SLOWS: f64 = 0.7;
 const MORE_THAN_A_HAND: f64 = 120.0;
 
-/// After this many notches without a new push the wheel is going by itself:
-/// one stroke of the finger makes fewer.
+/// A wheel that makes this many notches and slows down all the while runs on
+/// by itself, for however long: one push of a finger takes a wheel with clicks
+/// 25 notches at most. Over a slow link two quick strokes can run together and
+/// give more, so a turn at an even pace needs this many...
+const MORE_THAN_A_PUSH: f64 = 30.0;
+const MORE_THAN_TWO_PUSHES: f64 = 45.0;
+
+/// ... within this time (s). A turn of the wheel that made fewer and still
+/// went on for longer is one flicked gently, or a hand that slows down.
+const SOON_SECS: f64 = 1.0;
+
+/// After more notches than this without a new push the wheel is most likely
+/// going by itself: a usual stroke of the finger makes ten or fifteen.
 const ONE_STROKE: usize = 16;
 
 /// A flick begins with this many notches within this time (s). Turned slower
 /// than that, no wheel is set spinning.
-const FLICK_NOTCHES: f64 = 4.0;
+const FLICK_NOTCHES: f64 = 5.0;
 const FLICK_SECS: f64 = 0.15;
 
 /// While a wheel only slows down, the notches made between any two moments
@@ -119,8 +134,21 @@ const MAX_RUN: usize = 6000;
 /// The wheel turning without a new push.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Spin {
+    /// From its first report to its last.
     pub secs: f64,
+    /// All it made, with those of the first report.
     pub notches: usize,
+}
+
+impl Spin {
+    /// The tenths of a second it lasted, in words.
+    pub fn time(&self) -> String {
+        if self.secs < 0.1 {
+            "less than 0.1 s".to_string()
+        } else {
+            format!("{:.1} s", (self.secs * 10.0).floor() / 10.0)
+        }
+    }
 }
 
 /// What the flicks so far show about the wheel turning freely.
@@ -129,26 +157,37 @@ pub enum FreeSpin {
     /// The wheel was not turned fast enough to set it spinning.
     NoFlick,
     /// The longest it went on after a flick: a wheel without free spin, or
-    /// with its ratchet on, or one that something holds back.
+    /// with its ratchet on, or one that something holds fast.
     StopsSoon(Spin),
-    /// It went on for long enough, but a hand that slows down could have done
-    /// it too.
+    /// It went on for a while, but a hand that slows down could have done it
+    /// too.
     Unclear(Spin),
+    /// It went on for more notches than one push of a finger gives, but not
+    /// for as long as a wheel made to spin freely usually does.
+    RunsOn(Spin),
     /// It went on by itself: the longest it did.
     TurnsFreely(Spin),
 }
 
+/// How the clicks of a wheel made to spin freely are switched off.
+const CLICKS_OFF: &str = "with the button behind the wheel, or in the mouse's software (in Logi Options+: SmartShift off and free spin chosen, or SmartShift at a low threshold)";
+
 /// How to find out whether a wheel made for it still spins freely.
-const HOW_TO_SPIN: &str = "If your mouse has a wheel made to spin freely (such as the Logitech MX Master, MX Anywhere, G502 and M720), switch its clicks off first: with the button behind the wheel, or in the mouse's software (in Logi Options+: SmartShift off and free spin chosen, or SmartShift at a low threshold). Then flick the wheel once, hard, and let go. If it still stops at once and you feel clicks, they did not switch off. If you feel none, something is holding the wheel back, such as dirt or hair beside it.";
+fn how_to_spin() -> String {
+    format!(
+        "If your mouse has a wheel made to spin freely (such as the Logitech MX Master, MX Anywhere, G502 and M720), switch its clicks off first: {CLICKS_OFF}. Then flick the wheel once, hard, and let go. If it still stops at once and you feel clicks, they did not switch off. If you feel none, something is holding the wheel back, such as dirt or hair beside it."
+    )
+}
 
 impl FreeSpin {
     /// The longest spin, if there was one.
     pub fn longest(&self) -> Option<Spin> {
         match *self {
             FreeSpin::NoFlick => None,
-            FreeSpin::StopsSoon(spin) | FreeSpin::Unclear(spin) | FreeSpin::TurnsFreely(spin) => {
-                Some(spin)
-            }
+            FreeSpin::StopsSoon(spin)
+            | FreeSpin::Unclear(spin)
+            | FreeSpin::RunsOn(spin)
+            | FreeSpin::TurnsFreely(spin) => Some(spin),
         }
     }
 
@@ -158,9 +197,8 @@ impl FreeSpin {
             FreeSpin::NoFlick => "No hard flick yet".to_string(),
             FreeSpin::StopsSoon(_) => "No free spin seen".to_string(),
             FreeSpin::Unclear(_) => "Free spin not clear".to_string(),
-            FreeSpin::TurnsFreely(spin) => {
-                format!("The wheel turned freely for {:.1} s", spin.secs)
-            }
+            FreeSpin::RunsOn(spin) => format!("The wheel ran on for {}", spin.time()),
+            FreeSpin::TurnsFreely(spin) => format!("The wheel turned freely for {}", spin.time()),
         }
     }
 
@@ -169,19 +207,23 @@ impl FreeSpin {
         match self {
             FreeSpin::NoFlick => format!(
                 "Turned slowly, a wheel does not show whether it can spin freely. {}",
-                HOW_TO_SPIN
+                how_to_spin()
             ),
             FreeSpin::StopsSoon(spin) => format!(
-                "The longest it kept turning after a flick was {:.1} s ({} notches). An ordinary wheel stops within a fraction of a second: that is normal. A wheel whose clicks are switched on looks the same here as one that can no longer spin freely. {}",
-                spin.secs, spin.notches, HOW_TO_SPIN
+                "The longest it kept turning after a flick was {} ({} notches). An ordinary wheel stops within a fraction of a second: that is normal. A wheel whose clicks are switched on looks the same here as one that can no longer spin freely. {}",
+                spin.time(), spin.notches, how_to_spin()
             ),
             FreeSpin::Unclear(spin) => format!(
-                "The wheel kept turning for {:.1} s ({} notches), but a finger that slows down can do that too. {}",
-                spin.secs, spin.notches, HOW_TO_SPIN
+                "The wheel kept turning for {} ({} notches), but a finger that slows down can do that too. {}",
+                spin.time(), spin.notches, how_to_spin()
+            ),
+            FreeSpin::RunsOn(spin) => format!(
+                "After a flick it kept turning for {} ({} notches). That is further than one push of a finger usually takes a wheel with clicks (two fingers taking turns can do it), but a wheel made to spin freely usually goes on for several seconds after a hard flick. If yours is one, switch its clicks off: {CLICKS_OFF}. Then flick it once, hard, and let go. If it still stops this soon, something slows it down, such as dirt or hair beside it. Software that switches the clicks back on as the wheel slows down (SmartShift) ends a spin early too.",
+                spin.time(), spin.notches
             ),
             FreeSpin::TurnsFreely(spin) => format!(
-                "After a flick it kept turning for {:.1} s ({} notches) without a new push. How long it turns depends on the mouse and on how hard you flick it: this is the longest so far.",
-                spin.secs, spin.notches
+                "After a flick it kept turning for {} ({} notches) without a new push. How long it turns depends on the mouse and on how hard you flick it: this is the longest so far.",
+                spin.time(), spin.notches
             ),
         }
     }
@@ -194,13 +236,21 @@ struct Turned {
     /// [`SAME_REPORT_MS`]).
     from: f64,
     t: f64,
-    /// Notches so far, counted from any point.
+    /// Notches so far, counted from any point, before this report and with it.
+    before: f64,
     notches: f64,
 }
 
 /// Time (ms) each notch took between two reports.
 fn notch_ms(w: &[Turned]) -> f64 {
     (w[1].t - w[0].t) * 1000.0 / (w[1].notches - w[0].notches)
+}
+
+/// A report that went the wrong way while the wheel was going by itself.
+#[derive(Debug, Clone, Copy)]
+struct WrongWay {
+    t: f64,
+    notches: usize,
 }
 
 /// Follows the wheel from one push to the next and keeps the longest spin.
@@ -212,8 +262,14 @@ struct SpinWatch {
     run: Vec<Turned>,
     /// The latest report, until another one shows that it is complete.
     latest: Option<Turned>,
-    /// The longest spin of each kind.
+    /// A report the other way, until the next one shows whether the encoder
+    /// misread it or the wheel turned round.
+    wrong_way: Option<WrongWay>,
+    /// Reports the way of `sign` since the last one the other way.
+    in_a_row: usize,
+    /// The longest spin of each kind (see [`FreeSpin`]).
     free: Option<Spin>,
+    runs_on: Option<Spin>,
     unclear: Option<Spin>,
     short: Option<Spin>,
 }
@@ -221,25 +277,63 @@ struct SpinWatch {
 impl SpinWatch {
     /// Feed one wheel report of `notches` notches the way of `sign`.
     fn feed(&mut self, t: f64, sign: i32, notches: usize) {
+        let soon = |since: f64| (t - since) * 1000.0 < STOPPED_MS;
+        if let Some(held) = self.wrong_way.take() {
+            if sign == self.sign && soon(held.t) {
+                if self.was_misread(held, t, notches) {
+                    self.turned(held.t, held.notches);
+                }
+                self.in_a_row = 0;
+            } else {
+                self.stop();
+                self.sign = -self.sign;
+                self.turned(held.t, held.notches);
+            }
+        }
         if sign != self.sign {
+            // One by one, or the wheel is not turning but flickering
+            let alone = self.in_a_row >= TURN_AGREE;
+            if alone && self.latest.is_some_and(|last| soon(last.t)) && self.past_one_stroke() {
+                self.wrong_way = Some(WrongWay { t, notches });
+                return;
+            }
             self.stop();
             self.sign = sign;
         }
+        self.turned(t, notches);
+    }
+
+    /// The wheel turns on after a wrong-way report, `notches` more at `t`.
+    /// Whether that report was one of its notches, misread, which leaves a
+    /// hole of that size between the others, or one more that it never made.
+    fn was_misread(&self, wrong: WrongWay, t: f64, notches: usize) -> bool {
+        let from = self.run.iter().rev().take(TURN_AGREE).next_back();
+        let (Some(from), Some(last)) = (from, self.latest) else {
+            return false;
+        };
+        let pace = (last.notches - from.notches) / (last.t - from.t);
+        pace * (t - last.t) - notches as f64 > 0.5 * wrong.notches as f64
+    }
+
+    /// The wheel turned on by `notches` notches.
+    fn turned(&mut self, t: f64, notches: usize) {
+        self.in_a_row += 1;
         let notches = notches as f64;
-        let mut so_far = 0.0;
+        let mut before = 0.0;
         if let Some(latest) = self.latest.as_mut() {
             if (t - latest.from) * 1000.0 < SAME_REPORT_MS {
                 latest.t = t;
                 latest.notches += notches;
                 return;
             }
-            so_far = latest.notches;
+            before = latest.notches;
         }
         self.take_latest();
         self.latest = Some(Turned {
             from: t,
             t,
-            notches: so_far + notches,
+            before,
+            notches: before + notches,
         });
     }
 
@@ -247,6 +341,8 @@ impl SpinWatch {
     fn stop(&mut self) {
         self.take_latest();
         self.run.clear();
+        self.wrong_way = None;
+        self.in_a_row = 0;
     }
 
     /// Add the latest report to the run, begin the run again if the wheel
@@ -276,7 +372,9 @@ impl SpinWatch {
         };
         let longest = if turns_freely(&self.run, spin) {
             &mut self.free
-        } else if spin.secs >= FREE_SPIN_SECS {
+        } else if runs_on(&self.run, spin) {
+            &mut self.runs_on
+        } else if spin.secs >= SOON_SECS {
             &mut self.unclear
         } else {
             &mut self.short
@@ -288,32 +386,32 @@ impl SpinWatch {
 
     /// Whether the wheel has gone further since the last push than one stroke
     /// of the finger takes it.
-    fn goes_by_itself(&self) -> bool {
+    fn past_one_stroke(&self) -> bool {
         let mut all = self.clone();
         all.take_latest();
-        all.spin().is_some_and(|spin| spin.notches >= ONE_STROKE)
+        all.spin().is_some_and(|spin| spin.notches > ONE_STROKE)
     }
 
     /// The run so far, if it began with a flick.
     fn spin(&self) -> Option<Spin> {
         let (first, last) = (self.run.first()?, self.run.last()?);
-        let flick = made_by(&self.run, first.t + FLICK_SECS) - first.notches >= FLICK_NOTCHES;
+        let flick = made_by(&self.run, first.t + FLICK_SECS) - first.before >= FLICK_NOTCHES;
         flick.then_some(Spin {
             secs: last.t - first.t,
-            notches: (last.notches - first.notches) as usize,
+            notches: (last.notches - first.before) as usize,
         })
     }
 
-    /// With the report that may not be complete yet.
+    /// With the report that may not be complete yet. One the wrong way counts
+    /// for nothing until the next one.
     fn result(&self) -> FreeSpin {
         let mut all = self.clone();
         all.take_latest();
-        match (all.free, all.unclear, all.short) {
-            (Some(spin), ..) => FreeSpin::TurnsFreely(spin),
-            (_, Some(spin), _) => FreeSpin::Unclear(spin),
-            (.., Some(spin)) => FreeSpin::StopsSoon(spin),
-            (None, None, None) => FreeSpin::NoFlick,
-        }
+        let free = all.free.map(FreeSpin::TurnsFreely);
+        free.or(all.runs_on.map(FreeSpin::RunsOn))
+            .or(all.unclear.map(FreeSpin::Unclear))
+            .or(all.short.map(FreeSpin::StopsSoon))
+            .unwrap_or(FreeSpin::NoFlick)
     }
 }
 
@@ -323,15 +421,29 @@ fn made_by(run: &[Turned], t: f64) -> f64 {
     run[..before].last().map_or(0.0, |r| r.notches)
 }
 
+/// Notches made in `run` between two moments, in s from its beginning.
+fn made_between(run: &[Turned], from: f64, to: f64) -> f64 {
+    made_by(run, run[0].t + to) - made_by(run, run[0].t + from)
+}
+
+/// Whether the wheel slowed down all through `run`, which is `spin` long.
+fn slows_down(run: &[Turned], spin: Spin) -> bool {
+    let third = spin.secs / 3.0;
+    made_between(run, 2.0 * third, spin.secs) <= FREE_SPIN_SLOWS * made_between(run, 0.0, third)
+}
+
 /// Whether `run`, which is `spin` long, is more than a hand can do.
 fn turns_freely(run: &[Turned], spin: Spin) -> bool {
-    let made = |from: f64, to: f64| made_by(run, run[0].t + to) - made_by(run, run[0].t + from);
     let notches = spin.notches as f64;
-    let third = spin.secs / 3.0;
-    let slows = made(2.0 * third, spin.secs) <= FREE_SPIN_SLOWS * made(0.0, third);
     spin.secs >= FREE_SPIN_SECS
-        && (made(0.0, FAST_SECS) >= FAST_NOTCHES || notches >= MANY_NOTCHES)
-        && (slows || notches >= MORE_THAN_A_HAND)
+        && (made_between(run, 0.0, FAST_SECS) >= FAST_NOTCHES || notches >= MANY_NOTCHES)
+        && (slows_down(run, spin) || notches >= MORE_THAN_A_HAND)
+}
+
+/// Whether it is more than one push of a finger does.
+fn runs_on(run: &[Turned], spin: Spin) -> bool {
+    let soon = made_by(run, run[0].t + SOON_SECS) - run[0].before;
+    soon >= MORE_THAN_TWO_PUSHES || (soon >= MORE_THAN_A_PUSH && slows_down(run, spin))
 }
 
 /// Where the wheel was pushed in `run`, whose last report is new: the number
@@ -528,7 +640,7 @@ impl WheelCheck {
             t,
             sign,
             reversed,
-            spinning: reversed && self.spin.goes_by_itself(),
+            spinning: reversed && self.spin.past_one_stroke(),
         });
         // The report with a full set of notches after it can be judged
         if let Some(i) = self.recent.len().checked_sub(TURN_NOTCHES + 1) {
@@ -918,7 +1030,7 @@ mod tests {
     #[test]
     fn a_wheel_that_goes_by_itself_is_timed() {
         for slot in [1.0, 7.5, 8.0, 15.0, 30.0] {
-            for (rate, secs) in [(60.0, 2.0), (150.0, 4.0), (400.0, 7.0)] {
+            for (rate, secs) in [(60.0, 3.0), (150.0, 4.0), (400.0, 7.0)] {
                 let mut reports = coast(0.0, rate, secs, -1);
                 reports.extend(coast(9000.0, rate, secs, 1));
                 let mut w = check(&in_slots(&reports, slot));
@@ -934,14 +1046,14 @@ mod tests {
             }
         }
         let mut w = check(&coast(0.0, 100.0, 3.0, -1));
-        assert_eq!(w.free_spin().title(), "The wheel turned freely for 2.8 s");
+        assert_eq!(w.free_spin().title(), "The wheel turned freely for 2.7 s");
         // The longest one is kept, and one that a finger stops counts too
         for (ms, delta) in coast(5000.0, 200.0, 6.0, -1) {
             if ms < 7000.0 {
                 w.feed(ms / 1000.0, delta);
             }
         }
-        assert_eq!(w.free_spin().title(), "The wheel turned freely for 2.8 s");
+        assert_eq!(w.free_spin().title(), "The wheel turned freely for 2.7 s");
         let w = check(&coast(0.0, 200.0, 6.0, -1)[..350]);
         assert_eq!(w.free_spin().title(), "The wheel turned freely for 2.1 s");
     }
@@ -979,6 +1091,99 @@ mod tests {
             .collect();
         let spin = check(&slowing).free_spin();
         assert!(matches!(spin, FreeSpin::Unclear(_)), "{:?}", spin);
+    }
+
+    #[test]
+    fn a_wheel_that_soon_stops_by_itself_is_no_wheel_with_clicks() {
+        // Its clicks are off, but something rubs against it: more notches
+        // than a finger gives it, and yet it stands still within a second
+        for slot in [1.0, 7.5, 15.0] {
+            for (rate, secs) in [(110.0, 0.7), (130.0, 0.9), (110.0, 1.02), (130.0, 1.5)] {
+                let spin = check(&in_slots(&coast(0.0, rate, secs, -1), slot)).free_spin();
+                let what = format!("{rate}/s for {secs} s, a report every {slot} ms: {spin:?}");
+                assert!(matches!(spin, FreeSpin::RunsOn(_)), "{what}");
+                assert!(spin.title().starts_with("The wheel ran on for "), "{what}");
+                let text = spin.text();
+                assert!(text.contains("goes on for several seconds"), "{text}");
+                assert!(text.contains("something slows it down"), "{text}");
+                assert!(!text.contains("looks the same"), "{text}");
+            }
+        }
+        // Cut short by its software, which switches the clicks back on
+        let reports = coast(0.0, 150.0, 3.0, -1);
+        let spin = check(&reports[..80]).free_spin();
+        assert_eq!(spin.title(), "The wheel ran on for 0.5 s");
+        // Two fingers that take turns on a wheel with clicks
+        let (mut turned, mut reports) = (0.0, Vec::new());
+        for ms in 0..1400 {
+            let secs = ms as f64 / 1000.0;
+            let speed = (62.0 - 25.0 * secs) * (1.0 + 0.3 * (secs * 28.0).sin());
+            let before = f64::floor(turned);
+            turned += speed / 1000.0;
+            if f64::floor(turned) > before {
+                reports.push((ms as f64, -1));
+            }
+        }
+        let spin = check(&reports).free_spin();
+        assert!(matches!(spin, FreeSpin::RunsOn(_)), "{:?}", spin);
+        assert!(spin.longest().unwrap().secs > 1.2, "{:?}", spin);
+        assert!(spin.text().contains("two fingers taking turns can do it"));
+        // A gentle flick is timed to its end, not to where it became clear
+        // that no finger did it
+        let spin = check(&coast(0.0, 45.0, 2.4, -1)).free_spin();
+        assert!(spin.longest().unwrap().secs > 2.0, "{:?}", spin);
+    }
+
+    #[test]
+    fn the_time_and_the_notches_are_what_was_seen() {
+        // All in one report, or in a few: with those of the first one
+        for reports in [
+            &[(0.0, -9)][..],
+            &[(0.0, -3), (7.5, -4), (15.0, -2)],
+            &steady(0.0, 9, -1, 10.0),
+        ] {
+            let spin = check(reports).free_spin();
+            assert_eq!(spin.longest().map(|s| s.notches), Some(9), "{reports:?}");
+            let text = spin.text();
+            assert!(text.contains("less than 0.1 s (9 notches)"), "{text}");
+        }
+        // Never rounded up to a time that it did not reach
+        let time = |secs| Spin { secs, notches: 9 }.time();
+        assert_eq!(
+            [0.0, 0.1, 0.97, 2.0].map(time)[1..],
+            ["0.1 s", "0.9 s", "2.0 s"]
+        );
+    }
+
+    #[test]
+    fn a_misread_notch_does_not_end_a_spin() {
+        let whole = check(&coast(0.0, 150.0, 5.0, -1)).free_spin().longest();
+        let Spin { secs, notches } = whole.unwrap();
+        // Some come out the wrong way round, or a contact bounces and one more
+        // is reported
+        for (slot, bounces) in [(1.0, false), (7.5, false), (1.0, true)] {
+            let mut reports = Vec::new();
+            for (i, (ms, delta)) in coast(0.0, 150.0, 5.0, -1).into_iter().enumerate() {
+                let wrong = [70, 130, 200, 290].contains(&i);
+                reports.push((ms, if wrong && !bounces { 1 } else { delta }));
+                if wrong && bounces {
+                    reports.push((ms + 1.5, 1));
+                }
+            }
+            let w = check(&in_slots(&reports, slot));
+            let spin = w.free_spin().longest().unwrap();
+            let what = format!("bounces {bounces}, slot {slot}: {spin:?}, {whole:?}");
+            assert!((spin.secs / secs - 1.0).abs() < 0.02, "{what}");
+            // The misread one was a notch, the bounce was none
+            assert_eq!(spin.notches, notches, "{what}");
+            assert_eq!(w.skips, 4, "{what}");
+        }
+        // One that stands still between two notches and flickers has stopped
+        let mut reports = coast(0.0, 150.0, 5.0, -1);
+        let end = reports.last().unwrap().0;
+        reports.extend((1..=200).map(|i| (end + 20.0 * i as f64, if i % 2 == 0 { -1 } else { 1 })));
+        let flickers = check(&reports).free_spin().longest().unwrap().secs;
+        assert!(flickers < secs + 0.1, "{flickers} {secs}");
     }
 
     #[test]

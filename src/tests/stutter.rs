@@ -138,7 +138,7 @@ fn live_text(detector: &StutterDetector, recent: &VecDeque<f64>) -> String {
         (Some(median), Some(threshold)) => {
             let samples: Vec<f64> = recent.iter().copied().collect();
             format!(
-                "Median interval: {:.3} ms (~{:.0} Hz) | Stutter threshold: {:.2} ms\nFast movement judged: {:.1} s ({} intervals) | Stutters: {} | Worst: {:.1} ms\n\n{}\n",
+                "Typical interval: {:.3} ms (~{:.0} Hz) | Stutter threshold: {:.2} ms\nFast movement judged: {:.1} s ({} intervals) | Stutters: {} | Worst: {:.1} ms\n\n{}\n",
                 median,
                 1000.0 / median,
                 threshold,
@@ -218,7 +218,7 @@ fn print_summary(detector: &StutterDetector) {
         );
     }
     println!(
-        "(A stutter is a gap between reports during fast movement longer than {:.1}x the median interval and longer than {:.1} ms. A freeze is a stutter of 0.1-1 s while moving: the held-back movement then arrives at once, or the reports go on at full speed with it lost; two or more rate the session at least Fair. Under 1000 Hz a freeze that loses the movement looks like a hard stop of the hand, and below full speed like a mouse lifted off the pad: when such stops repeat, the session is Inconclusive.)",
+        "(A stutter is a gap between reports during fast movement longer than {:.1}x the typical interval and longer than {:.1} ms. A freeze is a stutter of 0.1-1 s while moving: the held-back movement then arrives at once, or the reports go on at full speed with it lost; two or more rate the session at least Fair. Under 1000 Hz a freeze that loses the movement looks like a hard stop of the hand, and below full speed like a mouse lifted off the pad: when such stops repeat, the session is Inconclusive.)",
         DEFAULT_STUTTER_MULTIPLIER, MIN_STUTTER_GAP_MS
     );
 }
@@ -289,7 +289,7 @@ mod tests {
         }
         let recent: VecDeque<f64> = std::iter::repeat_n(1.0, 30).collect();
         let screen = terminal::raw_lines(&live_text(&d, &recent));
-        assert!(screen.contains("Median interval"), "{}", screen);
+        assert!(screen.contains("Typical interval"), "{}", screen);
         assert!(!screen.replace("\r\n", "").contains('\n'), "{}", screen);
     }
 

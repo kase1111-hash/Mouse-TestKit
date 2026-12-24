@@ -828,6 +828,8 @@ fn a_very_slow_pace_is_not_called_fine() {
 /// every millisecond: its reports are 7 or 8 ms apart, and the middle one of
 /// such intervals can be anything between. That is 133 Hz, no 125 Hz mouse,
 /// however uneven the computer's time stamps are, and no setting raises it.
+/// Nor is one with a report every 8.75 ms, which is as close to 125 Hz from
+/// below, nor one that the computer asks less often.
 #[test]
 fn a_low_energy_receiver_is_no_125_hz_mouse() {
     let mut wrong = Vec::new();
@@ -835,25 +837,45 @@ fn a_low_energy_receiver_is_no_125_hz_mouse() {
         .into_iter()
         .enumerate()
     {
-        for (k, miss) in [0.0, 0.015, 0.03].into_iter().enumerate() {
+        for (k, (interval_ms, asked_ms, miss)) in [
+            (7.5, 1.0, 0.0),
+            (7.5, 1.0, 0.015),
+            (7.5, 1.0, 0.03),
+            (7.5, 2.0, 0.015),
+            (7.5, 4.0, 0.015),
+            (8.75, 1.0, 0.0),
+            (8.75, 1.0, 0.02),
+            (8.75, 2.0, 0.02),
+            (8.75, 4.0, 0.02),
+        ]
+        .into_iter()
+        .enumerate()
+        {
             let hand = [BRISK, VIGOROUS, GENTLE][(i + k) % 3];
             let mut m = mouse("low-energy receiver, 7.5 ms").noise_us(noise_us);
             m.link = Link::LowEnergyReceiver {
-                interval_ms: 7.5,
+                interval_ms,
+                asked_ms,
                 miss,
             };
-            let motion = healthy(&m, &hand.circles(), &mut Rng((i * 3 + k) as u64));
+            let motion = healthy(&m, &hand.circles(), &mut Rng((i * 9 + k) as u64));
             let j = judge(&m, true, &motion);
             let p = poll(&motion);
             let rate = j.found("Polling rate measured").unwrap_or_default();
-            let right = |hz: f64| (hz / 133.3 - 1.0).abs() < 0.015;
+            let right = |hz: f64| (hz * interval_ms / 1000.0 - 1.0).abs() < 0.015;
             let page = p.notes().join("\n");
+            // No second of it reads as a USB rate either
+            let live = [
+                p.stats.min_hz,
+                p.stats.max_hz,
+                p.stats.avg_hz.round() as u32,
+            ];
             if !j.is_clean()
                 || j.auto.verdict != Verdict::Healthy
                 || j.auto.metrics.polling_nominal_hz.is_some()
                 || !j.auto.metrics.polling_hz.is_some_and(|hz| right(hz.into()))
                 || !right(p.stats.avg_hz)
-                || usb_nominal_rate(p.stats.avg_hz).is_some()
+                || live.iter().any(|&hz| usb_nominal_rate(hz.into()).is_some())
                 || [rate, &page].iter().any(|text| {
                     !text.contains("low-energy wireless link")
                         || !text.contains("no setting raises it")
@@ -862,7 +884,9 @@ fn a_low_energy_receiver_is_no_125_hz_mouse() {
                 })
             {
                 wrong.push(format!(
-                    "stamps {} us, {} empty: {}\n{}",
+                    "every {} ms, asked every {}, stamps {} us, {} empty: {}\n{}",
+                    interval_ms,
+                    asked_ms,
                     noise_us,
                     miss,
                     j.told(),
@@ -899,6 +923,7 @@ fn faults_of_a_low_energy_receiver_are_found() {
         let mut m = receiver.clone().noise_us(noise_us);
         m.link = Link::LowEnergyReceiver {
             interval_ms: 7.5,
+            asked_ms: 1.0,
             miss,
         };
         let motion = healthy(&m, &BRISK.circles(), &mut Rng(6));

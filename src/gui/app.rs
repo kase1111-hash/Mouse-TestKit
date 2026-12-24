@@ -2485,6 +2485,39 @@ mod tests {
     }
 
     #[test]
+    fn the_longest_spin_is_seen_without_scrolling_the_page() {
+        // Only the wheel that is being tested could scroll there, and it adds
+        // notches to the run
+        let mut w = Window::with_two_mice(Config::default());
+        w.size = crate::WINDOW_SIZE.into();
+        let page = w.use_mouse(1, ActiveTest::ScrollWheel);
+        assert!(page.contains("how long the wheel kept turning"), "{page}");
+        w.app.scroll_panel.start_for_test();
+        let start = Instant::now();
+        // 100 notches a second at first, and it stands still after 3 s
+        for i in 0..150 {
+            let secs = 3.0 * (1.0 - (1.0 - f64::from(i) / 150.0).sqrt());
+            w.send(BridgeMessage::Event(
+                1,
+                RawInputEvent {
+                    kind: RawInputKind::Scroll { delta: -1 },
+                    timestamp: start + Duration::from_secs_f64(secs),
+                    lost_before: false,
+                },
+            ));
+        }
+        w.frame(ActiveTest::ScrollWheel, Vec::new());
+        w.frame(ActiveTest::ScrollWheel, Vec::new());
+        let in_view = |text: &str| {
+            let there = |(t, center): &(String, egui::Pos2)| {
+                t == text && !w.cut_off.iter().any(|(_, rect, _)| rect.contains(*center))
+            };
+            w.texts.iter().any(there)
+        };
+        assert!(in_view("Longest Spin") && in_view("2.7 s"), "{:?}", w.texts);
+    }
+
+    #[test]
     fn no_page_is_cut_off_at_the_side() {
         for size in &WINDOW_SIZES[1..] {
             for page in std::iter::once(ActiveTest::Dashboard)

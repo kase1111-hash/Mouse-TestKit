@@ -437,9 +437,14 @@ fn a_wheel_that_spins_freely_is_timed_and_gets_no_warning() {
             let wheel = page(&events);
             assert_eq!(wheel.verdict(), WheelVerdict::NoFaultFound, "{what}");
             assert_eq!((wheel.skips, wheel.lone), (0, 0), "{what}");
-            let FreeSpin::TurnsFreely(spin) = wheel.free_spin() else {
-                panic!("{what}: {:?}", wheel.free_spin());
+            // Under two seconds it may be brisk hands: only that is claimed
+            let (kind, spin) = match wheel.free_spin() {
+                FreeSpin::TurnsFreely(spin) => ("free", spin),
+                FreeSpin::RunsOn(spin) => ("runs on", spin),
+                other => panic!("{what}: {other:?}"),
             };
+            let long = secs.min(caught) > 2.0;
+            assert_eq!(kind, if long { "free" } else { "runs on" }, "{what}");
             let share = spin.secs / longest;
             assert!((0.8..1.06).contains(&share), "{what}: {spin:?} {longest}");
 
@@ -470,6 +475,85 @@ fn a_wheel_turned_by_hand_is_not_called_free() {
                 assert!(spin.longest().is_none_or(|s| s.secs < 1.0), "{what}");
             }
         }
+    }
+}
+
+/// Two fingers that take turns on a wheel with clicks: the next one pushes
+/// before the last one lets go, a little slower each time, so that the wheel
+/// never stands still between two strokes.
+fn two_fingers(mouse: &Mouse, rng: &mut Rng) -> Events {
+    let mut out = Events::new();
+    let mut t = 0.7;
+    for dir in [-1, 1, -1, 1] {
+        // Middle and half length of each stroke (s), and its fastest pace
+        let (mut strokes, mut end, mut tired) = (Vec::new(), 0.0, 1.0);
+        for _ in 0..5 + (rng.unit() * 6.0) as usize {
+            let half = rng.range(0.09, 0.14);
+            strokes.push((end + half, half, tired * rng.range(6.0, 12.0) / half));
+            end += 2.0 * half - rng.range(0.08, 0.10);
+            tired *= 0.92;
+        }
+        let (mut turned, step) = (rng.unit(), 0.0005);
+        for i in 0..((end + 0.2) / step) as usize {
+            let now = i as f64 * step;
+            let pushes = strokes.iter().map(|&(middle, half, pace)| {
+                let off = ((now - middle) / half).abs().min(1.0);
+                pace * (1.0 - off * off).powi(2)
+            });
+            let before = f64::floor(turned);
+            turned += pushes.sum::<f64>() * step;
+            if f64::floor(turned) > before {
+                out.push((t + now, MouseEvent::Scroll { delta: dir }));
+            }
+        }
+        t += end + rng.range(0.4, 0.7);
+    }
+    over_the_link(mouse, out, rng)
+}
+
+#[test]
+fn two_fingers_taking_turns_are_not_called_free_spin() {
+    let mut further = 0;
+    for mouse in fleet() {
+        for seed in 1..=40 {
+            let spin = page(&two_fingers(&mouse, &mut rng_for(&mouse, seed))).free_spin();
+            let what = format!("{}, seed {seed}: {spin:?}", mouse.name);
+            assert!(!matches!(spin, FreeSpin::TurnsFreely(_)), "{what}");
+            if let FreeSpin::RunsOn(_) = spin {
+                further += 1;
+                assert!(spin.text().contains("two fingers"), "{}", spin.text());
+            }
+        }
+    }
+    // It is told, or it would not have to say who else can do it
+    assert!(further > 100, "{further}");
+}
+
+/// One notch in sixty comes out the wrong way round. That is told as skipping,
+/// and the wheel, which turned on all the same, is timed to the end.
+#[test]
+fn an_encoder_that_misreads_does_not_shorten_the_spin() {
+    for mouse in fleet() {
+        let (mut shares, runs) = (0.0, 8);
+        for seed in 1..=runs {
+            let mut rng = rng_for(&mouse, seed);
+            let (mut events, longest) = flicks(&mouse, 5.0, 9.0, 0.0, &mut rng);
+            for (_, event) in &mut events {
+                if let MouseEvent::Scroll { delta } = event {
+                    if delta.abs() == 1 && rng.chance(1.0 / 60.0) {
+                        *delta = -*delta;
+                    }
+                }
+            }
+            let wheel = page(&events);
+            let spin = wheel.free_spin();
+            let what = format!("{}, seed {seed}: {spin:?}", mouse.name);
+            assert!(matches!(spin, FreeSpin::TurnsFreely(_)), "{what}");
+            assert_eq!(wheel.verdict(), WheelVerdict::Skipping, "{what}");
+            shares += spin.longest().unwrap().secs / longest;
+        }
+        let share = shares / runs as f64;
+        assert!(share > 0.8, "{}: {share:.2} of the time", mouse.name);
     }
 }
 
