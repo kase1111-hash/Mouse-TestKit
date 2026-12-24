@@ -2963,7 +2963,16 @@ impl AutoTest {
                 // like a lift or set-down was seen at all.
                 let seen = match self.lift_tally.quiet {
                     0 => "no small lift or set-down movement was seen, so either every lift was perfectly clean or the mouse was not lifted (the Lift-Off Jump test counts lifts for a definite result)".to_string(),
-                    quiet => format!("{} lift or set-down movement(s) checked", quiet),
+                    // Clean lifts leave no trace: a count of the traces must
+                    // not read as the number of lifts
+                    quiet => format!(
+                        "{} stayed below that. A clean lift moves nothing, so this is not the number of lifts (the Lift-Off Jump test counts them)",
+                        if quiet == 1 {
+                            "the one small lift or set-down movement seen".to_string()
+                        } else {
+                            format!("the {quiet} small lift or set-down movements seen")
+                        }
+                    ),
                 };
                 // What a wrong guess of the DPI would hide
                 let dpi_note = if assumed {
@@ -5259,12 +5268,35 @@ mod tests {
         assert_eq!(r.metrics.lift_jumps, 0);
         assert_eq!(r.verdict, Verdict::Healthy, "{:?}", titles(r));
         assert_eq!(lift_finding(r).title, "No cursor jumps on lift");
-        assert!(lift_finding(r)
-            .detail
-            .contains("3 lift or set-down movement(s) checked"));
+        assert!(lift_finding(r).detail.contains(
+            "; the 3 small lift or set-down movements seen stayed below that. A clean lift moves nothing"
+        ));
         assert!(!lift_finding(r).detail.contains("assumed"));
         assert!(!r.metrics.lift_dpi_assumed);
         assert_eq!(r.metrics.lift_dpi, 1600.0);
+    }
+
+    #[test]
+    fn test_one_trace_of_three_lifts_is_not_called_one_lift() {
+        // An MX Master 3S over Bluetooth (a report every 7.5 ms), lifted
+        // three times: only one landing moved the cursor at all
+        let mut sim = sim_at_lift(cfg());
+        for landing in [&[][..], &[(6, 1), (7, 0)], &[]] {
+            sim.idle(0.8);
+            sim.set_down(landing, 7.5);
+            sim.idle(1.0);
+            sim.move_for(0.6, 7.5);
+        }
+        sim.idle(10.5);
+        let f = lift_finding(sim.at.report().unwrap());
+        assert_eq!(f.title, "No cursor jumps on lift");
+        assert!(
+            f.detail
+                .contains("the one small lift or set-down movement seen stayed below that")
+                && f.detail.contains("this is not the number of lifts"),
+            "{}",
+            f.detail
+        );
     }
 
     #[test]

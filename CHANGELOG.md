@@ -66,6 +66,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   which mice it cannot list
 
 ### Fixed
+- The lift step of Auto Diagnostics said "1 lift or set-down movement(s)
+  checked" after three clean lifts, as if two had been missed. It now says that
+  a clean lift leaves no movement to count, and which test counts the lifts
 - **The export buttons could not be reached in a low window**: at the size the
   program opens with, the last tests of the sidebar, JSON, CSV and About were
   below the edge of the window, and in a somewhat higher one they were drawn
