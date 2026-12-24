@@ -1,6 +1,6 @@
 //! The mouse a run, or a sample that stays on its page, was taken with
 
-use crate::input_bridge::InputDevice;
+use crate::input_bridge::{InputDevice, Renamed};
 use mouse_testkit::device::DeviceInfo;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -29,6 +29,11 @@ impl MeasuredMouse {
 
     pub fn is(&self, other: &Self) -> bool {
         self.unit == other.unit
+    }
+
+    /// Take the new name if this is the mouse that got one.
+    pub fn renamed(&mut self, renamed: &Renamed) {
+        renamed.apply(self.unit.as_deref(), &mut self.info);
     }
 }
 

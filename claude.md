@@ -50,6 +50,10 @@ src/
 ├── device.rs                 # Names a mouse and its connection; why none can be read
 ├── types.rs                  # Shared MouseEvent and MouseButton types
 ├── evdev_input.rs            # Linux evdev reader shared by CLI and GUI (drops, resync)
+├── mouse_name/               # Looks up what a mouse is called on Windows
+│   ├── mod.rs                # Chooses the name, look-up thread (pure, unit-tested)
+│   ├── receiver.rs           # Asks a Logitech receiver what is paired (HID++, fakes in tests)
+│   └── windows.rs            # Collects the facts from Windows (FFI only)
 ├── input.rs                  # Linux input via evdev
 ├── input_windows.rs          # Windows input via Raw Input API
 ├── terminal.rs               # Terminal utilities
@@ -191,6 +195,19 @@ use `RawInputEvent::timestamp` from the input bridge. Without raw input
 of about 16 ms), so a check that needs finer timing than that (polling rate,
 stutters, switch bounce, very short presses) must say it was not measured
 rather than show a number.
+
+### Mouse Names Arrive Late
+
+On Windows a mouse is announced under a plain name and renamed when the
+look-up (`mouse_name`, on its own thread) is done: it can take seconds, and the
+raw input thread must never wait. `BridgeMessage::Named` changes only the
+`DeviceInfo`. Tell mice apart by `InputDevice::unit`, never by name, and pass
+`InputBridge::renamed` on to everything that keeps a `DeviceInfo`
+(`MouseTestKitApp::mouse_renamed`). A receiver's registers are only read, never
+written, and an answer that is missing or odd means "not known". Other programs
+ask it at the same time and see all answers, and an error does not say whose
+question it is about: a slot is empty only when no value follows the error, and
+the list counts only when it reads the same twice in a row.
 
 ### Error Handling
 

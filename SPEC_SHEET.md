@@ -142,6 +142,15 @@ Mouse TRAP is a comprehensive mouse testing utility designed to analyze and diag
 | Coverage | CLI tests 1, 2 and 4-11 with a summary of what each found; Auto Diagnostics, the USB scanner and the scroll wheel are not part of it |
 | Use Case | Full mouse performance validation |
 
+### Mouse Identification
+
+| Specification | Description |
+|---------------|-------------|
+| Shown | Name, vendor and product ID, connection (USB, USB receiver, Bluetooth, PS/2); in the GUI, the CLI, reports and JSON/CSV exports. Never a serial number, Bluetooth address or system path |
+| Linux | The name the kernel gives |
+| Windows | USB: the mouse's own strings. Bluetooth: the name in the device list, else the model number. Logitech Bolt, Unifying and Lightspeed receivers: the paired devices, read from the receiver (HID++ 1.0 register 0xB5, never written) until the list comes out the same twice in a row, as other programs ask it too. Several mice paired: the name lists up to two and counts the rest, as Windows does not tell them apart |
+| Look-up | On its own thread, up to 4 times within about 15 s; a test does not wait for it and does not end by it. The CLI waits at most 3 s. Without an answer: the receiver's name, or "Mouse" (with the maker if known) and the ID |
+
 ---
 
 ## System Requirements

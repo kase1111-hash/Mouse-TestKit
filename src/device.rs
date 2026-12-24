@@ -4,17 +4,23 @@
 //! and product ID, and how it is connected. It is shown in reports and
 //! written to exports people pass on, so it never holds what identifies one
 //! person's unit: no serial number, no Bluetooth address, no system path.
+//! On Windows the name has to be looked up, see [`crate::mouse_name`].
 //!
 //! [`NoRawInput`] is why no mouse can be read directly, with what to do.
 
+use crate::mouse_name::receiver::{is_wireless_id, Family};
 use serde::Serialize;
 
 /// How a mouse is connected.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum Connection {
-    /// By cable or through a receiver: both are USB to the computer.
+    /// By cable, or through a receiver that is not known to be one: both are
+    /// USB to the computer.
     #[serde(rename = "USB")]
     Usb,
+    /// Wireless, through a receiver in a USB port.
+    #[serde(rename = "USB receiver")]
+    UsbReceiver,
     Bluetooth,
     #[serde(rename = "PS/2")]
     Ps2,
@@ -36,6 +42,7 @@ impl Connection {
     pub fn label(self) -> Option<&'static str> {
         match self {
             Connection::Usb => Some("USB"),
+            Connection::UsbReceiver => Some("USB receiver"),
             Connection::Bluetooth => Some("Bluetooth"),
             Connection::Ps2 => Some("PS/2"),
             Connection::BuiltIn => Some("built-in"),
@@ -61,9 +68,11 @@ impl Connection {
 /// The mouse a result was measured on.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DeviceInfo {
-    /// Product name, as far as the system gives one.
+    /// Product name, as far as the system gives one (or the name the user
+    /// gave a Bluetooth mouse).
     pub name: String,
-    /// USB or Bluetooth vendor and product ID, e.g. `046D:C08B`: the model.
+    /// USB or Bluetooth vendor and product ID, e.g. `046D:C08B`: the model,
+    /// or that of the receiver.
     pub vid_pid: Option<String>,
     pub connection: Connection,
 }
@@ -82,11 +91,41 @@ impl DeviceInfo {
     /// a model; the others are made up by the kernel driver.
     pub fn from_evdev(name: &str, connection: Connection, vendor: u16, product: u16) -> Self {
         let has_ids = matches!(connection, Connection::Usb | Connection::Bluetooth);
+        let by_receiver = connection == Connection::Usb
+            && (Family::of(vendor, product).is_some() || is_wireless_id(vendor, product));
         Self {
-            name: clean_name(name),
+            name: String::new(),
             vid_pid: (has_ids && vendor != 0).then(|| format!("{vendor:04X}:{product:04X}")),
+            connection: if by_receiver {
+                Connection::UsbReceiver
+            } else {
+                connection
+            },
+        }
+        .with_name(name)
+    }
+
+    /// The same mouse under another name. One called a receiver is behind
+    /// one.
+    pub fn with_name(&self, name: &str) -> Self {
+        let name = clean_name(name);
+        let connection = match self.connection {
+            Connection::Usb if names_a_receiver(&name) => Connection::UsbReceiver,
+            known => known,
+        };
+        Self {
+            name,
+            vid_pid: self.vid_pid.clone(),
             connection,
         }
+    }
+
+    /// The Logitech receiver the mouse is behind, going by the product ID.
+    pub fn logitech_receiver(&self) -> Option<Family> {
+        let (vendor, product) = self.vid_pid.as_deref()?.split_once(':')?;
+        let id = |digits| u16::from_str_radix(digits, 16).ok();
+        Family::of(id(vendor)?, id(product)?)
+            .filter(|_| matches!(self.connection, Connection::Usb | Connection::UsbReceiver))
     }
 
     /// `G502 HERO Gaming Mouse (046D:C08B, USB)`.
@@ -112,18 +151,44 @@ impl DeviceInfo {
     }
 }
 
-/// A device name fit to show: a Bluetooth mouse whose name is not known can
-/// be named by its address, which must not end up in a report.
+/// More characters than any product name needs. A name is part of one line
+/// on every page.
+const MAX_NAME_CHARS: usize = 64;
+
+/// A device name fit to show.
 fn clean_name(name: &str) -> String {
+    shown_name(name).unwrap_or_else(|| "Unnamed mouse".to_string())
+}
+
+/// What may be shown of a name, if that is anything: a Bluetooth mouse whose
+/// name is not known can be named by its address, which must not end up in a
+/// report.
+pub(crate) fn shown_name(name: &str) -> Option<String> {
     let words: Vec<&str> = name
-        .split(|c: char| c.is_whitespace() || c.is_control())
+        .split(|c: char| c.is_whitespace() || c.is_control() || is_invisible(c))
         .filter(|w| !w.is_empty() && !is_address(w))
         .collect();
-    if words.is_empty() {
-        "Unnamed mouse".to_string()
-    } else {
-        words.join(" ")
+    let name = words.join(" ");
+    if name.chars().count() > MAX_NAME_CHARS {
+        let start: String = name.chars().take(MAX_NAME_CHARS - 3).collect();
+        return Some(format!("{}...", start.trim_end()));
     }
+    (!name.is_empty()).then_some(name)
+}
+
+/// Characters that show nothing but can garble the text around them (marks
+/// for the writing direction), and what stands for bytes that are no text.
+fn is_invisible(c: char) -> bool {
+    matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}' | '\u{fffd}')
+}
+
+/// Whether a product name is that of a receiver: "USB Receiver", "2.4G
+/// Dongle", "Nano Transceiver".
+fn names_a_receiver(name: &str) -> bool {
+    let name = name.to_lowercase();
+    ["receiver", "transceiver", "dongle"]
+        .iter()
+        .any(|word| name.contains(word))
 }
 
 /// `C0:E3:E4:E8:FD:35`, with dashes, or as 12 digits in a row.
@@ -143,7 +208,8 @@ pub struct WindowsDevice {
     pub location: String,
 }
 
-/// Describe a Raw Input device path. Formats seen:
+/// Describe a Raw Input device by its path alone, which holds no name:
+/// [`crate::mouse_name`] looks that up. Formats seen:
 ///
 /// ```text
 /// \\?\HID#VID_046D&PID_C08B&MI_00#7&2a1b&0&0000#{...}                 USB
@@ -195,6 +261,14 @@ pub fn windows_device(path: &str, handle: u64) -> WindowsDevice {
             _ => "Mouse".to_string(),
         }
     };
+    let mut info = DeviceInfo {
+        name,
+        vid_pid,
+        connection,
+    };
+    if let Some(receiver) = info.logitech_receiver() {
+        info = info.with_name(receiver.name());
+    }
 
     let mut location: Vec<String> = Vec::new();
     let interface: Vec<&str> = hardware
@@ -213,11 +287,7 @@ pub fn windows_device(path: &str, handle: u64) -> WindowsDevice {
         format!("handle {handle:#x}")
     });
     WindowsDevice {
-        info: DeviceInfo {
-            name,
-            vid_pid,
-            connection,
-        },
+        info,
         location: location.join(", "),
     }
 }
@@ -369,6 +439,19 @@ mod tests {
             info("MX Master 3 Mouse", 0x05, 0x046d, 0xb023),
             "MX Master 3 Mouse (046D:B023, Bluetooth)"
         );
+        // Behind a receiver, by the IDs or by the name
+        assert_eq!(
+            info("Logitech USB Receiver Mouse", 0x03, 0x046d, 0xc548),
+            "Logitech USB Receiver Mouse (046D:C548, USB receiver)"
+        );
+        assert_eq!(
+            info("Logitech MX Master 3", 0x03, 0x046d, 0x4082),
+            "Logitech MX Master 3 (046D:4082, USB receiver)"
+        );
+        assert_eq!(
+            info("Compx 2.4G Receiver Mouse", 0x03, 0x25a7, 0xfa07),
+            "Compx 2.4G Receiver Mouse (25A7:FA07, USB receiver)"
+        );
         // The PS/2 driver's own numbers are no model
         assert_eq!(
             info("ImPS/2 Generic Wheel Mouse", 0x11, 2, 5),
@@ -390,6 +473,44 @@ mod tests {
         for name in ["G502 X PLUS", "MX518", "Mouse 1000-2000", "M720 12:34"] {
             assert_eq!(clean_name(name), name);
         }
+    }
+
+    #[test]
+    fn names_are_kept_short_and_plain() {
+        assert_eq!(
+            clean_name("Dave's\u{202e} MX\tMaster\u{0}"),
+            "Dave's MX Master"
+        );
+        assert_eq!(clean_name("\u{fffd}\u{fffd}"), "Unnamed mouse");
+        assert_eq!(clean_name("Мышь Васи"), "Мышь Васи");
+        let long = clean_name(&"Мышь ".repeat(60));
+        assert!(long.chars().count() <= MAX_NAME_CHARS, "{long}");
+        assert!(long.starts_with("Мышь Мышь"), "{long}");
+        assert!(long.ends_with("..."), "{long}");
+        let exact = "x".repeat(MAX_NAME_CHARS);
+        assert_eq!(clean_name(&exact), exact);
+    }
+
+    #[test]
+    fn a_logitech_receiver_is_recognised_by_its_path() {
+        let path = |ids: &str| format!(r"\\?\HID#{ids}&MI_01&Col01#8&2f0d&0&0000#{GUID}");
+        let label = |ids| windows_device(&path(ids), 1).info.label();
+        for (ids, expected) in [
+            (
+                "VID_046D&PID_C548",
+                "Logi Bolt receiver (046D:C548, USB receiver)",
+            ),
+            (
+                "VID_046D&PID_C52B",
+                "Logitech Unifying receiver (046D:C52B, USB receiver)",
+            ),
+            ("VID_046D&PID_C08B", "Mouse (046D:C08B, USB)"),
+            ("VID_1532&PID_C548", "Mouse (1532:C548, USB)"),
+        ] {
+            assert_eq!(label(ids), expected);
+        }
+        let bluetooth = DeviceInfo::from_evdev("M", Connection::Bluetooth, 0x046d, 0xc548);
+        assert_eq!(bluetooth.logitech_receiver(), None);
     }
 
     #[test]
@@ -419,7 +540,7 @@ mod tests {
         let info = DeviceInfo::from_evdev("G305", Connection::Usb, 0x046d, 0xc53f);
         assert_eq!(
             serde_json::to_string(&info).unwrap(),
-            r#"{"name":"G305","vid_pid":"046D:C53F","connection":"USB"}"#
+            r#"{"name":"G305","vid_pid":"046D:C53F","connection":"USB receiver"}"#
         );
     }
 }

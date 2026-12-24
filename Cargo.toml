@@ -22,8 +22,16 @@ evdev = "0.13"
 libc = "0.2"
 
 [target.'cfg(target_os = "windows")'.dependencies]
-winapi = { version = "0.3", features = ["winuser", "errhandlingapi", "libloaderapi", "hidusage"] }
+winapi = { version = "0.3", features = [
+    "winuser", "errhandlingapi", "libloaderapi", "hidusage",
+    # Looking up a mouse's name (src/mouse_name/windows.rs)
+    "cfgmgr32", "devpkey", "devpropdef", "fileapi", "guiddef", "handleapi", "hidpi", "hidsdi",
+    "ioapiset", "minwinbase", "minwindef", "setupapi", "synchapi", "winbase", "winerror", "winnt",
+] }
 raw-window-handle = "0.6"
+
+[target.'cfg(target_os = "windows")'.dev-dependencies]
+winapi = { version = "0.3", features = ["namedpipeapi"] }
 
 [[bin]]
 name = "mouse-testkit"
