@@ -806,7 +806,7 @@ impl DeliveredStats {
 
     /// Average of the delivered rates (Hz), if any reading had one.
     pub fn avg_hz(&self) -> Option<f64> {
-        (self.delivered > 0).then(|| self.delivered_sum / self.delivered as f64)
+        (self.delivered > 0).then_some(self.delivered_sum / self.delivered as f64)
     }
 
     /// ... when it is not about the same as a poll rate of `poll_hz` (see

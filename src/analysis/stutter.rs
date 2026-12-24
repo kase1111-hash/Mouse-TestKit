@@ -1366,7 +1366,7 @@ impl StutterDetector {
 
     /// Mean / shortest / longest judged interval (ms); `None` before any was judged.
     pub fn judged_mean_ms(&self) -> Option<f64> {
-        (self.judged > 0).then(|| self.judged_sum_ms / self.judged as f64)
+        (self.judged > 0).then_some(self.judged_sum_ms / self.judged as f64)
     }
 
     pub fn judged_min_ms(&self) -> Option<f64> {

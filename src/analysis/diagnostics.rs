@@ -1838,7 +1838,7 @@ impl AutoTest {
         let reading = read_rate(&usable, &self.all_ms, 1);
         // So is clipping: it only shows in fast movement.
         if let Some(c) = self.clip.clipping() {
-            let rate = (usable_secs > 0.0).then(|| usable.len() as f64 / usable_secs);
+            let rate = (usable_secs > 0.0).then_some(usable.len() as f64 / usable_secs);
             self.push_clipping(c, rate);
         }
         if let Some(change) = self.detector.rate_change() {
