@@ -31,7 +31,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   wheel faults (`analysis::scroll`)
 - `input::fetch_timed_events`: CLI tests get one event per hardware report with
   its device timestamp (kernel time on Linux, raw-input thread time on Windows)
-- **Tests on a simulated fleet of mice** (`tests/fleet*.rs`): 34 healthy mice
+- **Tests on a simulated fleet of mice** (`tests/fleet*.rs`): 36 healthy mice
   from a 100 Hz PS/2 mouse to 8 kHz, wired, with a receiver and over Bluetooth,
   400 to 30,000 DPI, 8- to 16-bit reports, in gentle, brisk and vigorous hands.
   A healthy one must come out healthy with its real report rate; each fault put
@@ -64,8 +64,45 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   left out
 - The USB scanner shows how often a mouse asks to be polled, and always says
   which mice it cannot list
+- **Real mouse names on Windows**: every mouse was called "Mouse". It now goes
+  by the name it gives itself (USB), its name in Windows' list of Bluetooth
+  devices, or what a Logitech receiver says is paired with it, for example "MX
+  Master 3S (046D:C548, USB receiver)". The receiver is only read, nothing on
+  it is changed. With several mice paired the name says so instead of guessing;
+  when nothing can be found out, the receiver is named. The name is looked up in
+  the background: no test waits for it or ends by it, and reports and exports use
+  it. The CLI shows it when a mouse is selected
+- **Lost clicks** are looked for in the beat of the clicking (Auto Diagnostics,
+  Click Response page, CLI Click Stickiness Test): a click that never arrives
+  leaves a gap of two or three beats, and the result says after which click.
+  One gap is a note, two or more leave the step undecided, never a fault: a
+  hand that skips a beat looks the same, so you are asked to count along.
+  Longer gaps that look like your own are named too, and clicks too uneven, in
+  groups or too few give "Cannot tell" with the reason. A clean result says how
+  much it is worth. The JSON export holds the times between the clicks and the
+  numbers behind the result, the CSV export the result;
+  `tests/click_rhythm.rs` measures on a model of the hand how often a mouse that
+  loses clicks is noticed and a healthy one is accused
+- **How long the wheel spins freely**: the Scroll Wheel page times how long the
+  wheel goes on after a flick without a new push ("Longest Spin", in seconds and
+  notches, also in the exports) and says how to test a wheel made for it. A wheel
+  that goes further than a push of the finger but soon stops is told apart from
+  one that turns freely, with what may slow it down. It is never called a fault:
+  with its clicks switched on, a good wheel stops as soon as a stuck one
 
 ### Fixed
+- **Lost clicks went unnoticed**: a mouse that drops clicks passed the check-up
+  as Healthy, because the click step simply waited for another click. Texts that
+  said lost clicks cannot be seen are corrected
+- **A receiver with a low-energy link** (Logitech's Bolt, for example) was shown
+  as a 125 Hz mouse, with the advice to raise a setting that it does not have. It
+  is now read as what it is, 133 Hz or 114 Hz, however the computer asks for its
+  reports, and the text says that this pace is normal for an office mouse. Reports
+  lost on such a link are no longer explained as a normal low rate
+- A finger that catches a spinning wheel and throws it the other way no longer
+  counts as a skip
+- The stutter page and the CLI say "typical interval" instead of "median": on slow
+  connections it is an average
 - The lift step of Auto Diagnostics said "1 lift or set-down movement(s)
   checked" after three clean lifts, as if two had been missed. It now says that
   a clean lift leaves no movement to count, and which test counts the lifts
@@ -312,10 +349,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Documented Rust requirement corrected to 1.92 (required by eframe 0.35)
 
 ### Changed
+- A mouse behind a USB receiver is shown and exported with the connection "USB
+  receiver" instead of "USB", on Linux too, when its ID or name tells
+- The "Not covered" line of the report names lost clicks, with the button and the
+  reason, when the clicks could not be judged
 - Without raw input a check-up with no problems reads "No fault found (limited
   check)" instead of "Healthy"
-- The click step of Auto Diagnostics asks for 10 right clicks and waits for slow
-  clickers (up to 45 s); the scroll step needs 5 notches each way
+- The click step of Auto Diagnostics asks for 10 right clicks and a steady beat of
+  one or two clicks a second, waits up to 60 s for them, and says so when the time
+  is up before all are made; the scroll step needs 5 notches each way
 - The CLI acceleration test takes SPACE on the start mark and again on the end
   mark; there are no slow and fast modes any more
 - Exports: ratings can have the new values "Not judged" (DPI), "Cursor jumps" and

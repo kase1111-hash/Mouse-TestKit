@@ -5083,8 +5083,10 @@ mod tests {
         let said = line
             .split("click latency, ")
             .nth(1)
-            .and_then(|rest| rest.split(", and ").next())
+            // The wheel was turned, so its free spin follows
+            .and_then(|rest| rest.split(", free spinning of the wheel").next())
             .filter(|part| part.starts_with("lost clicks"));
+        assert!(line.contains(", free spinning of the wheel"), "{line}");
         (
             said.unwrap_or("nothing").to_string(),
             r.missing_clicks().expect("clicks"),
