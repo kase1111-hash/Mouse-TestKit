@@ -26,7 +26,7 @@ Mouse TRAP is a cross-platform mouse testing utility designed to analyze and dia
 - **Jitter Test** - Measures sensor noise when stationary
 - **Scroll Wheel Test** - Scroll functionality validation (GUI only)
 
-Every test takes wired, wireless (receiver or Bluetooth) and PS/2 mice, trackballs and pointing sticks, at any DPI and at report rates up to 8000 Hz. The rules are checked against [simulated mice](tests/support/sim.rs) of all these kinds, healthy and faulty; if a result does not fit your real one, please open an issue with the JSON export.
+The tests take wired, wireless (receiver or Bluetooth) and PS/2 mice, trackballs and pointing sticks, at any DPI and at report rates up to 8000 Hz. Only the DPI, acceleration, angle-snapping and lift-off tests need a mouse that you move over a surface. The rules are checked against [simulated mice](tests/support/sim.rs) of all these kinds, healthy and faulty; if a result does not fit your real one, please open an issue with the JSON export.
 
 ## Installation
 

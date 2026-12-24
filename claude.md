@@ -85,6 +85,7 @@ src/
 │   │   ├── accel.rs          # Acceleration and angle snapping detection
 │   │   ├── double_click.rs   # Double-click detection
 │   │   ├── jitter.rs         # Sensor noise measurement
+│   │   ├── measured_mouse.rs # The mouse a run or a kept sample was taken with
 │   │   └── scroll.rs         # Scroll wheel skip/dead-direction test (GUI only)
 │   └── export/
 │       └── mod.rs            # JSON/CSV export
@@ -141,6 +142,8 @@ Each test panel follows this pattern:
 - `input_changed()`, which the app calls (whichever page is shown) when the
   measured device changes: a run in progress ends, so two inputs are never
   mixed in one result
+- `panels::clear_button` for a Reset or Clear button, so that the app forgets
+  the page's run and the export lists the test as not run
 
 ### Test Modules
 

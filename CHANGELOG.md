@@ -31,7 +31,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   wheel faults (`analysis::scroll`)
 - `input::fetch_timed_events`: CLI tests get one event per hardware report with
   its device timestamp (kernel time on Linux, raw-input thread time on Windows)
-- **Tests on a simulated fleet of mice** (`tests/fleet*.rs`): 33 healthy mice
+- **Tests on a simulated fleet of mice** (`tests/fleet*.rs`): 34 healthy mice
   from a 100 Hz PS/2 mouse to 8 kHz, wired, with a receiver and over Bluetooth,
   400 to 30,000 DPI, 8- to 16-bit reports, in gentle, brisk and vigorous hands.
   A healthy one must come out healthy with its real report rate; each fault put
@@ -50,34 +50,46 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   are being lost
 - **The Auto Diagnostics report** says under the verdict which steps gave no
   result and why, names the mouse it was made for and what it does not cover
+- **A report rate that changes** while you move (power saving, a weak link,
+  software that switches it) is named with both rates, the usual causes and what
+  to do, alike in Auto Diagnostics, Polling Rate, Stutter and the CLI. It was
+  "frequent stutters" in one test and "Excellent" in another
 - **A cursor that jumps by itself** while the mouse lies still is named, in Auto
   Diagnostics and both Jitter tests, instead of being put down to a late hand
 - Every test page names the mouse its results come from, says why no mouse can
   be read directly, and says when a run stopped because the mouse went away
-- JSON and CSV exports list the mouse and start time of each test and the tests
-  not run; serial numbers, Bluetooth addresses and system paths are left out
+- JSON and CSV exports list the mouse and start time of each test, the tests not
+  run and, with the reason, those that ran without a result; every DPI and jitter
+  sample names its mouse. Serial numbers, Bluetooth addresses and system paths are
+  left out
 - The USB scanner shows how often a mouse asks to be polled, and always says
   which mice it cannot list
 
 ### Fixed
 - **Healthy mice were warned about**:
   - a mouse whose own clock is slower than its port (750 Hz on a 1 kHz port)
-    was "unstable", and Bluetooth mice on slow connections stuttered
+    was "unstable", and Bluetooth mice on slow connections stuttered. That the
+    mouse sets this pace itself is only said when the reports leave no doubt and
+    nothing else is wrong with the movement
   - one brief hiccup could throw away all the movement before it, on mice at
     1 kHz and more
   - 4 and 8 kHz mice read by a busy computer were shown rates such as 10438 Hz
-    and told that reports are lost
+    and told that reports are lost. Rates no mouse can have are not shown, and
+    reports read a little late are a note ("Reports arrive unevenly")
   - one late report ended a check-up in "Needs attention", and a good wireless
     mouse with a few barely late reports was rated Poor: stutters are now
     judged by the time lost to them, over 10 s of fast movement instead of 3
   - a sensor flickering by a count on the spot was drifting; a click made while
-    the hand was still leaving was a phantom click
+    the hand was still leaving was a phantom click. Trembling that is normal at a
+    high DPI asks for the DPI when it was not given
   - fast clicking was a worn switch: a quick second press now counts only when
     it splits one click in two. People who hold clicks longer, or for uneven
     times, had sticky buttons
   - a wheel that springs back a notch as it stops was skipping
-  - corrections at the mark, overshooting and a trembling hand were strong
-    acceleration
+  - corrections at the mark, overshooting, a halt on the way and a trembling hand
+    were strong acceleration
+  - hard stops of a trackball were freezes on the Stutter page, which now knows
+    the "Cannot be lifted" tick of Auto Diagnostics
   - a mouse set to another DPI stage was badly calibrated
   - small report formats, as in most office mice, are now a note about the
     mouse's limit; a warning only when the DPI is set so high for them that
@@ -88,10 +100,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     hand leaves the step undecided instead of passing, and stops that may have
     been the hand are told, with what to do if you did not stop
   - reports lost on the way: from a fifth missing, Auto Diagnostics, the Stutter
-    page and the CLI all say so, with the rate the port really has
+    page and the CLI all say so, with the rate the port really has. When the
+    reports hold too few counts to tell, they say that and what to do
   - slow drift at rest, shown with its speed
   - angle snapping: the test asked for lines too steep to show it. It now asks
-    for barely tilted ones (1-3 degrees) and calls steeper ones inconclusive
+    for barely tilted ones (1-3 degrees) and calls steeper ones inconclusive.
+    Lines too quick for a slow connection, or drawn without a pause, are named as
+    the reason, and 10 reports are enough to judge a line. The last counts of a
+    line that ends softly are no longer listed as a line "too short"
+  - acceleration of 5-15% was a clean result; it is now inconclusive, with what to
+    do: marks about 20 cm apart, or a hard stop at each end
   - wrong-way wheel notches at a slow pace (a re-test is asked for)
   - a sensor losing track on fast passes, which the acceleration test now
     reports as losing counts
@@ -104,9 +122,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   samples. Without a DPI from you, a reading is not judged. Numbers can be typed
   as you write them (1,600, 1.6k, 12,5 cm); text that cannot be used changes
   nothing and is pointed out. The export names the DPI the samples were compared
-  with, and samples of two mice are not mixed
+  with, and samples of two mice are not mixed. Samples that contradict each other
+  give no result, and under about 4 cm the sensor is never called off
 - **Jitter test**: a bumped sample is set aside with the reason instead of being
-  rated, and results are in mm as well as counts
+  rated, and results are in mm as well as counts. The rating is about one mouse,
+  which the page names, and every sample keeps the DPI it was taken at
 - **Lift-off**: hand movements over slow Bluetooth links are no longer called
   jumps, and a cursor that moves during most lifts is no longer a clean result
 - **Unplugging the mouse with a button held down** was a stuck button
