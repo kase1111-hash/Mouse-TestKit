@@ -11,10 +11,10 @@
 //!    rules of the Stutter test (`analysis::stutter`): a slowly moving,
 //!    turning or stopping mouse skips polls that carry no motion, which is
 //!    normal and says nothing about the link.
-//! 3. **Clicks** - normal clicking. Looks for switch bounce (accidental
-//!    double clicks), extremely short presses, sticky releases and buttons
-//!    that never release, with the rules of the click tests
-//!    (`analysis::clicks`).
+//! 3. **Clicks** - clicking in a steady beat. Looks for switch bounce
+//!    (accidental double clicks), extremely short presses, sticky releases,
+//!    buttons that never release, and gaps in the beat that a lost click
+//!    would leave, with the rules of the click tests (`analysis::clicks`).
 //! 4. **Scroll** - scrolling both ways. Looks for encoder skipping (a notch
 //!    reported in the wrong direction) and a wheel that only works one way
 //!    (`analysis::scroll`).
@@ -34,7 +34,10 @@
 
 use serde::Serialize;
 
-use crate::analysis::clicks::{by_button, typical_ms, ClickLog, HoldKind, LOST_CLICKS};
+use crate::analysis::clicks::{
+    by_button, typical_ms, waits_sentence, ClickLog, HoldKind, Rhythm, CLICKS_TO_FIND_LOSSES,
+    COUNT_ALONG, STEADY_BEAT,
+};
 use crate::analysis::liftoff::{
     self, counts_to_mm, mm_to_counts, LiftDetector, LiftState, LiftTally, LiftVerdict,
     JUMP_THRESHOLD_MM, JUMP_WINDOW_MS,
@@ -84,7 +87,7 @@ impl Phase {
                 "Move the mouse in brisk, wide circles. Keep it on the surface and moving until this step ends: do not lift it or stop."
             }
             Phase::Clicks => {
-                "Click the left button about 20 times at a normal pace, then the right button about 10 times. Do not hold them. Left and right mean the buttons themselves, even if you swapped them in the system settings. Other buttons can be checked too: click each a few times before the right one. If you have to click clearly more often than the counter shows, clicks are being lost."
+                "Click the left button about 20 times, then the right button about 10 times. Keep a steady beat, one or two clicks a second, like a slow clock: a missing beat shows a lost click. Do not hold them. Left and right mean the buttons themselves, even if you swapped them in the system settings. Other buttons can be checked too: click each a few times before the right one."
             }
             Phase::Scroll => {
                 "Scroll the wheel down about 10 notches, then up about 10 notches. If you have to turn it clearly further than the counter shows, notches are being lost."
@@ -167,6 +170,11 @@ pub struct ButtonMetrics {
     /// The median and the longest hold.
     pub typical_hold_ms: f64,
     pub max_hold_ms: f64,
+    /// The time from each click to the next (ms, rounded to 0.1): the first is
+    /// from click 1 to click 2. `null` where input was lost in between.
+    pub click_intervals_ms: Vec<Option<f64>>,
+    /// What those say about lost clicks.
+    pub rhythm: Rhythm,
 }
 
 /// Raw numbers behind the findings.
@@ -490,10 +498,34 @@ impl Report {
         } else {
             format!("every button except {}", clicked.join(" and "))
         };
+        // A step without a result says so itself; this one gave one
+        let unknown = self.beat_unknown();
+        let lost_clicks = match unknown.as_slice() {
+            [] => String::new(),
+            [first, rest @ ..] => {
+                let which = if rest.is_empty() && clicked.len() > 1 {
+                    format!(" of the {} button", first.button)
+                } else {
+                    String::new()
+                };
+                format!(" lost clicks{} ({}),", which, first.rhythm.why_unknown())
+            }
+        };
         format!(
-            "Not covered: DPI accuracy, angle snapping and acceleration (each has its own test), click latency, and {}.",
-            buttons
+            "Not covered: DPI accuracy, angle snapping and acceleration (each has its own test), click latency,{} and {}.",
+            lost_clicks, buttons
         )
+    }
+
+    /// The buttons that were asked for and clicked, but not steadily enough to
+    /// say whether clicks were lost.
+    fn beat_unknown(&self) -> Vec<&ButtonMetrics> {
+        self.metrics
+            .buttons
+            .iter()
+            .filter(|b| ["left", "right"].contains(&b.button.as_str()))
+            .filter(|b| b.clicks > 0 && !b.rhythm.is_decided())
+            .collect()
     }
 
     // The headline numbers, `None` where the check was not run or had too
@@ -533,6 +565,29 @@ impl Report {
     /// timestamps.
     pub fn micro_presses(&self) -> Option<usize> {
         self.bounce_events().map(|_| self.metrics.micro_presses)
+    }
+
+    /// How many clicks seem to be missing from the beat, with the buttons for
+    /// which that cannot be told: "1", "0 (right: cannot tell)", "cannot tell".
+    /// `None` without clicks.
+    pub fn missing_clicks(&self) -> Option<String> {
+        let buttons = &self.metrics.buttons;
+        if !buttons.iter().any(|b| b.clicks > 0) {
+            return None;
+        }
+        let missing: usize = buttons.iter().map(|b| b.rhythm.missing_clicks).sum();
+        let unknown: Vec<&str> = self
+            .beat_unknown()
+            .iter()
+            .map(|b| b.button.as_str())
+            .collect();
+        Some(if unknown.is_empty() {
+            missing.to_string()
+        } else if missing == 0 && !buttons.iter().any(|b| b.rhythm.is_decided()) {
+            "cannot tell".to_string()
+        } else {
+            format!("{} ({}: cannot tell)", missing, unknown.join(", "))
+        })
     }
 
     /// Scroll notches reversed within the skip window, judged only on device
@@ -710,7 +765,9 @@ impl Default for Config {
             movement_min_secs: 1.0,
             clicks_secs: 20.0,
             clicks_idle_secs: 4.0,
-            clicks_max_secs: 45.0,
+            // 30 clicks and three on each of four other buttons, one a second
+            // or a little slower
+            clicks_max_secs: 60.0,
             clicks_settle_secs: 0.1,
             clicks_target_left: 20,
             clicks_target_right: 10,
@@ -932,6 +989,10 @@ pub fn bounce_verdict(bounces: usize) -> BounceVerdict {
 const INPUT_LOST_TITLE: &str = "Input lost during the step";
 /// ... and what the line under the verdict says of it.
 const INPUT_LOST_REASON: &str = "input from the mouse stopped (it was unplugged, its link dropped out, or another input was chosen).";
+
+/// Where a button is clicked often enough to catch a rare fault.
+const WHERE_TO_CLICK_MORE: &str =
+    "on the Click Response page (in the command-line program: Click Stickiness Test)";
 
 /// How to get the checks that need raw input.
 pub fn raw_input_advice(os: &str) -> &'static str {
@@ -2471,6 +2532,8 @@ impl AutoTest {
                     .count(),
                 typical_hold_ms: typical_ms(&holds).unwrap_or(0.0),
                 max_hold_ms: holds.iter().copied().fold(0.0, f64::max),
+                click_intervals_ms: self.clicks.intervals_ms(button),
+                rhythm: self.clicks.rhythm(button),
             });
             all_holds.extend(holds);
         }
@@ -2523,6 +2586,7 @@ impl AutoTest {
         self.judge_click_counts(&stuck);
         self.judge_bounces();
         self.judge_holds();
+        self.judge_lost_clicks();
     }
 
     /// Whether enough clicks arrived to say anything, and what that covers.
@@ -2536,6 +2600,13 @@ impl AutoTest {
         } else {
             ""
         };
+
+        // The button that was still being clicked when the longest time was up
+        let cut_off = self
+            .clicks
+            .last_press()
+            .filter(|(t, _)| self.now - t < self.cfg.clicks_idle_secs)
+            .map(|(_, button)| button);
 
         if left >= self.cfg.clicks_min_left {
             let mut detail = format!(
@@ -2552,7 +2623,13 @@ impl AutoTest {
                 (MouseButton::Right, asked_right, right),
             ] {
                 let judged = got >= self.cfg.clicks_min_right && !stuck.contains(&button);
-                if got < asked && judged {
+                if got < asked && judged && cut_off == Some(button) {
+                    detail += &format!(
+                        " The step's time was up before you got to {} {} clicks.",
+                        asked,
+                        button.name()
+                    );
+                } else if got < asked && judged {
                     enough = false;
                     detail += &format!(
                         " You were asked for {} {} clicks and {} were registered: if you clicked about {} times, clicks are being lost.",
@@ -2560,9 +2637,7 @@ impl AutoTest {
                     );
                 }
             }
-            if enough {
-                detail += &format!(" {}", LOST_CLICKS);
-            }
+            detail += &self.rhythm_note(enough);
             detail += swapped;
             let clicked = |wanted: fn(MouseButton) -> bool| self.clicks.buttons().any(wanted);
             let mut unchecked = Vec::new();
@@ -2612,10 +2687,6 @@ impl AutoTest {
             return;
         }
         self.untested.push(Phase::Clicks);
-        // Still on the left button when the longest time was up
-        let cut_off = self.clicks.last_press().is_some_and(|(t, b)| {
-            b == MouseButton::Left && self.now - t < self.cfg.clicks_idle_secs
-        });
         let (title, detail) = if right > 0 {
             (
                 "Not enough right clicks recorded",
@@ -2624,7 +2695,7 @@ impl AutoTest {
                     right, asked_right
                 ),
             )
-        } else if cut_off {
+        } else if cut_off == Some(MouseButton::Left) {
             (
                 "No right clicks registered",
                 "The step ended before you reached the right button, so it was not tested. Run the test again and go on to the right button once the left count is full.".to_string(),
@@ -2636,6 +2707,145 @@ impl AutoTest {
             )
         };
         self.push(Severity::Info, Phase::Clicks, title, detail);
+    }
+
+    /// What the beat says about lost clicks beside the gaps that are findings
+    /// of their own ([`Self::judge_lost_clicks`]), each sentence after a space.
+    /// `enough`: as many clicks arrived as were asked for, so nothing was said
+    /// about those yet.
+    fn rhythm_note(&self, enough: bool) -> String {
+        let all: Vec<(MouseButton, Rhythm)> = self
+            .clicks
+            .buttons()
+            .map(|b| (b, self.clicks.rhythm(b)))
+            .collect();
+        let missing = all.iter().any(|(_, r)| !r.missing_after.is_empty());
+        let waits: Vec<&(MouseButton, Rhythm)> = all
+            .iter()
+            .filter(|(_, r)| r.is_decided() && !r.waits_after.is_empty())
+            .collect();
+        let unknown: Vec<String> = [MouseButton::Left, MouseButton::Right]
+            .map(|b| (b, self.clicks.rhythm(b)))
+            .iter()
+            .filter(|(_, r)| !r.is_decided())
+            .map(|(b, r)| format!("the {} button ({})", b.name(), r.why_unknown()))
+            .collect();
+        let click_more = format!(
+            "click {} times {}",
+            CLICKS_TO_FIND_LOSSES, WHERE_TO_CLICK_MORE
+        );
+        let mut text = String::new();
+        if !missing && unknown.is_empty() {
+            text += &match (waits.is_empty(), enough) {
+                (true, true) => format!(
+                    " No click seems lost: every beat has its click. So few clicks can miss a button that loses only 1 in 20: if you suspect one, {}.",
+                    click_more
+                ),
+                (true, false) => {
+                    " No beat is missing between those that arrived.".to_string()
+                }
+                (false, _) => " No clear sign of a lost click.".to_string(),
+            };
+        }
+        if !waits.is_empty() {
+            let places: Vec<String> = waits
+                .iter()
+                .map(|(b, r)| format!("{} click {}", b.name(), r.wait_places()))
+                .collect();
+            let n = waits.iter().map(|(_, r)| r.waits_after.len()).sum();
+            text += &format!(" {}", waits_sentence(&places.join(", "), n));
+            if !missing {
+                text += &format!(" In that case, {}.", click_more);
+            }
+        }
+        if !unknown.is_empty() {
+            text += &format!(
+                " Whether clicks were lost cannot be told for {}. {}.",
+                unknown.join(" and "),
+                STEADY_BEAT
+            );
+            if enough {
+                text += &format!(" {}", COUNT_ALONG);
+            }
+        }
+        text
+    }
+
+    /// Gaps in the beat, as a click that never arrived leaves. The hand skips
+    /// a beat too, so this is never a warning: one gap is noted, two or more
+    /// leave the step open (see `ClickLog::rhythm`).
+    fn judge_lost_clicks(&mut self) {
+        let found: Vec<(MouseButton, Rhythm)> = self
+            .clicks
+            .buttons()
+            .map(|b| (b, self.clicks.rhythm(b)))
+            .filter(|(_, r)| !r.missing_after.is_empty())
+            .collect();
+        if found.is_empty() {
+            return;
+        }
+        let gaps: usize = found.iter().map(|(_, r)| r.missing_after.len()).sum();
+        let clicks: usize = found.iter().map(|(_, r)| r.missing_clicks).sum();
+        let places: Vec<String> = found
+            .iter()
+            .map(|(b, r)| format!("{} click {}", b.name(), r.missing_places()))
+            .collect();
+        let places = places.join(", ");
+        let count = format!(
+            "click {} times {} and count along: if the counter shows fewer twice in a row, clicks are being lost",
+            CLICKS_TO_FIND_LOSSES, WHERE_TO_CLICK_MORE
+        );
+        if gaps > 1 {
+            let length = found
+                .iter()
+                .map(|(_, r)| r.beats_in_gaps())
+                .max_by_key(|text| text.len())
+                .unwrap_or("two");
+            let groups: String = found
+                .iter()
+                .filter_map(|(b, r)| r.group_size.map(|n| (b, n)))
+                .map(|(b, n)| {
+                    format!(
+                        ", and so does pausing after every {} {} clicks or so",
+                        n,
+                        b.name()
+                    )
+                })
+                .collect();
+            let detail = format!(
+                "{} clicks seem to be missing: after {}. Each gap there is {} of your beats long, as if a click in between never arrived. A hand that skips a beat leaves the same gap{}. To be sure, {}. Charge the mouse and bring its receiver close first: a wireless link can lose clicks just as a worn switch does.",
+                clicks, places, length, groups, count
+            );
+            self.untested.push(Phase::Clicks);
+            self.push(
+                Severity::Info,
+                Phase::Clicks,
+                "Possible lost clicks",
+                detail,
+            );
+        } else {
+            // Only when that is true of both buttons
+            let steady = [MouseButton::Left, MouseButton::Right]
+                .iter()
+                .map(|&b| self.clicks.rhythm(b))
+                .all(|r| r.is_decided() && r.waits_after.is_empty());
+            let detail = format!(
+                "There is one gap in {}, after {}: it is as long as if a click there never arrived. A hand skips a beat now and then, so one gap means little. Run the test again: if it comes back, {}.",
+                if steady {
+                    "your otherwise steady clicking"
+                } else {
+                    "the beat"
+                },
+                places,
+                count
+            );
+            self.push(
+                Severity::Info,
+                Phase::Clicks,
+                "A click may be missing",
+                detail,
+            );
+        }
     }
 
     fn judge_bounces(&mut self) {
@@ -4663,14 +4873,48 @@ mod tests {
         let m = &sim.at.metrics;
         assert_eq!((m.left_clicks, m.right_clicks), (20, 10));
 
-        // Somebody who never leaves the left button is stopped after 45 s,
+        // Three clicks on each of four other buttons fit in as well
+        let sim = click_step(|sim| {
+            for (button, n) in [
+                (MouseButton::Left, 20),
+                (MouseButton::Middle, 3),
+                (MouseButton::Side, 3),
+                (MouseButton::Extra, 3),
+                (MouseButton::Other(6), 3),
+                (MouseButton::Right, 10),
+            ] {
+                for _ in 0..n {
+                    sim.click(button, 120.0, 1080.0);
+                }
+            }
+        });
+        assert_eq!(sim.at.metrics.right_clicks, 10);
+        let detail = &finding(&sim, "Clicks recorded").detail;
+        assert!(detail.contains("No click seems lost"), "{detail}");
+
+        // Slower still: the program stopped the clicks, no switch did
+        let sim = click_step(|sim| {
+            for i in 0..30 {
+                let button = [MouseButton::Left, MouseButton::Right][i / 20];
+                sim.click(button, 120.0, 2080.0);
+            }
+        });
+        assert!((2..10).contains(&sim.at.metrics.right_clicks));
+        let detail = &finding(&sim, "Clicks recorded").detail;
+        assert!(
+            detail.contains("time was up before you got to 10 right clicks"),
+            "{detail}"
+        );
+        assert!(!detail.contains("being lost"), "{detail}");
+
+        // Somebody who never leaves the left button is stopped after 60 s,
         // and the right button is not called dead
         let sim = click_step(|sim| {
             let start = sim.t;
             while sim.phase() == Some(Phase::Clicks) {
                 sim.click(MouseButton::Left, 90.0, 400.0);
             }
-            assert!((sim.t - start - 45.0).abs() < 1.0, "{}", sim.t - start);
+            assert!((sim.t - start - 60.0).abs() < 1.0, "{}", sim.t - start);
         });
         let f = finding(&sim, "No right clicks registered");
         assert!(f.detail.contains("before you reached"), "{}", f.detail);
@@ -4698,7 +4942,7 @@ mod tests {
         let detail = healthy(&[]);
         assert!(detail.starts_with("Left 20, right 10. "), "{}", detail);
         assert!(detail.contains("Not checked: the wheel button, side buttons and wheel tilt"));
-        assert!(detail.contains(LOST_CLICKS));
+        assert!(detail.contains("No click seems lost"));
         let detail = healthy(&[MouseButton::Middle, MouseButton::Other(6)]);
         assert!(
             detail.starts_with("Left 20, right 10, middle 3, forward 3. "),
@@ -4706,6 +4950,230 @@ mod tests {
             detail
         );
         assert!(detail.contains("Not checked: wheel tilt"), "{}", detail);
+    }
+
+    /// The click step of somebody with a beat of 400 ms, whose clicks in
+    /// `lost_left` and `lost_right` (from 0) never arrive. The counter asks
+    /// for the missing ones at the end.
+    fn steady_click_step(lost_left: &[usize], lost_right: &[usize]) -> Sim {
+        click_step(|sim| {
+            for (button, n, lost) in [
+                (MouseButton::Left, 20, lost_left),
+                (MouseButton::Right, 10, lost_right),
+            ] {
+                for i in 0..n + lost.len() {
+                    if lost.contains(&i) {
+                        sim.t += 0.4;
+                        sim.at.tick(sim.t);
+                    } else {
+                        sim.click(button, 80.0, 320.0);
+                    }
+                }
+                sim.t += 0.3;
+            }
+        })
+    }
+
+    #[test]
+    fn test_missing_beats_in_the_click_step() {
+        // Nothing missing: said, with what so few clicks can prove
+        let sim = steady_click_step(&[], &[]);
+        let f = finding(&sim, "Clicks recorded");
+        assert!(f.detail.contains("No click seems lost"), "{}", f.detail);
+        assert!(f.detail.contains("loses only 1 in 20"), "{}", f.detail);
+        assert!(!sim.at.step_undecided(Phase::Clicks));
+        let left = &sim.at.metrics.buttons[0];
+        assert_eq!(left.click_intervals_ms, vec![Some(400.0); 19]);
+        assert_eq!(left.rhythm.beat_ms, Some(400.0));
+
+        // One gap is a note that says where
+        let sim = steady_click_step(&[7], &[]);
+        let f = finding(&sim, "A click may be missing");
+        assert_eq!(f.severity, Severity::Info);
+        assert!(f.detail.contains("after left click 7:"), "{}", f.detail);
+        assert!(f.detail.contains("Run the test again"), "{}", f.detail);
+        assert!(!sim.at.step_undecided(Phase::Clicks));
+        let recorded = &finding(&sim, "Clicks recorded").detail;
+        assert!(!recorded.contains("seems lost"), "{recorded}");
+
+        // Two, on whichever button, leave the step open: the hand could have
+        let sim = steady_click_step(&[7], &[4]);
+        let f = finding(&sim, "Possible lost clicks");
+        assert!(f.undecided && f.severity == Severity::Info);
+        assert!(
+            f.detail
+                .starts_with("2 clicks seem to be missing: after left click 7, right click 4."),
+            "{}",
+            f.detail
+        );
+        assert!(sim.at.step_undecided(Phase::Clicks));
+
+        // Cannot tell: how to click, and the old advice
+        let sim = click_step(|sim| {
+            for i in 0..20 {
+                sim.click(MouseButton::Left, 80.0, 100.0 + (i * 37 % 61) as f64 * 10.0);
+            }
+            for _ in 0..10 {
+                sim.click(MouseButton::Right, 80.0, 320.0);
+            }
+        });
+        let detail = &finding(&sim, "Clicks recorded").detail;
+        assert!(
+            detail.contains("lost cannot be told for the left button (the clicks came too unevenly). Click in a steady beat"),
+            "{detail}"
+        );
+        assert!(detail.contains(COUNT_ALONG), "{detail}");
+        assert!(!sim.at.step_undecided(Phase::Clicks));
+        assert!(sim.at.findings.iter().all(|f| f.severity == Severity::Info));
+        // ... which is also said beside the verdict
+        assert_eq!(
+            lost_clicks_beside_verdict(sim),
+            (
+                "lost clicks of the left button (the clicks came too unevenly)".to_string(),
+                "0 (left: cannot tell)".to_string()
+            )
+        );
+    }
+
+    /// What the line of things not covered and the table of numbers say about
+    /// lost clicks once the run is over.
+    fn lost_clicks_beside_verdict(mut sim: Sim) -> (String, String) {
+        sim.good_scroll();
+        sim.good_lift();
+        let r = sim.at.report().expect("report");
+        let line = r.not_covered_line();
+        let said = line
+            .split("click latency, ")
+            .nth(1)
+            .and_then(|rest| rest.split(", and ").next())
+            .filter(|part| part.starts_with("lost clicks"));
+        (
+            said.unwrap_or("nothing").to_string(),
+            r.missing_clicks().expect("clicks"),
+        )
+    }
+
+    #[test]
+    fn test_gaps_taken_for_the_hand_are_named() {
+        // Two lost in a row, the second click, and slow clicks at the start:
+        // "no gap" would not be true
+        for (lost, after) in [(&[8, 9][..], "8"), (&[1], "1")] {
+            let sim = steady_click_step(lost, &[]);
+            let detail = &finding(&sim, "Clicks recorded").detail;
+            assert!(
+                detail.contains(&format!(
+                    "No clear sign of a lost click. The longer gap after left click {after} was taken for yours: if you did not wait there, a click may be lost. In that case, click 60 times"
+                )),
+                "{detail}"
+            );
+            assert!(!detail.contains("No click seems lost"), "{detail}");
+            assert_eq!(
+                lost_clicks_beside_verdict(sim),
+                ("nothing".to_string(), "0".to_string())
+            );
+        }
+        let sim = click_step(|sim| {
+            for i in 0..30 {
+                let button = [MouseButton::Left, MouseButton::Right][i / 20];
+                sim.click(button, 80.0, if i < 4 { 620.0 } else { 270.0 });
+            }
+        });
+        assert!(!sim.at.step_undecided(Phase::Clicks));
+        let detail = &finding(&sim, "Clicks recorded").detail;
+        assert!(
+            detail.contains("gaps after left click 1, 2, 3 and 4 were taken for yours"),
+            "{detail}"
+        );
+    }
+
+    #[test]
+    fn test_a_gap_on_one_button_does_not_hide_the_other() {
+        // One right click missing, and the left ones in no beat
+        let sim = click_step(|sim| {
+            for i in 0..20 {
+                sim.click(MouseButton::Left, 80.0, 100.0 + (i * 37 % 61) as f64 * 10.0);
+            }
+            for i in 0..11 {
+                if i == 3 {
+                    sim.t += 0.4;
+                } else {
+                    sim.click(MouseButton::Right, 80.0, 320.0);
+                }
+            }
+        });
+        let f = finding(&sim, "A click may be missing");
+        assert!(
+            f.detail
+                .starts_with("There is one gap in the beat, after right click 3:"),
+            "{}",
+            f.detail
+        );
+        let detail = &finding(&sim, "Clicks recorded").detail;
+        assert!(
+            detail.contains("cannot be told for the left button"),
+            "{detail}"
+        );
+        assert_eq!(lost_clicks_beside_verdict(sim).1, "1 (left: cannot tell)");
+
+        // A left button that loses 4 of 24 and a right one that loses 1 of 11:
+        // all of them count
+        let sim = steady_click_step(&[4, 9, 14, 18], &[3]);
+        let f = finding(&sim, "Possible lost clicks");
+        assert!(
+            f.detail.starts_with(
+                "5 clicks seem to be missing: after left click 4, 8, 12 and 15, right click 3. Each gap there is two of your beats long"
+            ),
+            "{}",
+            f.detail
+        );
+        assert!(
+            f.detail
+                .contains("so does pausing after every 4 left clicks or so"),
+            "{}",
+            f.detail
+        );
+        assert!(sim.at.step_undecided(Phase::Clicks));
+
+        // A worn right button alone, clicked 14 times
+        let sim = steady_click_step(&[], &[2, 5, 8, 11]);
+        finding(&sim, "Possible lost clicks");
+        assert!(sim.at.step_undecided(Phase::Clicks));
+    }
+
+    #[test]
+    fn test_a_bounce_outranks_the_missing_beats() {
+        // A worn switch that splits a click and loses two: the bounce is the
+        // proven part, and the split click still counts as one
+        let sim = click_step(|sim| {
+            for i in 0..22 {
+                if [5, 14].contains(&i) {
+                    sim.t += 0.4;
+                } else if i == 3 {
+                    sim.click(MouseButton::Left, 80.0, 8.0);
+                    sim.click(MouseButton::Left, 4.0, 308.0);
+                } else {
+                    sim.click(MouseButton::Left, 80.0, 320.0);
+                }
+            }
+            for _ in 0..10 {
+                sim.click(MouseButton::Right, 80.0, 320.0);
+            }
+        });
+        assert_eq!(sim.at.metrics.bounce_events, 1);
+        let lost = finding(&sim, "Possible lost clicks");
+        assert!(
+            lost.detail.contains("after left click 5 and 13"),
+            "{}",
+            lost.detail
+        );
+        let of_clicks = || sim.at.findings.iter().filter(|f| f.phase == Phase::Clicks);
+        assert!(of_clicks().any(|f| f.severity == Severity::Warning));
+        // Shown in this order, too
+        let place = |wanted: &dyn Fn(&Finding) -> bool| of_clicks().position(wanted).unwrap();
+        assert!(
+            place(&|f| f.severity == Severity::Warning)
+                < place(&|f| f.title == "Possible lost clicks")
+        );
     }
 
     #[test]
@@ -4726,6 +5194,14 @@ mod tests {
             f.detail
         );
         assert!(!f.detail.contains("right clicks"), "{}", f.detail);
+        // Not followed by the opposite
+        assert!(!f.detail.contains("No click seems lost"), "{}", f.detail);
+        assert!(
+            f.detail
+                .contains("No beat is missing between those that arrived"),
+            "{}",
+            f.detail
+        );
         assert!(sim.at.untested.is_empty());
 
         // The buttons swapped in the system settings: the user clicks what

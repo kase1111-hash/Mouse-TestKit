@@ -828,7 +828,7 @@ impl MouseTestKitApp {
             ),
             (
                 "Click Response",
-                "Measure hold time and clicks per second",
+                "Measure hold time and speed, look for lost clicks",
                 "🖱",
                 ActiveTest::ClickResponse,
             ),
@@ -1075,7 +1075,7 @@ impl MouseTestKitApp {
                             for feature in [
                                 "Polling rate monitoring",
                                 "Stutter detection with graphs",
-                                "Click hold time and rate",
+                                "Click hold time and rate, lost clicks",
                                 "DPI accuracy verification",
                                 "Sensor jitter analysis",
                             ] {

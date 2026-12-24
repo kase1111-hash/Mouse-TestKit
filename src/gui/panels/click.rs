@@ -1,7 +1,7 @@
 use eframe::egui;
 use std::time::Instant;
 
-use super::area_clicks::{nothing_counted_note, AreaClicks};
+use super::area_clicks::{nothing_counted_note, AreaClicks, LOST_CLICKS_ELSEWHERE};
 use super::dpi_setting::DpiSetting;
 use super::polling::{input_lost_notice, raw_input_required_notice};
 use super::{clear_button, input_changed_notice};
@@ -9,7 +9,7 @@ use crate::export::{
     ClickButtonExport, ClickResponseExport, ClickStickyExport, LiftOffExport, StickyButtonExport,
 };
 use crate::input_bridge::{RawInputEvent, RawInputKind};
-use mouse_testkit::analysis::clicks::{HoldKind, LOST_CLICKS};
+use mouse_testkit::analysis::clicks::{HoldKind, RhythmVerdict, CLICKS_TO_FIND_LOSSES};
 use mouse_testkit::analysis::diagnostics::Config as DiagConfig;
 use mouse_testkit::analysis::liftoff::{
     self, counts_to_mm, mm_to_counts, Burst, LiftDetector, LiftState, LiftTally, LiftVerdict,
@@ -287,7 +287,7 @@ impl ClickPanel {
     ) {
         ui.heading("Click Test");
         ui.add_space(5.0);
-        ui.label("Counts clicks and measures how long each press is held.");
+        ui.label("Counts clicks, measures how long each press is held and looks for lost clicks.");
         ui.label(
             egui::RichText::new(
                 "Click latency (the delay inside the mouse) is not measured: that needs external hardware.",
@@ -444,8 +444,10 @@ impl ClickPanel {
                         .color(egui::Color32::YELLOW),
                     );
                 }
-                ui.label(egui::RichText::new(LOST_CLICKS).weak());
             });
+
+        ui.add_space(10.0);
+        self.lost_clicks_result(ui, button);
 
         ui.add_space(20.0);
 
@@ -459,9 +461,13 @@ impl ClickPanel {
                 ui.label("1. Select the button to test (Side and Extra are often the thumb buttons)");
                 ui.label("2. Click Start to begin testing");
                 ui.label("3. Click in the box above - it changes color when pressed");
-                ui.label("4. Hold duration = time between press and release");
-                ui.label("5. CPS = clicks per second: now (in the last second), best (the most in any one second) and average (from the first click to the last)");
-                ui.label(format!("6. {}", nothing_counted_note()));
+                ui.label(format!(
+                    "4. To look for lost clicks, click {} times in a steady beat, like a slow clock, without a pause: a missing beat is noticed. Count along: if the counter shows fewer twice in a row, clicks are being lost",
+                    CLICKS_TO_FIND_LOSSES
+                ));
+                ui.label("5. Hold duration = time between press and release");
+                ui.label("6. CPS = clicks per second: now (in the last second), best (the most in any one second) and average (from the first click to the last)");
+                ui.label(format!("7. {}", nothing_counted_note()));
             });
 
         // Capture real mouse button input
@@ -469,6 +475,35 @@ impl ClickPanel {
             self.response.read(ctx, raw_events, has_bridge, rect);
             self.response_now = self.response.secs(Instant::now());
         }
+    }
+
+    /// What the beat of the clicks says about lost ones (`analysis::clicks`,
+    /// as in Auto Diagnostics).
+    fn lost_clicks_result(&self, ui: &mut egui::Ui, button: MouseButton) {
+        let rhythm = self.response.log.rhythm(button);
+        let color = match rhythm.verdict {
+            RhythmVerdict::NoneMissing if rhythm.waits_after.is_empty() => egui::Color32::GREEN,
+            RhythmVerdict::MaybeMissing if rhythm.is_open() => egui::Color32::ORANGE,
+            // So few, a hand skips too
+            RhythmVerdict::MaybeMissing => egui::Color32::YELLOW,
+            _ => egui::Color32::LIGHT_GRAY,
+        };
+        egui::Frame::dark_canvas(ui.style())
+            .inner_margin(15.0)
+            .corner_radius(8.0)
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Lost clicks:");
+                    ui.label(
+                        egui::RichText::new(rhythm.summary())
+                            .size(18.0)
+                            .strong()
+                            .color(color),
+                    );
+                });
+                ui.add_space(5.0);
+                ui.label(rhythm.explanation());
+            });
     }
 
     /// What the stickiness test says about `button`, and why. Uses the Auto
@@ -679,7 +714,7 @@ impl ClickPanel {
                 });
             });
 
-        ui.label(egui::RichText::new(LOST_CLICKS).weak());
+        ui.label(egui::RichText::new(LOST_CLICKS_ELSEWHERE).weak());
         ui.add_space(10.0);
 
         // Verdict for the selected button
@@ -1245,6 +1280,9 @@ impl ClickPanel {
                 min_hold_ms: min_or_zero(hold_times.iter().copied()),
                 max_hold_ms,
                 hold_times,
+                click_intervals_ms: log.intervals_ms(button),
+                lost_clicks: log.rhythm(button).summary(),
+                rhythm: log.rhythm(button),
             }
         };
         Some(ClickResponseExport {
@@ -1461,6 +1499,52 @@ mod tests {
         let left = panel.export_response().unwrap().left;
         assert_eq!(left.click_count, 2);
         assert_eq!(left.hold_times.len(), 2);
+    }
+
+    #[test]
+    fn missing_beats_are_shown_and_exported() {
+        // A click every 400 ms; the 15th and the 33rd never arrive
+        let t = Instant::now();
+        let beat = |i: u64| clicks_of(RawButton::Left, t + Duration::from_millis(400 * i), &[85]);
+        let events = |lost: [u64; 2]| -> Vec<RawInputEvent> {
+            (0..62)
+                .filter(|i| !lost.contains(i))
+                .flat_map(beat)
+                .collect()
+        };
+        let run = |events: &[RawInputEvent]| {
+            let mut panel = ClickPanel::new();
+            panel.start_response_for_test();
+            response_frame(&mut panel, IN_TEST_AREA, events, vec![], true);
+            panel
+        };
+        let left = run(&events([14, 32])).export_response().unwrap().left;
+        assert_eq!(left.click_count, 60);
+        assert_eq!(
+            left.lost_clicks,
+            "2 clicks may be missing, after click 14 and 31"
+        );
+        assert_eq!(left.rhythm.missing_after, [14, 31]);
+        assert_eq!(left.click_intervals_ms.len(), 59);
+        assert_eq!(left.click_intervals_ms[13..15], [Some(800.0), Some(400.0)]);
+
+        // The same clicks, made beside the box: nothing is lost there
+        let mut panel = ClickPanel::new();
+        panel.start_response_for_test();
+        let all = events([99, 99]);
+        for (from, to, pointer) in [
+            (0, 28, IN_TEST_AREA),
+            (28, 30, ON_HEADING),
+            (30, 64, IN_TEST_AREA),
+            (64, 66, ON_HEADING),
+            (66, 124, IN_TEST_AREA),
+        ] {
+            response_frame(&mut panel, pointer, &all[from..to], vec![], true);
+        }
+        let left = panel.export_response().unwrap().left;
+        assert_eq!(left.click_count, 60);
+        assert_eq!(left.lost_clicks, "None seen (every beat has its click)");
+        assert_eq!(left.click_intervals_ms[13], None);
     }
 
     #[test]

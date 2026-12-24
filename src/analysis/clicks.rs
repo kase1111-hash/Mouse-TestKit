@@ -17,12 +17,16 @@
 //!   unless they are longer than any uneven hand's.
 //! - **Presses too short for a finger**, alone or beside another press.
 //!
-//! A click that never arrives leaves no trace, so lost clicks are not found
-//! here: only somebody who counts their own clicks can notice them
-//! ([`LOST_CLICKS`]).
+//! - **Lost clicks** ([`ClickLog::rhythm`]): a click that never arrives leaves
+//!   no event, but it leaves a hole in the beat of somebody who clicks
+//!   steadily: one gap of two (or three) beats among even ones. A hand skips a
+//!   beat too, so this is never proof, only a reason to count along. Long gaps
+//!   that look like the hand's are named as well, never passed over. Without a
+//!   steady beat nothing can be told, and the result says so.
 
 use super::diagnostics::Config;
 use crate::types::MouseButton;
+use serde::Serialize;
 
 /// A press beside a short gap is a piece of a split click when it lasted
 /// less than this share of the usual hold.
@@ -70,8 +74,100 @@ const MIN_COMPARED: usize = 3;
 /// wireless link.
 const COMPANY_MS: f64 = 50.0;
 
-/// Said beside every click count: a lost click leaves no trace.
-pub const LOST_CLICKS: &str = "Lost clicks cannot be seen here: if you had to click clearly more often than these numbers show, clicks are being lost.";
+/// The beat at a click is taken from this many gaps on either side of it: few
+/// enough to follow a hand that speeds up or slows down...
+const BEAT_NEIGHBOURS: usize = 5;
+/// ... and at least this many in all.
+const MIN_BEAT_NEIGHBOURS: usize = 4;
+/// It starts from a short one of them (this far up their order), so that a
+/// button that loses many clicks does not pass its double gaps for the beat...
+const BEAT_SEED: f64 = 0.3;
+/// ... and is the middle of those this close to it.
+const NEAR_SEED: std::ops::RangeInclusive<f64> = 0.6..=1.5;
+/// A gap of this many beats or more is a pause: a click is missing, or the
+/// hand waited.
+const PAUSE_BEATS: f64 = 1.5;
+/// Under this it is no beat either: a click that came late over the link and
+/// has the next one right behind it, or a double click.
+const HURRIED_BEATS: f64 = 0.6;
+/// Fewer beats than this (a gap of whole beats counts as one) are too few to
+/// know the hand...
+const MIN_BEATS: usize = 7;
+/// ... and so many of them have to be ordinary ones: a button that loses many
+/// clicks leaves few, and must not pass for one that was clicked too little.
+const MIN_ORDINARY: usize = 4;
+/// With the beats this far off on average (as a share of the beat), a hand's
+/// own long ones reach half way to the double. Steady clicking stays under
+/// 0.1.
+const MAX_UNEVEN: f64 = 0.16;
+/// Clicks in no beat at all leave many long gaps, and a few gaps can fit whole
+/// beats by chance. With more than one long gap in this many, or fewer than
+/// [`MIN_BEATS`] ordinary beats, they have to fit better than `MAX_UNEVEN`: by
+/// so much over their number, but no better than so.
+const GAPS_PER_LONG: usize = 5;
+const BETTER_FIT: f64 = 0.6;
+const BEST_FIT: f64 = 0.11;
+/// One in this many gaps may be hurried, and one in so many a pause that fits
+/// no missing click, before the hand is taken to click in no beat at all.
+const GAPS_PER_HURRIED: usize = 5;
+const GAPS_PER_PAUSE: usize = 8;
+/// A pause is a whole number of beats when it is off by at most this many
+/// times the usual unevenness, and by how many beats at least and at most.
+/// (Half a beat would take in every pause.)
+const WHOLE_BEATS: f64 = 2.5;
+const WHOLE_BEATS_RANGE: (f64, f64) = (0.15, 0.27);
+/// A longer pause is the hand's: a button that loses three clicks in a row in
+/// an even run is hardly ever seen, a hand that waits often.
+const MAX_LOST_IN_A_ROW: usize = 2;
+/// A long gap beside others about as long (their length over its own) belongs
+/// to a hand that clicks slower there, when they go on to the start or the end
+/// of the run or into ordinary beats, or are this many. A button that loses
+/// every second click so often in a row is not to be expected.
+const LIKE_LENGTH: std::ops::RangeInclusive<f64> = 0.75..=1.34;
+const SLOWER_STRETCH: usize = 3;
+/// A click held over this many times the usual hold was held on purpose or
+/// stuck. When the gap after it is one beat (off by at most this much) without
+/// that extra time, the hold explains it.
+const HELD_LONG: f64 = 2.0;
+const HELD_REST: f64 = 0.25;
+/// A stalled link delivers all clicks made meanwhile at its end. Up to so many
+/// beats more than there are clicks are the hand's, from so many on a click is
+/// missing. In between it can be either.
+const LATE_BEATS: (f64, f64) = (0.35, 0.75);
+/// A click that begins with a press shorter than this share of the usual hold
+/// was held back by the link and came in with the ones after it.
+const HELD_BACK: f64 = 0.5;
+/// Somebody who clicks in groups makes each about as long as the last; a
+/// button loses clicks at any place. Runs this even (spread over mean) may be
+/// groups: for two, three and more of them. Half as much for long ones: people
+/// who pause after so many clicks have counted them.
+const EVEN_RUNS: [f64; 3] = [0.12, 0.25, 0.5];
+const LONG_RUN: f64 = 7.0;
+/// At least three groups of exactly the same size, this small and with the
+/// clicks in them this close (ms), are double or triple clicks made on
+/// purpose. All other groups can be a button's too, by chance: then both are
+/// named.
+const DOUBLE_CLICK_GROUP: usize = 3;
+const DOUBLE_CLICK_MS: f64 = 300.0;
+
+/// A hand skips a beat now and then, so in long runs a few gaps mean no more
+/// than one does in a short run: more than one in this many beats are too many
+/// (see [`too_many_gaps`]).
+const BEATS_PER_SKIP: usize = 40;
+
+/// The button used as the yardstick of a clean result: it loses 1 click in
+/// this many.
+const RARE_LOSS: f64 = 20.0;
+/// Clicks at which such a button has lost one in 95 of 100 runs.
+pub const CLICKS_TO_FIND_LOSSES: usize = 60;
+
+/// How to click so that a lost click shows.
+pub const STEADY_BEAT: &str =
+    "Click in a steady beat, one or two clicks a second, like a slow clock";
+
+/// The one proof there is, beside every result that cannot tell.
+pub const COUNT_ALONG: &str =
+    "If you had to click clearly more often than these numbers show, clicks are being lost.";
 
 /// Said wherever a button that registered nothing might be dead.
 pub const NOT_READABLE: &str = "a button this program cannot read (DPI buttons, buttons set to a key or macro; on Windows any beyond the fifth)";
@@ -169,6 +265,508 @@ pub struct PressPair {
     pub release_gap_ms: Option<f64>,
     /// The second press was a bounce: it split a click in two.
     pub bounce: bool,
+}
+
+/// What the beat of a button's clicks says about lost ones.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub enum RhythmVerdict {
+    /// Too few clicks in a row to know the beat.
+    #[default]
+    TooFewClicks,
+    /// The beat is so uneven that a double gap could be the hand's own.
+    Uneven,
+    /// Groups of clicks (four clicks, a pause, four clicks) with gaps of any
+    /// length between them.
+    InGroups,
+    /// Gaps of different lengths: the hand waited now and then.
+    Paused,
+    /// A steady beat without a gap that a lost click would leave. There may be
+    /// others ([`Rhythm::waits_after`]).
+    NoneMissing,
+    /// A steady beat with gaps as long as two or three beats
+    /// ([`Rhythm::missing_after`]). The hand may have skipped a beat.
+    MaybeMissing,
+}
+
+/// The beat of one button's clicks (see [`ClickLog::rhythm`]).
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct Rhythm {
+    pub verdict: RhythmVerdict,
+    /// The usual time from click to click (ms).
+    pub beat_ms: Option<f64>,
+    /// How far the clicks are off the beat on average, as a percentage of it.
+    pub uneven_percent: Option<f64>,
+    /// Ordinary beats: a click lost there would have shown.
+    pub beats: usize,
+    /// The clicks (the first is 1) after which one seems to be missing. Empty
+    /// unless `verdict` is `MaybeMissing`.
+    pub missing_after: Vec<usize>,
+    /// How many clicks those gaps make: one of three beats is two clicks.
+    pub missing_clicks: usize,
+    /// The clicks after which a longer gap was taken for the hand's: it paused,
+    /// clicked slower for a while or held the button.
+    pub waits_after: Vec<usize>,
+    /// Clicks between the gaps, when they are all about as many: the hand may
+    /// have clicked in such groups.
+    pub group_size: Option<usize>,
+}
+
+/// Whether so many gaps in so many beats are more than a note: two, in long
+/// runs more.
+pub fn too_many_gaps(gaps: usize, beats: usize) -> bool {
+    gaps >= 2 && gaps * BEATS_PER_SKIP > beats
+}
+
+/// What is said of the gaps taken for the hand's: only the user knows. `after`
+/// names the clicks before them ("click 7 and 15"), `n` is how many they are.
+pub fn waits_sentence(after: &str, n: usize) -> String {
+    if n == 1 {
+        format!("The longer gap after {after} was taken for yours: if you did not wait there, a click may be lost.")
+    } else {
+        format!("The longer gaps after {after} were taken for yours: if you did not wait there, clicks may be lost.")
+    }
+}
+
+/// "7", "7 and 15", "7, 15 and 31"; past the sixth only how many more.
+fn click_numbers(clicks: &[usize]) -> String {
+    const SHOWN: usize = 6;
+    let mut parts: Vec<String> = clicks.iter().take(SHOWN).map(usize::to_string).collect();
+    if clicks.len() > SHOWN {
+        parts.push(format!("{} more", clicks.len() - SHOWN));
+    }
+    match parts.split_last() {
+        Some((last, before)) if !before.is_empty() => {
+            format!("{} and {}", before.join(", "), last)
+        }
+        _ => parts.concat(),
+    }
+}
+
+impl Rhythm {
+    /// Whether the beat was even enough for a result either way.
+    pub fn is_decided(&self) -> bool {
+        matches!(
+            self.verdict,
+            RhythmVerdict::NoneMissing | RhythmVerdict::MaybeMissing
+        )
+    }
+
+    /// In how many of 100 runs like this one a button that loses 1 click in
+    /// 20 would have lost at least one: what a clean result is worth.
+    pub fn sure_percent(&self) -> f64 {
+        sure_percent(self.beats)
+    }
+
+    /// The clicks beside the gaps: "7 and 15".
+    pub fn missing_places(&self) -> String {
+        click_numbers(&self.missing_after)
+    }
+
+    /// The clicks beside the gaps taken for the hand's.
+    pub fn wait_places(&self) -> String {
+        click_numbers(&self.waits_after)
+    }
+
+    /// How long the gaps are, in beats: "two", or "two or three".
+    pub fn beats_in_gaps(&self) -> &'static str {
+        if self.missing_after.len() == self.missing_clicks {
+            "two"
+        } else {
+            "two or three"
+        }
+    }
+
+    /// Whether the gaps are too many for a note ([`too_many_gaps`]).
+    pub fn is_open(&self) -> bool {
+        too_many_gaps(self.missing_after.len(), self.beats)
+    }
+
+    /// The result in one line, for headings and exports.
+    pub fn summary(&self) -> String {
+        match self.verdict {
+            RhythmVerdict::NoneMissing if self.waits_after.is_empty() => {
+                "None seen (every beat has its click)".to_string()
+            }
+            RhythmVerdict::NoneMissing => format!(
+                "No clear sign (longer gap{} after click {})",
+                plural(self.waits_after.len()),
+                self.wait_places()
+            ),
+            RhythmVerdict::MaybeMissing => format!(
+                "{} click{} may be missing, after click {}",
+                self.missing_clicks,
+                plural(self.missing_clicks),
+                self.missing_places()
+            ),
+            _ => format!("Cannot tell: {}", self.why_unknown()),
+        }
+    }
+
+    /// Why the beat says nothing. Empty when it does.
+    pub fn why_unknown(&self) -> &'static str {
+        match self.verdict {
+            RhythmVerdict::TooFewClicks => "too few clicks in a row",
+            RhythmVerdict::Uneven => "the clicks came too unevenly",
+            RhythmVerdict::InGroups => "the clicks came in groups",
+            RhythmVerdict::Paused => "too many gaps of different lengths",
+            RhythmVerdict::NoneMissing | RhythmVerdict::MaybeMissing => "",
+        }
+    }
+
+    /// What the result means and what to do next, for the page or test where
+    /// one button is clicked many times.
+    pub fn explanation(&self) -> String {
+        const IF_YOU_WAITED: &str =
+            "If you did not wait there, clicks may be lost. If you did, start again and click without a pause.";
+        match self.verdict {
+            RhythmVerdict::TooFewClicks => format!(
+                "{}, at least 10 times without a pause. A click that gets lost then leaves a gap.",
+                STEADY_BEAT
+            ),
+            RhythmVerdict::Uneven => format!(
+                "The clicks came too unevenly to notice a missing one{}. {}.",
+                self.uneven_percent
+                    .filter(|&percent| percent > MAX_UNEVEN * 100.0)
+                    .map(|percent| format!(
+                        " ({:.0}% off the beat on average, {:.0}% at most)",
+                        percent,
+                        MAX_UNEVEN * 100.0
+                    ))
+                    .unwrap_or_default(),
+                STEADY_BEAT
+            ),
+            RhythmVerdict::InGroups => format!(
+                "The clicks came in groups{} with longer gaps between them, so one left by a lost click would not stand out. {}",
+                self.group_size
+                    .map(|n| format!(" of about {}", n))
+                    .unwrap_or_default(),
+                IF_YOU_WAITED
+            ),
+            RhythmVerdict::Paused => format!(
+                "There are {} longer gaps of different lengths between the clicks, so one left by a lost click would not stand out. {}",
+                self.waits_after.len(),
+                IF_YOU_WAITED
+            ),
+            RhythmVerdict::NoneMissing if !self.waits_after.is_empty() => format!(
+                "{} To be sure, start again and click without a pause.",
+                self.waits_note()
+            ),
+            RhythmVerdict::NoneMissing => {
+                let sure = self.sure_percent().round();
+                let sure_at_last = sure_percent(CLICKS_TO_FIND_LOSSES).round();
+                let mut text = format!(
+                    "A button that loses 1 click in {:.0} would have lost at least one by now in {:.0}% of runs",
+                    RARE_LOSS, sure
+                );
+                text += &if sure < sure_at_last {
+                    format!(
+                        "; after {} clicks that is {:.0}%, so click on to be surer.",
+                        CLICKS_TO_FIND_LOSSES, sure_at_last
+                    )
+                } else {
+                    ". One that loses fewer takes more clicks to show.".to_string()
+                };
+                text
+            }
+            RhythmVerdict::MaybeMissing => {
+                let mut text = format!(
+                    "{} there is as long as {} of your beats ({:.0} ms each), as if a click in between never arrived. You may also have skipped a beat{}. To be sure, click {} times and count along: if the counter shows fewer twice in a row, clicks are being lost.",
+                    if self.missing_after.len() == 1 {
+                        "The gap"
+                    } else {
+                        "Every gap"
+                    },
+                    self.beats_in_gaps(),
+                    self.beat_ms.unwrap_or(0.0),
+                    self.group_size
+                        .map(|n| format!(", or paused after every {} clicks or so", n))
+                        .unwrap_or_default(),
+                    CLICKS_TO_FIND_LOSSES
+                );
+                if !self.waits_after.is_empty() {
+                    text += &format!(" {}", self.waits_note());
+                }
+                text
+            }
+        }
+    }
+
+    fn waits_note(&self) -> String {
+        waits_sentence(
+            &format!("click {}", self.wait_places()),
+            self.waits_after.len(),
+        )
+    }
+}
+
+fn plural(n: usize) -> &'static str {
+    if n == 1 {
+        ""
+    } else {
+        "s"
+    }
+}
+
+/// See [`Rhythm::sure_percent`].
+fn sure_percent(beats: usize) -> f64 {
+    (1.0 - (1.0 - 1.0 / RARE_LOSS).powf(beats as f64)) * 100.0
+}
+
+/// A click as the rhythm check sees it.
+struct Beat {
+    down: f64,
+    /// How long it was held (ms), `None` when its release was not seen.
+    hold_ms: Option<f64>,
+    /// Not comparable with the click before it.
+    fresh: bool,
+    /// It was held back by the link and came in with the ones after it.
+    held_back: bool,
+    /// ... or it is an ordinary click that bounced when it began.
+    bounced: bool,
+    /// The presses in it: more than one when it bounced, or when the link
+    /// delivered several clicks as one.
+    presses: usize,
+    /// Its number in [`ClickLog::counts`], from 1.
+    number: usize,
+}
+
+/// The time from one click to the next, and what it is in beats.
+struct BeatGap {
+    /// The click before it (index).
+    click: usize,
+    /// From press to press.
+    ms: f64,
+    /// How much longer than usual the click before it was held, when that was
+    /// far too long for a click ([`HELD_LONG`]).
+    held_ms: f64,
+    beat_ms: f64,
+}
+
+impl BeatGap {
+    fn beats(&self) -> f64 {
+        self.ms / self.beat_ms
+    }
+
+    fn is_long(&self) -> bool {
+        self.beats() >= PAUSE_BEATS
+    }
+
+    fn is_hurried(&self) -> bool {
+        self.beats() < HURRIED_BEATS
+    }
+
+    /// The button was held and the next click came one beat after it was let
+    /// go.
+    fn is_held(&self) -> bool {
+        let rest = (self.ms - self.held_ms) / self.beat_ms;
+        self.held_ms > 0.0 && (rest - 1.0).abs() <= HELD_REST
+    }
+}
+
+/// The beat among these gaps (ms), or `None` when all of them are 0 (clicks
+/// that arrived together).
+fn beat_of(mut gaps: Vec<f64>) -> Option<f64> {
+    gaps.retain(|&gap| gap > 0.0);
+    gaps.sort_by(f64::total_cmp);
+    let last = gaps.len().checked_sub(1)?;
+    let seed = gaps[(last as f64 * BEAT_SEED) as usize];
+    gaps.retain(|gap| NEAR_SEED.contains(&(gap / seed)));
+    let n = gaps.len();
+    Some((gaps[(n - 1) / 2] + gaps[n / 2]) / 2.0)
+}
+
+/// Whether the long gap at `i` belongs to a stretch where the hand clicked
+/// slower: people start slowly, slow down to watch the counter, or change
+/// their beat for good.
+fn is_slower_stretch(run: &[BeatGap], i: usize) -> bool {
+    let (before, after) = (&run[..i], &run[i + 1..]);
+    if before.iter().all(BeatGap::is_long) || after.iter().all(BeatGap::is_long) {
+        return true;
+    }
+    let alike = |gap: &&BeatGap| LIKE_LENGTH.contains(&(gap.ms / run[i].ms));
+    let beside: Vec<&BeatGap> = before
+        .iter()
+        .rev()
+        .take_while(alike)
+        .chain(after.iter().take_while(alike))
+        .collect();
+    beside.len() + 1 >= SLOWER_STRETCH || beside.iter().any(|gap| !gap.is_long())
+}
+
+/// Whether a long gap is the link's.
+enum Late {
+    No,
+    /// It looks like it, but a lost click can look the same.
+    Perhaps,
+    Yes,
+}
+
+/// Whether the long gap at `i` is the link's, which delivered the clicks made
+/// meanwhile all at once and late: right behind each other in the click after
+/// the gap or behind it, or at the end of the one before when that was down.
+/// Up to the next click that was on time there must be one for every beat.
+fn came_late(clicks: &[Beat], run: &[BeatGap], i: usize) -> Late {
+    let gap = &run[i];
+    let after = &clicks[gap.click + 1];
+    let with_it = if gap.held_ms > 0.0 {
+        clicks[gap.click].presses - 1
+    } else {
+        0
+    };
+    let rest = &run[i + 1..];
+    let hurried = rest.iter().take_while(|gap| gap.is_hurried()).count();
+    if !after.held_back && with_it + hurried == 0 {
+        return Late::No;
+    }
+    let (behind, rest) = rest.split_at(hurried);
+    let mut came = with_it + after.presses;
+    let mut ms = gap.ms;
+    for gap in behind {
+        came += clicks[gap.click + 1].presses;
+        ms += gap.ms;
+    }
+    let mut unsure = after.bounced;
+    if after.held_back || hurried > 0 {
+        // The one after these was on time, at most a beat later
+        came += 1;
+        match rest.first() {
+            Some(next) if !next.is_long() => ms += next.ms,
+            _ => unsure = true,
+        }
+    }
+    let over = ms / gap.beat_ms - came as f64;
+    if over >= LATE_BEATS.1 {
+        Late::No
+    } else if unsure || over > LATE_BEATS.0 {
+        Late::Perhaps
+    } else {
+        Late::Yes
+    }
+}
+
+/// The gaps of a button by what they are.
+struct SortedGaps {
+    /// The lengths of the ordinary ones, in beats.
+    ordinary: Vec<f64>,
+    /// The long ones where a click may be missing: the number of the click
+    /// before it, and the length in beats.
+    long: Vec<(usize, f64)>,
+    /// The clicks before other long ones: the hand clicked slower or held the
+    /// button, or the link may have been late.
+    waits: Vec<usize>,
+    /// How many clicks there are between those in `long`.
+    runs: Vec<usize>,
+}
+
+impl SortedGaps {
+    fn of(clicks: &[Beat], gaps: &[BeatGap]) -> Self {
+        let mut sorted = SortedGaps {
+            ordinary: Vec::new(),
+            long: Vec::new(),
+            waits: Vec::new(),
+            runs: Vec::new(),
+        };
+        let mut in_run = 1;
+        for run in gaps.chunk_by(|a, b| a.click + 1 == b.click) {
+            for (i, gap) in run.iter().enumerate() {
+                in_run += 1;
+                if !gap.is_long() {
+                    if !gap.is_hurried() {
+                        sorted.ordinary.push(gap.beats());
+                    }
+                    continue;
+                }
+                let number = clicks[gap.click].number;
+                match came_late(clicks, run, i) {
+                    Late::Yes => {}
+                    Late::Perhaps => sorted.waits.push(number),
+                    Late::No if gap.is_held() || is_slower_stretch(run, i) => {
+                        sorted.waits.push(number)
+                    }
+                    Late::No => {
+                        sorted.long.push((number, gap.beats()));
+                        sorted.runs.push(in_run - 1);
+                        in_run = 1;
+                    }
+                }
+            }
+        }
+        sorted.runs.push(in_run);
+        sorted
+    }
+
+    /// How far the ordinary gaps are off the beat on average.
+    fn uneven(&self) -> f64 {
+        let off = self.ordinary.iter().map(|beats| (beats - 1.0).powi(2));
+        (off.sum::<f64>() / self.ordinary.len().max(1) as f64).sqrt()
+    }
+
+    /// The long gaps that are as long as if clicks were lost there, as (click
+    /// before it, lost clicks).
+    fn of_whole_beats(&self) -> Vec<(usize, usize)> {
+        let (least, most) = WHOLE_BEATS_RANGE;
+        let mut whole: Vec<(usize, usize)> = self
+            .long
+            .iter()
+            .map(|&(click, length)| (click, length, length.round()))
+            .filter(|&(_, length, beats)| {
+                let slack = (WHOLE_BEATS * self.uneven() * beats.sqrt()).clamp(least, most);
+                could_be_lost(length) && (length - beats).abs() <= slack
+            })
+            .map(|(click, _, beats)| (click, beats as usize - 1))
+            .collect();
+        // A single one of three beats is more likely the hand
+        if matches!(whole[..], [(_, 2..)]) {
+            whole.clear();
+        }
+        whole
+    }
+
+    /// Whether these are double or triple clicks made on purpose.
+    fn double_clicks(&self, beat_ms: f64) -> bool {
+        // The last run is as long as the user went on
+        let groups = &self.runs[..self.runs.len() - 1];
+        beat_ms < DOUBLE_CLICK_MS
+            && groups.len() >= 3
+            && groups[0] <= DOUBLE_CLICK_GROUP
+            && groups.iter().all(|&n| n == groups[0])
+    }
+}
+
+/// Whether a gap is short enough for one or two lost clicks.
+fn could_be_lost(beats: f64) -> bool {
+    beats.round() <= (MAX_LOST_IN_A_ROW + 1) as f64
+}
+
+/// How far these gaps (in beats) are off a whole number of beats on average
+/// (as `MAX_UNEVEN`, longer ones allowed more). In no beat at all, short gaps
+/// can pass for the beat and long ones for missing clicks, but then there are
+/// some of every length in between.
+fn off_whole_beats(gaps: impl Iterator<Item = f64>) -> f64 {
+    let off: Vec<f64> = gaps
+        .filter(|&beats| could_be_lost(beats))
+        .map(|beats| (beats, beats.round().max(1.0)))
+        .map(|(beats, whole)| (beats - whole).powi(2) / whole)
+        .collect();
+    (off.iter().sum::<f64>() / off.len().max(1) as f64).sqrt()
+}
+
+/// The clicks in each group, when the runs between the pauses are all about
+/// as long as each other.
+fn group_size(runs: &[usize]) -> Option<usize> {
+    // The last run is as long as the user went on
+    let (&last, runs) = runs.split_last()?;
+    let limit = *EVEN_RUNS.get(runs.len().checked_sub(2)?.min(2))?;
+    let mean = runs.iter().sum::<usize>() as f64 / runs.len() as f64;
+    let variance = runs.iter().map(|&n| (n as f64 - mean).powi(2)).sum::<f64>() / runs.len() as f64;
+    let limit = if mean > LONG_RUN { limit / 2.0 } else { limit };
+    let longest = runs.iter().copied().max()?;
+    (variance.sqrt() <= limit * mean && last <= longest + 1).then_some(mean.round() as usize)
+}
+
+/// Milliseconds rounded to 0.1, as exported.
+fn tenths(ms: f64) -> f64 {
+    (ms * 10.0).round() / 10.0
 }
 
 /// How often a button was clicked and how often its switch bounced.
@@ -301,6 +899,14 @@ impl ClickLog {
             if let Some(last) = log.presses.last_mut().filter(|p| p.is_open()) {
                 last.unfinished = true;
             }
+        }
+    }
+
+    /// A click was made that this log does not hold (outside a page's test
+    /// area): the clicks around it are not one after the other.
+    pub fn ignored_press(&mut self) {
+        for log in &mut self.buttons {
+            log.after_gap = true;
         }
     }
 
@@ -493,6 +1099,211 @@ impl ClickLog {
             .unwrap_or_default()
             .into_iter()
             .filter_map(|(down, up)| up.map(|up| (up - down) * 1000.0))
+            .collect()
+    }
+
+    /// The clicks of a button for the rhythm check. Presses that split a click
+    /// are part of it.
+    fn beats_of(&self, log: &ButtonLog) -> Vec<Beat> {
+        let typical = typical_ms(&self.holds_ms(log.button)).unwrap_or(0.0);
+        let is_short = |hold: Option<f64>| hold.is_some_and(|ms| ms < HELD_BACK * typical);
+        let mut beats: Vec<Beat> = Vec::new();
+        let mut number = 0;
+        for (i, (press, bounce)) in log.presses.iter().zip(self.bounces_in(log)).enumerate() {
+            number += usize::from(!bounce);
+            // Frame times cannot tell a bounce, but no beat is this quick
+            let company = !self.timed
+                && !press.fresh
+                && i.checked_sub(1).is_some_and(|before| {
+                    (press.down - log.presses[before].down) * 1000.0 < COMPANY_MS
+                });
+            match beats.last_mut() {
+                Some(beat) if bounce || company => {
+                    beat.hold_ms = press.up.map(|up| (up - beat.down) * 1000.0);
+                    beat.held_back |= company;
+                    beat.presses += 1;
+                    beat.number = number;
+                }
+                _ => beats.push(Beat {
+                    down: press.down,
+                    hold_ms: press.hold_ms(),
+                    fresh: press.fresh,
+                    held_back: self.timed && is_short(press.hold_ms()),
+                    bounced: false,
+                    presses: 1,
+                    number,
+                }),
+            }
+        }
+        for beat in &mut beats {
+            beat.bounced = beat.held_back && beat.presses > 1 && !is_short(beat.hold_ms);
+        }
+        beats
+    }
+
+    /// Whether another button was pressed between two moments.
+    fn other_press_between(&self, button: MouseButton, from: f64, to: f64) -> bool {
+        self.buttons.iter().filter(|b| b.button != button).any(|b| {
+            let next = b.presses.partition_point(|p| p.down <= from);
+            b.presses.get(next).is_some_and(|p| p.down < to)
+        })
+    }
+
+    /// The gaps between a button's clicks, each with the beat around it.
+    /// Nothing is compared across lost reports or a click of another button.
+    fn gaps_of(&self, button: MouseButton, beats: &[Beat]) -> Vec<BeatGap> {
+        let typical = typical_ms(&self.holds_ms(button)).unwrap_or(0.0);
+        // Runs of (click before the gap, its length, its hold in ms)
+        let mut runs: Vec<Vec<(usize, f64, f64)>> = vec![Vec::new()];
+        for (i, pair) in beats.windows(2).enumerate() {
+            let hold = pair[0].hold_ms.filter(|_| {
+                !pair[1].fresh && !self.other_press_between(button, pair[0].down, pair[1].down)
+            });
+            match (hold, runs.last_mut()) {
+                (Some(hold), Some(run)) => {
+                    run.push((i, (pair[1].down - pair[0].down) * 1000.0, hold));
+                }
+                _ => runs.push(Vec::new()),
+            }
+        }
+        let mut gaps = Vec::new();
+        for run in runs.iter().filter(|run| run.len() > MIN_BEAT_NEIGHBOURS) {
+            for (j, &(click, ms, hold)) in run.iter().enumerate() {
+                let from = j.saturating_sub(BEAT_NEIGHBOURS);
+                let around = run[from..run.len().min(j + 1 + BEAT_NEIGHBOURS)]
+                    .iter()
+                    .filter(|&&(other, _, _)| other != click)
+                    .map(|&(_, ms, _)| ms)
+                    .collect();
+                let Some(beat_ms) = beat_of(around) else {
+                    continue;
+                };
+                gaps.push(BeatGap {
+                    click,
+                    ms,
+                    held_ms: if hold > HELD_LONG * typical {
+                        hold - typical
+                    } else {
+                        0.0
+                    },
+                    beat_ms,
+                });
+            }
+        }
+        gaps
+    }
+
+    /// Looks for lost clicks in the beat of a button's clicks.
+    ///
+    /// Somebody who clicks steadily keeps the beat when a click gets lost, so
+    /// the gap there is two beats long (three when two are lost in a row). The
+    /// beat is that of the presses: a switch that releases late does not
+    /// change it. A hand that hesitates waits any length of time: gaps that
+    /// fit no whole number of beats speak for the hand, and when they are as
+    /// many as the others nothing is concluded. Gaps where the hand started
+    /// slowly, slowed down or held the button are the hand's too. All of these
+    /// are named ([`Rhythm::waits_after`]), because only the user knows whether
+    /// he waited. A click held back by a stalled link also leaves a gap, but
+    /// then the next click comes right behind it: none is missing.
+    ///
+    /// Frame times (steps of about 16 ms, [`Self::is_timed`] false) are good
+    /// enough: they only make beats under 200 ms a little less even.
+    pub fn rhythm(&self, button: MouseButton) -> Rhythm {
+        let mut rhythm = Rhythm::default();
+        let Some(log) = self.log(button) else {
+            return rhythm;
+        };
+        let clicks = self.beats_of(log);
+        let gaps = self.gaps_of(button, &clicks);
+
+        let sorted = SortedGaps::of(&clicks, &gaps);
+        let (ordinary, long) = (&sorted.ordinary, &sorted.long);
+
+        rhythm.beats = ordinary.len();
+        if gaps.len() < MIN_BEATS {
+            return rhythm;
+        }
+        let uneven = sorted.uneven();
+        rhythm.uneven_percent = Some(tenths(uneven * 100.0));
+        let beat_ms = quantile(gaps.iter().map(|g| g.beat_ms).collect(), 0.5);
+        rhythm.beat_ms = beat_ms.map(tenths);
+
+        let whole = sorted.of_whole_beats();
+        // Gaps that no lost click explains, and those of them that are no
+        // longer than if one were
+        let pauses = long.len() - whole.len();
+        let odd = long
+            .iter()
+            .filter(|(_, beats)| could_be_lost(*beats))
+            .count()
+            - whole.len();
+        let few = long.len() < 2 || long.len() * GAPS_PER_PAUSE <= gaps.len();
+        let hurried = gaps.iter().filter(|gap| gap.is_hurried()).count();
+        let lengths = ordinary.iter().copied().chain(long.iter().map(|l| l.1));
+        let group_size = group_size(&sorted.runs);
+
+        let many_long = long.len() * GAPS_PER_LONG > gaps.len();
+        let max_off = if many_long || ordinary.len() < MIN_BEATS {
+            (MAX_UNEVEN - BETTER_FIT / gaps.len() as f64).max(BEST_FIT)
+        } else {
+            MAX_UNEVEN
+        };
+
+        rhythm.verdict = if ordinary.len() < MIN_ORDINARY
+            || uneven > MAX_UNEVEN
+            || hurried * GAPS_PER_HURRIED > gaps.len()
+        {
+            RhythmVerdict::Uneven
+        } else if beat_ms.is_some_and(|ms| sorted.double_clicks(ms))
+            || (group_size.is_some() && !whole.is_empty() && odd > 0)
+        {
+            RhythmVerdict::InGroups
+        } else if whole.len() > pauses {
+            if off_whole_beats(lengths) > max_off {
+                RhythmVerdict::Uneven
+            } else {
+                RhythmVerdict::MaybeMissing
+            }
+        } else if few {
+            RhythmVerdict::NoneMissing
+        } else if group_size.is_some() {
+            RhythmVerdict::InGroups
+        } else {
+            RhythmVerdict::Paused
+        };
+        if rhythm.verdict != RhythmVerdict::Uneven {
+            rhythm.group_size = group_size;
+        }
+        if rhythm.verdict == RhythmVerdict::MaybeMissing {
+            rhythm.missing_after = whole.iter().map(|&(click, _)| click).collect();
+            rhythm.missing_clicks = whole.iter().map(|&(_, lost)| lost).sum();
+        }
+        rhythm.waits_after = sorted.waits;
+        for &(click, _) in long {
+            if !rhythm.missing_after.contains(&click) {
+                rhythm.waits_after.push(click);
+            }
+        }
+        rhythm.waits_after.sort_unstable();
+        rhythm
+    }
+
+    /// The times between a button's clicks (ms, rounded to 0.1), a click split
+    /// by bounces counted once: the first is from click 1 to click 2. `None`
+    /// where something in between was not recorded.
+    pub fn intervals_ms(&self, button: MouseButton) -> Vec<Option<f64>> {
+        let Some(log) = self.log(button) else {
+            return Vec::new();
+        };
+        let mut clicks: Vec<&Press> = Vec::new();
+        for (press, bounce) in log.presses.iter().zip(self.bounces_in(log)) {
+            if !bounce {
+                clicks.push(press);
+            }
+        }
+        clicks
+            .windows(2)
+            .map(|pair| (!pair[1].fresh).then(|| tenths((pair[1].down - pair[0].down) * 1000.0)))
             .collect()
     }
 
@@ -982,5 +1793,444 @@ mod tests {
         let mut l = log();
         click(&mut l, Left, 0.0, 1.0, &[60.0]);
         assert_eq!(l.click_rates(Left), None);
+    }
+
+    /// A deterministic, slightly uneven hand: click `i` is off the beat by up
+    /// to 3% of it.
+    fn off_beat(i: usize) -> f64 {
+        (i * 37 % 25) as f64 / 400.0 - 0.03
+    }
+
+    /// `n` clicks of `button` in a beat of `period` ms from `t0` (ms), the
+    /// ones in `lost` (from 0) never arriving. Returns when the next is due.
+    fn steady(
+        log: &mut ClickLog,
+        button: MouseButton,
+        t0: f64,
+        period: f64,
+        n: usize,
+        lost: &[usize],
+    ) -> f64 {
+        for i in (0..n).filter(|i| !lost.contains(i)) {
+            let t = t0 + period * (i as f64 + off_beat(i));
+            click(log, button, t, 1.0, &[85.0]);
+        }
+        t0 + period * n as f64
+    }
+
+    #[test]
+    fn test_a_lost_click_leaves_a_gap_in_the_beat() {
+        let mut l = log();
+        steady(&mut l, Left, 0.0, 400.0, 20, &[]);
+        let r = l.rhythm(Left);
+        assert_eq!(r.verdict, RhythmVerdict::NoneMissing);
+        assert_eq!((r.beats, r.missing_clicks), (19, 0));
+        assert!(r.waits_after.is_empty());
+        assert!((r.beat_ms.unwrap() - 400.0).abs() < 15.0, "{r:?}");
+        assert!(r.uneven_percent.unwrap() < 8.0, "{r:?}");
+        assert_eq!(r.summary(), "None seen (every beat has its click)");
+
+        // The 8th of 21 never arrives: named by the click before it
+        let mut l = log();
+        steady(&mut l, Left, 0.0, 400.0, 21, &[7]);
+        let r = l.rhythm(Left);
+        assert_eq!(r.verdict, RhythmVerdict::MaybeMissing);
+        assert_eq!(r.missing_after, [7]);
+        assert_eq!(r.summary(), "1 click may be missing, after click 7");
+        assert!(r.explanation().contains("skipped a beat"));
+
+        // Three gaps, one of them two clicks long, counted as they arrived
+        let mut l = log();
+        steady(&mut l, Right, 0.0, 250.0, 40, &[6, 20, 21, 33]);
+        let r = l.rhythm(Right);
+        assert_eq!(
+            (r.missing_after.as_slice(), r.missing_clicks),
+            (&[6, 19, 30][..], 4)
+        );
+        assert_eq!(
+            r.summary(),
+            "4 clicks may be missing, after click 6, 19 and 30"
+        );
+        // Another button knows nothing of it
+        assert_eq!(l.rhythm(Left), Rhythm::default());
+    }
+
+    #[test]
+    fn test_a_hand_that_waits_is_not_a_lost_click() {
+        // Gaps of any other length are the hand's, but they are named: only the
+        // user knows whether he waited
+        for pause in [1.6, 2.5, 4.0, 8.0] {
+            let mut l = log();
+            let t = steady(&mut l, Left, 0.0, 400.0, 8, &[]);
+            steady(&mut l, Left, t + 400.0 * (pause - 1.0), 400.0, 13, &[]);
+            let r = l.rhythm(Left);
+            assert_eq!(r.verdict, RhythmVerdict::NoneMissing, "{pause}: {r:?}");
+            assert_eq!(r.waits_after, [8]);
+            assert_eq!(r.summary(), "No clear sign (longer gap after click 8)");
+            let text = r.explanation();
+            assert!(text.contains("if you did not wait there, a click may be lost"));
+            assert!(!text.contains("% of runs"), "{text}");
+        }
+        // One of those beside a double gap: named, both of them
+        let mut l = log();
+        let t = steady(&mut l, Left, 0.0, 400.0, 20, &[7]);
+        steady(&mut l, Left, t + 600.0, 400.0, 10, &[]);
+        let r = l.rhythm(Left);
+        assert_eq!(
+            r.summary(),
+            "No clear sign (longer gaps after click 7 and 19)"
+        );
+        // So many that a double gap could be one of them
+        let mut l = log();
+        let mut t = 0.0;
+        for (n, pause) in [(5, 1.0), (2, 0.6), (9, 1.5), (3, 1.6)] {
+            t = steady(&mut l, Left, t, 400.0, n, &[]) + 400.0 * pause;
+        }
+        steady(&mut l, Left, t, 400.0, 4, &[]);
+        let r = l.rhythm(Left);
+        assert!(r.missing_after.is_empty(), "{r:?}");
+        assert_eq!(r.waits_after, [5, 7, 16, 19]);
+        assert!(r
+            .explanation()
+            .contains("4 longer gaps of different lengths"));
+        // Held on purpose for two beats
+        let mut l = log();
+        let t = steady(&mut l, Left, 0.0, 400.0, 8, &[]);
+        click(&mut l, Left, t, 1.0, &[480.0]);
+        steady(&mut l, Left, t + 800.0, 400.0, 12, &[]);
+        let r = l.rhythm(Left);
+        assert_eq!(r.verdict, RhythmVerdict::NoneMissing);
+        assert_eq!(r.waits_after, [9]);
+    }
+
+    #[test]
+    fn test_clicking_slower_for_a_while_is_not_a_lost_click() {
+        // `slow` beats of 700 ms at the start, the end or for good, the others
+        // half as long
+        let run = |parts: &[(usize, f64)]| {
+            let mut l = log();
+            let mut t = 0.0;
+            for &(n, period) in parts {
+                t = steady(&mut l, Left, t, period, n, &[]);
+            }
+            click(&mut l, Left, t, 1.0, &[85.0]);
+            l.rhythm(Left)
+        };
+        for slow in 1..=4 {
+            let start = run(&[(slow, 700.0), (19 - slow, 350.0)]);
+            let end = run(&[(19 - slow, 350.0), (slow, 700.0)]);
+            for r in [&start, &end] {
+                assert_eq!(r.verdict, RhythmVerdict::NoneMissing, "{slow}: {r:?}");
+                assert_eq!(r.waits_after.len(), slow, "{r:?}");
+            }
+            assert_eq!(start.waits_after[0], 1);
+            assert_eq!(end.waits_after.last(), Some(&19));
+        }
+        // Slower from there on, and slower for a few clicks in the middle
+        for parts in [
+            &[(12, 350.0), (12, 700.0)][..],
+            &[(12, 700.0), (12, 350.0)],
+            &[(12, 350.0), (3, 700.0), (12, 350.0)],
+        ] {
+            let r = run(parts);
+            assert_eq!(r.verdict, RhythmVerdict::NoneMissing, "{r:?}");
+            assert!(!r.waits_after.is_empty());
+        }
+    }
+
+    #[test]
+    fn test_no_gap_is_passed_over_in_silence() {
+        // Lost where a hand is as likely: two in a row, the second click, the
+        // last but one
+        for (lost, after) in [(&[8, 9][..], 8), (&[1], 1), (&[19], 19)] {
+            let mut l = log();
+            steady(&mut l, Left, 0.0, 400.0, 20 + lost.len(), lost);
+            let r = l.rhythm(Left);
+            assert!(r.missing_after.is_empty(), "{r:?}");
+            assert_eq!(r.waits_after, [after], "{r:?}");
+            assert!(r.summary().starts_with("No clear sign"));
+        }
+        // Two such gaps in one run are too many for that
+        let mut l = log();
+        steady(&mut l, Left, 0.0, 400.0, 34, &[8, 9, 24, 25]);
+        let r = l.rhythm(Left);
+        assert_eq!(r.missing_after, [8, 22]);
+        assert!(r.is_open() && r.missing_clicks == 4);
+        // Right in the middle
+        let mut l = log();
+        steady(&mut l, Left, 0.0, 400.0, 21, &[10]);
+        assert_eq!(l.rhythm(Left).missing_after, [10]);
+    }
+
+    #[test]
+    fn test_a_button_that_loses_many_clicks_is_not_let_off() {
+        // 4 of 14: only five ordinary beats are left
+        let mut l = log();
+        steady(&mut l, Right, 0.0, 400.0, 14, &[2, 5, 8, 11]);
+        let r = l.rhythm(Right);
+        assert_eq!(r.verdict, RhythmVerdict::MaybeMissing, "{r:?}");
+        assert_eq!((r.missing_clicks, r.beats), (4, 5));
+        // Lost at even distances: groups, or a button. Which one is asked
+        let mut l = log();
+        steady(&mut l, Left, 0.0, 400.0, 23, &[5, 11, 17]);
+        let r = l.rhythm(Left);
+        assert_eq!(r.missing_after, [5, 10, 15]);
+        assert_eq!(r.group_size, Some(5));
+        assert!(r
+            .explanation()
+            .contains("skipped a beat, or paused after every 5 clicks or so"));
+    }
+
+    #[test]
+    fn test_late_releases_do_not_change_the_beat() {
+        // Presses right on a beat of 500 ms, `late` ones released 250 ms later
+        let run = |lost: &[usize], late: &dyn Fn(usize) -> bool| {
+            let mut l = log();
+            for i in (0..62).filter(|i| !lost.contains(i)) {
+                let hold = if late(i) { 335.0 } else { 85.0 };
+                click(&mut l, Left, 500.0 * i as f64, 1.0, &[hold]);
+            }
+            l.rhythm(Left)
+        };
+        for nth in [3, 4, 5] {
+            let r = run(&[], &|i| i % nth == 0);
+            assert_eq!(r.verdict, RhythmVerdict::NoneMissing, "{r:?}");
+            assert_eq!((r.uneven_percent, r.beats), (Some(0.0), 61));
+        }
+        // Lost clicks stand out, whichever clicks stick beside them
+        for late in [
+            &|i: usize| i == 13 || i == 30,
+            &|i| i == 15 || i == 32,
+            &|i| i % 3 == 0,
+        ] as [&dyn Fn(usize) -> bool; 3]
+        {
+            assert_eq!(run(&[14, 31], late).missing_after, [14, 30]);
+        }
+    }
+
+    #[test]
+    fn test_clicks_with_one_time_stamp_have_no_beat() {
+        // Everything at once, and every third click with the one before it
+        let mut l = log();
+        click(&mut l, Left, 0.0, 0.0, &[0.0; 12]);
+        assert!(!l.rhythm(Left).is_decided());
+        let mut l = log();
+        let mut t = 0.0;
+        for i in 0..20 {
+            t += if i % 3 == 1 { 0.0 } else { 400.0 };
+            click(&mut l, Left, t, 1.0, &[0.0]);
+        }
+        assert!(!l.rhythm(Left).is_decided());
+    }
+
+    #[test]
+    fn test_long_runs_allow_a_hand_more_gaps() {
+        assert!(!too_many_gaps(1, 7));
+        assert!(too_many_gaps(2, 17) && too_many_gaps(2, 58));
+        assert!(!too_many_gaps(2, 98) && too_many_gaps(3, 98));
+    }
+
+    #[test]
+    fn test_clicking_in_no_beat_cannot_be_judged() {
+        // Four clicks, a pause, four clicks, ...
+        let mut l = log();
+        let mut t = 0.0;
+        for i in 0..5 {
+            t = steady(&mut l, Left, t, 300.0, 4, &[]) + 500.0 + 170.0 * (i % 3) as f64;
+        }
+        let r = l.rhythm(Left);
+        assert_eq!(
+            (r.verdict, r.group_size),
+            (RhythmVerdict::InGroups, Some(4))
+        );
+        assert!(r.missing_after.is_empty());
+        assert_eq!(r.waits_after, [4, 8, 12, 16]);
+        assert!(r.explanation().contains("in groups of about 4"));
+        // Double clicks on purpose
+        let mut l = log();
+        for i in 0..12 {
+            click(&mut l, Left, 700.0 * i as f64, 170.0, &[80.0, 80.0]);
+        }
+        let r = l.rhythm(Left);
+        assert_eq!(
+            (r.verdict, r.group_size),
+            (RhythmVerdict::InGroups, Some(2))
+        );
+        // Anything from 200 to 800 ms between two clicks
+        let mut l = log();
+        let mut t = 0.0;
+        for i in 0..30 {
+            click(&mut l, Left, t, 1.0, &[85.0]);
+            t += 200.0 + (i * 37 % 61) as f64 * 10.0;
+        }
+        let r = l.rhythm(Left);
+        assert_eq!(r.verdict, RhythmVerdict::Uneven);
+        assert!(r
+            .explanation()
+            .contains("% off the beat on average, 16% at most"));
+        // Too few to know the beat
+        let mut l = log();
+        steady(&mut l, Left, 0.0, 400.0, 6, &[]);
+        assert_eq!(l.rhythm(Left).verdict, RhythmVerdict::TooFewClicks);
+        assert!(l.rhythm(Left).explanation().contains("at least 10 times"));
+    }
+
+    #[test]
+    fn test_the_beat_follows_the_hand() {
+        // From 600 to 200 ms: the first beats are three of the last
+        let mut l = log();
+        let mut t = 0.0;
+        for i in 0..40 {
+            if i != 28 {
+                click(&mut l, Left, t, 1.0, &[70.0]);
+            }
+            t += 600.0 * (1.0f64 / 3.0).powf(i as f64 / 39.0);
+        }
+        let r = l.rhythm(Left);
+        assert_eq!(r.missing_after, [28], "{r:?}");
+        // Very quick clicking keeps a beat too
+        let mut l = log();
+        steady(&mut l, Left, 0.0, 110.0, 40, &[12, 30]);
+        assert_eq!(l.rhythm(Left).missing_after, [12, 29]);
+    }
+
+    #[test]
+    fn test_nothing_is_missing_where_the_log_was_not_told() {
+        let runs = |between: &dyn Fn(&mut ClickLog, f64)| {
+            let mut l = log();
+            let t = steady(&mut l, Left, 0.0, 400.0, 8, &[]);
+            between(&mut l, t);
+            steady(&mut l, Left, t + 400.0, 400.0, 12, &[]);
+            l
+        };
+        // Without anything in between it is a gap
+        assert_eq!(runs(&|_, _| {}).rhythm(Left).missing_after, [8]);
+        // The program lost reports, the click went beside the test area, or it
+        // was another button's
+        let lost = runs(&|l, _| l.input_gap());
+        let beside = runs(&|l, _| l.ignored_press());
+        let other = runs(&|l, t| {
+            click(l, Right, t, 1.0, &[85.0]);
+        });
+        for l in [&lost, &beside, &other] {
+            let r = l.rhythm(Left);
+            assert_eq!((r.verdict, r.beats), (RhythmVerdict::NoneMissing, 18));
+        }
+        // The exported times say where nothing was measured
+        let known = |l: &ClickLog| l.intervals_ms(Left)[7].is_some();
+        assert!(!known(&lost) && !known(&beside) && known(&other));
+        assert_eq!(lost.intervals_ms(Left).len(), 19);
+        assert!(lost.intervals_ms(Middle).is_empty());
+    }
+
+    #[test]
+    fn test_clicks_held_back_by_the_link_are_not_lost() {
+        // The link stops at click 8 and delivers it with click 9, or with
+        // click 9 half a beat later, or right before click 9
+        for (late, with_next) in [(400.0, true), (600.0, true), (380.0, false)] {
+            let mut l = log();
+            let t = steady(&mut l, Left, 0.0, 400.0, 8, &[]);
+            let end = t + late;
+            for i in 0..=usize::from(with_next) {
+                click(&mut l, Left, end + 2.0 * i as f64, 1.0, &[1.0]);
+            }
+            let next = t + if with_next { 800.0 } else { 400.0 };
+            steady(&mut l, Left, next, 400.0, 11, &[]);
+            let r = l.rhythm(Left);
+            assert!(r.missing_after.is_empty(), "{late}: {r:?}");
+        }
+        // It stops for four beats, and only one of the clicks made meanwhile
+        // comes in at the end, with the next one right behind it
+        let mut l = log();
+        let t = steady(&mut l, Left, 0.0, 400.0, 8, &[]);
+        click(&mut l, Left, t + 1150.0, 1.0, &[85.0]);
+        steady(&mut l, Left, t + 1300.0, 400.0, 11, &[]);
+        let r = l.rhythm(Left);
+        assert_eq!(r.summary(), "No clear sign (longer gap after click 8)");
+        // The link stops while click 9 is down, and delivers its end with the
+        // two clicks after it
+        let mut l = log();
+        let t = steady(&mut l, Left, 0.0, 400.0, 8, &[]);
+        click(&mut l, Left, t, 1.0, &[1000.0]);
+        click(&mut l, Left, t + 1001.0, 2.0, &[1.0, 1.0]);
+        steady(&mut l, Left, t + 1200.0, 400.0, 11, &[]);
+        let r = l.rhythm(Left);
+        assert_eq!(r.summary(), "None seen (every beat has its click)");
+        // A click that bounces after a gap may be a late one or a worn switch
+        // that has just lost one: said, but not counted
+        let mut l = log();
+        let t = steady(&mut l, Left, 0.0, 400.0, 8, &[]);
+        click(&mut l, Left, t + 400.0, 11.0, &[3.0, 85.0]);
+        steady(&mut l, Left, t + 800.0, 400.0, 11, &[]);
+        assert_eq!(l.counts(Left).bounces, 1);
+        let r = l.rhythm(Left);
+        assert_eq!((r.missing_clicks, r.waits_after), (0, vec![8]));
+        // A short click that follows a lost one is not late: the next one is a
+        // whole beat behind it
+        let mut l = log();
+        let t = steady(&mut l, Left, 0.0, 400.0, 8, &[]);
+        click(&mut l, Left, t + 400.0, 1.0, &[30.0]);
+        steady(&mut l, Left, t + 800.0, 400.0, 11, &[]);
+        assert_eq!(l.rhythm(Left).missing_after, [8]);
+        // The same with the link's delivery inside click 9: one did not come
+        let mut l = log();
+        let t = steady(&mut l, Left, 0.0, 400.0, 8, &[]);
+        click(&mut l, Left, t, 1.0, &[1000.0]);
+        click(&mut l, Left, t + 1001.0, 2.0, &[1.0, 1.0]);
+        steady(&mut l, Left, t + 1600.0, 400.0, 11, &[]);
+        let r = l.rhythm(Left);
+        assert_eq!(r.summary(), "No clear sign (longer gap after click 9)");
+        // A bounce is no click of its own: the count goes on as shown
+        let mut l = log();
+        let t = steady(&mut l, Left, 0.0, 400.0, 5, &[]);
+        click(&mut l, Left, t, 93.0, &[85.0, 4.0]);
+        steady(&mut l, Left, t + 400.0, 400.0, 16, &[6]);
+        assert_eq!(l.counts(Left).bounces, 1);
+        assert_eq!(l.rhythm(Left).missing_after, [12]);
+        assert_eq!(l.intervals_ms(Left).len(), 20);
+    }
+
+    #[test]
+    fn test_frame_times_still_show_the_beat() {
+        let mut l = ClickLog::new(&Config {
+            timing_reliable: false,
+            ..Config::default()
+        });
+        let frame = |ms: f64| (ms / 16.7).ceil() * 0.0167;
+        for i in (0..30).filter(|i| ![9, 21].contains(i)) {
+            let t = 250.0 * (i as f64 + off_beat(i));
+            l.press(frame(t), Left);
+            l.release(frame(t + 60.0), Left);
+        }
+        // Not told from a bounce, but no click of the beat either
+        l.press(frame(250.0 * 30.0), Left);
+        l.release(frame(250.0 * 30.0), Left);
+        l.press(frame(250.0 * 30.0 + 17.0), Left);
+        assert_eq!(l.rhythm(Left).missing_after, [9, 20]);
+    }
+
+    #[test]
+    fn test_what_a_clean_result_is_worth() {
+        let sure = |n: usize| {
+            let mut l = log();
+            steady(&mut l, Left, 0.0, 400.0, n, &[]);
+            l.rhythm(Left).explanation()
+        };
+        let text = sure(20);
+        assert!(
+            text.contains("1 click in 20") && text.contains("in 62% of runs"),
+            "{text}"
+        );
+        assert!(text.contains("after 60 clicks that is 95%"), "{text}");
+        let text = sure(60);
+        assert!(
+            text.contains("in 95% of runs") && text.contains("takes more clicks"),
+            "{text}"
+        );
+        assert_eq!(click_numbers(&[3]), "3");
+        assert_eq!(
+            click_numbers(&[1, 2, 3, 4, 5, 6, 7, 8]),
+            "1, 2, 3, 4, 5, 6 and 2 more"
+        );
     }
 }

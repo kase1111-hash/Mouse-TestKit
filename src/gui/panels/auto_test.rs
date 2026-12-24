@@ -594,7 +594,7 @@ impl AutoTestPanel {
             ui.painter().text(
                 rect.center(),
                 egui::Align2::CENTER_CENTER,
-                "Point here and click",
+                "Point here and click in a steady beat",
                 egui::FontId::proportional(22.0),
                 egui::Color32::WHITE,
             );
@@ -824,6 +824,10 @@ impl AutoTestPanel {
                                 (
                                     "Clicks: micro presses",
                                     or_not_tested(report.micro_presses().map(|v| v.to_string())),
+                                ),
+                                (
+                                    "Clicks: possibly lost",
+                                    or_not_tested(report.missing_clicks()),
                                 ),
                                 ("Clicks: long holds", m.sticky_releases.to_string()),
                                 ("Clicks: stuck buttons", m.stuck_buttons.to_string()),

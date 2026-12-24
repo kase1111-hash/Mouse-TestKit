@@ -1,5 +1,6 @@
 //! Click Stickiness Test
-//! Tests for stuck, late-releasing or bouncing buttons.
+//! Tests for stuck, late-releasing or bouncing buttons and looks for lost
+//! clicks.
 //!
 //! Hold times come from the device's own timestamps. The rules are the Auto
 //! Diagnostics ones (`analysis::clicks`), so the CLI, the GUI and the
@@ -7,12 +8,18 @@
 //! for roughly 80-150 ms, so only holds well beyond that and beyond the
 //! button's other clicks count, and a single long hold is treated as the
 //! hand, not the switch.
+//!
+//! This is also the terminal's place to click a button very often: gaps in a
+//! steady beat are named as possible lost clicks, as on the GUI's Click
+//! Response page (the terminal's own click response test waits for a cue
+//! before each click, so there is no beat in it).
 
 use super::standard::{self, TestOutcome};
 use crate::terminal;
 use crossterm::event::{self, Event, KeyCode, KeyEvent};
 use mouse_testkit::analysis::clicks::{
-    by_button, typical_ms, ClickLog, HoldKind, LOST_CLICKS, NOT_READABLE,
+    by_button, too_many_gaps, typical_ms, ClickLog, HoldKind, RhythmVerdict, CLICKS_TO_FIND_LOSSES,
+    NOT_READABLE,
 };
 use mouse_testkit::analysis::diagnostics::Config;
 use std::time::{Duration, Instant};
@@ -32,6 +39,12 @@ pub fn run() -> TestOutcome {
         cfg.sticky_threshold_ms
     );
     println!("is a slow release.");
+    println!("Keep a steady beat, one or two clicks a second, like a slow clock: a missing");
+    println!(
+        "beat shows a lost click. If you suspect one, click {} times without a pause and",
+        CLICKS_TO_FIND_LOSSES
+    );
+    println!("count along: if the test counts fewer twice in a row, clicks are being lost.");
     println!("Press 'q' to quit.\n");
 
     let mut device = match input::select_mouse() {
@@ -220,19 +233,50 @@ fn report(log: &ClickLog, now: f64, cfg: &Config) -> (TestOutcome, Vec<String>) 
         outcome.get_or_insert(means);
     }
     let (judged, few) = enough_clicks(log, cfg.clicks_min_left);
-    let outcome = outcome.unwrap_or(if judged.is_empty() {
+    let (too_many, beat_lines) = lost_clicks(log, cfg.clicks_min_left);
+    // Whatever the beat says, the releases were judged
+    let releases_fine = outcome.is_none() && !judged.is_empty();
+    let outcome = outcome.unwrap_or(if judged.is_empty() || too_many {
         TestOutcome::Inconclusive
     } else {
         TestOutcome::NoIssues
     });
-    if outcome == TestOutcome::NoIssues {
+    if releases_fine {
         lines.push(format!("✓ No sticking or late releases: {}", judged));
     }
     if matches!(outcome, TestOutcome::NoIssues | TestOutcome::Inconclusive) {
         lines.extend(few);
-        lines.push(format!("  {}", LOST_CLICKS));
     }
+    lines.extend(beat_lines);
     (outcome, lines)
+}
+
+/// What the beat says about lost clicks: whether there are too many gaps for a
+/// note, which leaves the test open (a hand skips a beat too), and a line for
+/// each button clicked at least `min` times.
+fn lost_clicks(log: &ClickLog, min: usize) -> (bool, Vec<String>) {
+    let (mut gaps, mut beats) = (0, 0);
+    let mut lines = Vec::new();
+    for (button, clicks) in log.clicks_by_button() {
+        let rhythm = log.rhythm(button);
+        gaps += rhythm.missing_after.len();
+        beats += rhythm.beats;
+        if clicks < min && rhythm.verdict != RhythmVerdict::MaybeMissing {
+            continue;
+        }
+        let mark = match rhythm.verdict {
+            RhythmVerdict::NoneMissing if rhythm.waits_after.is_empty() => " ",
+            _ => "?",
+        };
+        lines.push(format!(
+            "{} Lost clicks, {}: {}. {}",
+            mark,
+            button.name(),
+            rhythm.summary(),
+            rhythm.explanation()
+        ));
+    }
+    (too_many_gaps(gaps, beats), lines)
 }
 
 /// The buttons clicked at least `min` times ("left 20, right 18"), which a
@@ -370,6 +414,40 @@ mod tests {
         let (outcome, text) = judge(&log, end);
         assert_eq!(outcome, TestOutcome::Inconclusive, "{}", text);
         assert!(!text.contains('✓'), "{}", text);
+    }
+
+    #[test]
+    fn test_gaps_in_the_beat_are_possible_lost_clicks() {
+        // A click every 600 ms; those in `lost` never arrive
+        let run = |n: usize, lost: &[usize]| {
+            let mut log = ClickLog::new(&Config::default());
+            for i in (0..n).filter(|i| !lost.contains(i)) {
+                clicks(&mut log, MouseButton::Left, 0.6 * i as f64, &[90.0]);
+            }
+            judge(&log, 0.6 * n as f64)
+        };
+        let (outcome, text) = run(60, &[]);
+        assert_eq!(outcome, TestOutcome::NoIssues, "{}", text);
+        assert!(text.contains("Lost clicks, left: None seen"), "{}", text);
+        assert!(text.contains("in 95% of runs"), "{}", text);
+        // One is a note
+        let (outcome, text) = run(60, &[14]);
+        assert_eq!(outcome, TestOutcome::NoIssues, "{}", text);
+        assert!(text.contains("? Lost clicks, left: 1 click may be missing, after click 14"));
+        // Two may still be the hand; the releases are fine all the same
+        let (outcome, text) = run(60, &[14, 32]);
+        assert_eq!(outcome, TestOutcome::Inconclusive, "{}", text);
+        assert!(text.contains("2 clicks may be missing, after click 14 and 31"));
+        assert!(text.contains("count along"), "{}", text);
+        assert!(text.contains("✓ No sticking or late releases: left 58"));
+        // As few in twice as many are no more than a hand's
+        let (outcome, text) = run(120, &[14, 32]);
+        assert_eq!(outcome, TestOutcome::NoIssues, "{}", text);
+        assert!(text.contains("? Lost clicks, left: 2 clicks may be missing"));
+        // A gap taken for the hand's is no clean result
+        let (outcome, text) = run(60, &[14, 15]);
+        assert_eq!(outcome, TestOutcome::NoIssues, "{}", text);
+        assert!(text.contains("? Lost clicks, left: No clear sign (longer gap after click 14)"));
     }
 
     #[test]
