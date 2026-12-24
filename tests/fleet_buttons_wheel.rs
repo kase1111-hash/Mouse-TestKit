@@ -5,6 +5,7 @@
 mod sim;
 
 use mouse_testkit::analysis::diagnostics::{Config, Finding, Phase, Report, Severity, Verdict};
+use mouse_testkit::analysis::scroll::{FreeSpin, WheelCheck, WheelVerdict};
 use mouse_testkit::types::{MouseButton, MouseEvent};
 use sim::*;
 use MouseButton::{Left, Middle, Right, Side};
@@ -103,27 +104,36 @@ fn clicks(
     over_the_link(mouse, out, rng)
 }
 
-/// Events leave in the mouse's report slots, one change to a report, and a
-/// receiver now and then needs a second try.
+/// Events leave in the mouse's report slots, one change to a report (or all
+/// the notches since the last one), and a wireless link now and then needs a
+/// second try.
 fn over_the_link(mouse: &Mouse, events: Events, rng: &mut Rng) -> Events {
     let period = 1.0 / mouse.link.rate_hz();
     let phase = rng.range(0.0, period);
     let miss = match mouse.link {
-        Link::Receiver { miss, .. } => miss,
+        Link::Receiver { miss, .. } | Link::LowEnergyReceiver { miss, .. } => miss,
         _ => 0.0,
     };
     let mut last_slot = f64::MIN;
-    events
-        .into_iter()
-        .map(|(t, event)| {
-            let mut slot = ((t - phase) / period).ceil().max(last_slot + 1.0);
-            if rng.chance(miss) {
-                slot += 1.0;
+    let mut out = Events::new();
+    for (t, event) in events {
+        let mut slot = ((t - phase) / period).ceil();
+        if let (Some((_, MouseEvent::Scroll { delta })), MouseEvent::Scroll { delta: more }) =
+            (out.last_mut(), &event)
+        {
+            if slot <= last_slot && delta.signum() == more.signum() {
+                *delta += more;
+                continue;
             }
-            last_slot = slot;
-            (phase + slot * period, event)
-        })
-        .collect()
+        }
+        slot = slot.max(last_slot + 1.0);
+        if rng.chance(miss) {
+            slot += 1.0;
+        }
+        last_slot = slot;
+        out.push((phase + slot * period, event));
+    }
+    out
 }
 
 // ── The person at the wheel ────────────────────────────────────────────
@@ -217,6 +227,59 @@ fn scroll(
         t += 0.5;
     }
     over_the_link(mouse, out, rng)
+}
+
+/// Flicks of a wheel with its clicks switched off, first down, then up. Each
+/// one goes on for `secs` by itself, braked by rubbing and by the air, unless
+/// a finger throws it the other way after `caught` s. Returns the notches and
+/// how long the wheel turned without a push.
+fn flicks(mouse: &Mouse, secs: f64, caught: f64, t0: f64, rng: &mut Rng) -> (Events, f64) {
+    let mut out = Events::new();
+    let mut t = t0 + 0.7;
+    let mut longest = 0.0_f64;
+    for flick in 0..6 {
+        let dir = if flick % 2 == 0 { -1 } else { 1 };
+        // Notches a second when it is let go, after `push` s of the finger
+        let (rate, push) = (rng.range(70.0, 300.0), rng.range(0.03, 0.08));
+        let air = rng.range(0.1, 1.0);
+        let rubbing = rate * air / ((secs * air).exp() - 1.0);
+        let (start, step) = (t, 0.0002);
+        let (mut speed, mut turned, mut last) = (0.0, rng.unit(), t);
+        while t < start + caught.min(secs + push) {
+            speed += step
+                * if t < start + push {
+                    rate / push
+                } else {
+                    -rubbing - air * speed
+                };
+            let before = f64::floor(turned);
+            turned += speed.max(0.0) * step;
+            if f64::floor(turned) > before {
+                out.push((t, MouseEvent::Scroll { delta: dir }));
+                last = t;
+            }
+            t += step;
+        }
+        longest = longest.max(last - start);
+        t += if caught < secs {
+            rng.range(0.005, 0.04)
+        } else {
+            0.4
+        };
+    }
+    (over_the_link(mouse, out, rng), longest)
+}
+
+/// The wheel check of the Scroll Wheel page over `events`.
+fn page(events: &Events) -> WheelCheck {
+    let mut wheel = WheelCheck::new();
+    for (t, event) in events {
+        if let MouseEvent::Scroll { delta } = event {
+            wheel.feed(*t, *delta);
+        }
+    }
+    wheel.finish();
+    wheel
 }
 
 // ── Runs ───────────────────────────────────────────────────────────────
@@ -357,6 +420,54 @@ fn healthy_wheels_give_no_warning() {
                 let what = format!("{}, {}, seed {}", mouse.name, who.name, seed);
                 assert_eq!(problems(&r, Phase::Scroll), [""; 0], "{what}");
                 assert!(!r.untested.contains(&Phase::Scroll), "{what}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_wheel_that_spins_freely_is_timed_and_gets_no_warning() {
+    let mut seed = 0;
+    for mouse in fleet() {
+        for (secs, caught) in [(1.6, 9.0), (3.0, 9.0), (6.0, 9.0), (6.0, 1.5)] {
+            seed += 1;
+            let mut rng = rng_for(&mouse, seed);
+            let what = format!("{}, {secs} s, caught after {caught} s", mouse.name);
+            let (events, longest) = flicks(&mouse, secs, caught, 0.0, &mut rng);
+            let wheel = page(&events);
+            assert_eq!(wheel.verdict(), WheelVerdict::NoFaultFound, "{what}");
+            assert_eq!((wheel.skips, wheel.lone), (0, 0), "{what}");
+            let FreeSpin::TurnsFreely(spin) = wheel.free_spin() else {
+                panic!("{what}: {:?}", wheel.free_spin());
+            };
+            let share = spin.secs / longest;
+            assert!((0.8..1.06).contains(&share), "{what}: {spin:?} {longest}");
+
+            // The same in the check-up
+            let mut rng = rng_for(&mouse, seed);
+            let r = run_with(config(&mouse), |phase, t0, _| match phase {
+                Phase::Scroll => flicks(&mouse, secs, caught, t0, &mut rng).0,
+                _ => Events::new(),
+            });
+            assert_eq!(problems(&r, Phase::Scroll), [""; 0], "{what}");
+            assert!(!r.untested.contains(&Phase::Scroll), "{what}");
+            assert!(r.not_covered_line().contains("free spinning of the wheel"));
+        }
+    }
+}
+
+#[test]
+fn a_wheel_turned_by_hand_is_not_called_free() {
+    for mouse in fleet() {
+        for who in TURNERS {
+            // The one flicked for a third of a second and stopped, too
+            for seed in 1..=10 {
+                let mut rng = rng_for(&mouse, seed);
+                let wheel = page(&scroll(&mouse, who, Encoder::Good, 60, 0.0, &mut rng));
+                let spin = wheel.free_spin();
+                let what = format!("{}, {}, seed {seed}: {spin:?}", mouse.name, who.name);
+                assert!(!matches!(spin, FreeSpin::TurnsFreely(_)), "{what}");
+                assert!(spin.longest().is_none_or(|s| s.secs < 1.0), "{what}");
             }
         }
     }

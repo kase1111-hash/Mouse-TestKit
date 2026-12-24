@@ -693,6 +693,16 @@ mod tests {
         assert!(!p.ever_batched);
         assert!((p.avg_hz - 133.3).abs() < 1.0, "{}", p.avg_hz);
         assert_eq!(p.nominal_hz(), None);
+        // ... also through a receiver, which passes each report on with the
+        // next USB frame, after 7 or 8 ms
+        let mut p = PollingPanel::new();
+        p.start();
+        let events: Vec<_> = (0..300u64)
+            .map(|i| mv(t0 + Duration::from_millis((7 * i + i / 2) + i % 2), 8, 2))
+            .collect();
+        drive(&mut p, &events);
+        assert!((p.avg_hz - 133.3).abs() < 1.0, "{}", p.avg_hz);
+        assert_eq!(p.nominal_hz(), None);
     }
 
     #[test]

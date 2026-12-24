@@ -576,6 +576,14 @@ pub struct ScrollExport {
     /// `consistency_percent` were not measured.
     pub skips_measured: bool,
     pub skip_window_ms: f64,
+    /// The longest time the wheel kept turning after a flick, without a new
+    /// push, and the notches it made. None without a hard flick, or without
+    /// raw input. Short is no fault: a wheel with its clicks switched on
+    /// stops at once.
+    pub longest_spin_secs: Option<f64>,
+    pub longest_spin_notches: Option<usize>,
+    /// What that says about the wheel spinning freely, in a few words.
+    pub free_spin: String,
     /// What the panel concluded about the wheel.
     pub verdict: String,
 }
@@ -1104,6 +1112,11 @@ impl TestResultsExport {
             } else {
                 csv.push_str("Scroll,Skips,not measured (no raw input)\n");
             }
+            if let (Some(secs), Some(notches)) = (s.longest_spin_secs, s.longest_spin_notches) {
+                csv.push_str(&format!("Scroll,Longest Spin (s),{:.2}\n", secs));
+                csv.push_str(&format!("Scroll,Longest Spin (notches),{}\n", notches));
+            }
+            csv.push_str(&format!("Scroll,Free Spin,{}\n", csv_escape(&s.free_spin)));
             csv.push_str(&format!("Scroll,Verdict,{}\n", csv_escape(&s.verdict)));
         }
 
@@ -1604,6 +1617,9 @@ mod tests {
             came_back_at_stops: 1,
             skips_measured: true,
             skip_window_ms: 60.0,
+            longest_spin_secs: Some(2.876),
+            longest_spin_notches: Some(142),
+            free_spin: "The wheel turned freely for 2.9 s".to_string(),
             verdict: "Wheel is skipping".to_string(),
         });
         let csv = export.to_csv();
@@ -1611,6 +1627,9 @@ mod tests {
         assert!(csv.contains("Scroll,Lone Wrong-Way Notches,2\n"));
         assert!(csv.contains("Scroll,Came Back as the Wheel Stopped,1\n"));
         assert!(csv.contains("Scroll,Reports Not Skipped (%),85\n"));
+        assert!(csv.contains("Scroll,Longest Spin (s),2.88\n"));
+        assert!(csv.contains("Scroll,Longest Spin (notches),142\n"));
+        assert!(csv.contains("Scroll,Free Spin,The wheel turned freely for 2.9 s\n"));
         assert!(csv.contains("Scroll,Verdict,Wheel is skipping\n"));
         assert!(!csv.contains("Consistency"));
         let json = export.to_json().unwrap();
@@ -1621,8 +1640,13 @@ mod tests {
             s.skips = 0;
             s.consistency_percent = 100;
             s.skips_measured = false;
+            s.longest_spin_secs = None;
+            s.longest_spin_notches = None;
+            s.free_spin = "Free spin not measured".to_string();
         }
         let csv = export.to_csv();
+        assert!(csv.contains("Scroll,Free Spin,Free spin not measured\n"));
+        assert!(!csv.contains("Longest Spin"), "{}", csv);
         assert!(
             csv.contains("Scroll,Skips,not measured (no raw input)\n"),
             "{}",

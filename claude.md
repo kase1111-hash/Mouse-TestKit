@@ -64,7 +64,7 @@ src/
 │   ├── liftoff.rs            # Lift-off jump detection
 │   ├── polling.rs            # Polling rate statistics and median-based Hz estimate
 │   ├── rest.rs               # Judges a mouse at rest: noise, drift, phantom input
-│   ├── scroll.rs             # Scroll wheel skip and dead-direction checks (WheelCheck)
+│   ├── scroll.rs             # Scroll wheel skip and dead-direction checks, free-spin timing (WheelCheck)
 │   ├── strokes.rs            # Splits motion into strokes separated by pauses
 │   └── stutter.rs            # Stutter detection algorithm
 ├── gui/
@@ -86,7 +86,7 @@ src/
 │   │   ├── double_click.rs   # Double-click detection
 │   │   ├── jitter.rs         # Sensor noise measurement
 │   │   ├── measured_mouse.rs # The mouse a run or a kept sample was taken with
-│   │   └── scroll.rs         # Scroll wheel skip/dead-direction test (GUI only)
+│   │   └── scroll.rs         # Scroll wheel skip/dead-direction/free-spin test (GUI only)
 │   └── export/
 │       └── mod.rs            # JSON/CSV export
 ├── tests/                    # Test implementations (CLI)
