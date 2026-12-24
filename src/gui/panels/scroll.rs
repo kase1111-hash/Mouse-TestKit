@@ -17,7 +17,7 @@ use std::time::Instant;
 use super::auto_test::WheelAccumulator;
 use crate::export::ScrollExport;
 use crate::input_bridge::{RawInputEvent, RawInputKind};
-use mouse_testkit::analysis::scroll::{WheelCheck, WheelVerdict};
+use mouse_testkit::analysis::scroll::{WheelCheck, WheelVerdict, LOST_NOTCHES};
 
 pub struct ScrollPanel {
     is_running: bool,
@@ -29,10 +29,6 @@ pub struct ScrollPanel {
     total_down: f32,
     /// Total scroll steps (wheel reports)
     step_count: usize,
-    /// Direction changes detected
-    direction_changes: usize,
-    /// Last scroll direction (true = up, false = down)
-    last_direction: Option<bool>,
     /// Scroll speed samples for averaging
     speed_samples: VecDeque<f64>,
     /// Last scroll time for speed calculation
@@ -76,8 +72,6 @@ impl ScrollPanel {
             total_up: 0.0,
             total_down: 0.0,
             step_count: 0,
-            direction_changes: 0,
-            last_direction: None,
             speed_samples: VecDeque::with_capacity(100),
             last_scroll_time: None,
             current_speed: 0.0,
@@ -101,9 +95,15 @@ impl ScrollPanel {
     /// together (before that, it just reads the new input).
     pub fn input_changed(&mut self) {
         if self.is_running && (self.step_count > 0 || self.saw_smooth_scroll) {
-            self.is_running = false;
+            self.stop();
             self.stopped_for_input = true;
         }
+    }
+
+    /// End the run: the last notches are judged with what followed them.
+    fn stop(&mut self) {
+        self.is_running = false;
+        self.wheel.finish();
     }
 
     pub fn ui(
@@ -121,7 +121,7 @@ impl ScrollPanel {
         if !has_bridge {
             ui.label(
                 egui::RichText::new(
-                    "Note: Raw input unavailable — counting the scroll lines your system reports. System scroll acceleration can make these differ from physical notches, and up and down are as your system reports them: natural scrolling (the macOS default) swaps them.",
+                    "Note: Raw input unavailable — counting the scroll lines your system reports. System scroll acceleration, and remote desktops that send every notch twice, can make these differ from physical notches, and up and down are as your system reports them: natural scrolling (the macOS default) swaps them.",
                 )
                 .color(egui::Color32::YELLOW)
                 .size(11.0),
@@ -133,7 +133,7 @@ impl ScrollPanel {
         ui.horizontal(|ui| {
             if self.is_running {
                 if ui.button("Stop").clicked() {
-                    self.is_running = false;
+                    self.stop();
                 }
             } else if ui.button("Start").clicked() {
                 self.is_running = true;
@@ -155,7 +155,7 @@ impl ScrollPanel {
             if self.step_count == 0 && !self.saw_smooth_scroll {
                 self.run_raw = has_bridge;
             } else {
-                self.is_running = false;
+                self.stop();
                 self.stopped_for_input = true;
             }
         }
@@ -296,6 +296,8 @@ impl ScrollPanel {
                         );
                     });
                 });
+                ui.add_space(5.0);
+                ui.label(egui::RichText::new(LOST_NOTCHES).weak());
             });
 
         ui.add_space(15.0);
@@ -306,47 +308,54 @@ impl ScrollPanel {
             .corner_radius(8.0)
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.vertical(|ui| {
-                        ui.label("Skips");
-                        let color = if self.wheel.skips == 0 {
-                            egui::Color32::WHITE
-                        } else {
-                            egui::Color32::YELLOW
-                        };
-                        let text = if self.run_raw {
-                            format!("{}", self.wheel.skips)
-                        } else {
-                            "not measured".to_string()
-                        };
-                        ui.label(egui::RichText::new(text).size(18.0).color(color));
-                    });
-                    ui.add_space(30.0);
+                    for (label, count) in [
+                        ("Skips", self.wheel.skips),
+                        ("Lone Wrong-Way", self.wheel.lone),
+                    ] {
+                        ui.vertical(|ui| {
+                            ui.label(label);
+                            let color = if count == 0 {
+                                egui::Color32::WHITE
+                            } else {
+                                egui::Color32::YELLOW
+                            };
+                            let text = if self.run_raw {
+                                format!("{}", count)
+                            } else {
+                                "not measured".to_string()
+                            };
+                            ui.label(egui::RichText::new(text).size(18.0).color(color));
+                        });
+                        ui.add_space(30.0);
+                    }
                     ui.vertical(|ui| {
                         ui.label("Direction Changes");
                         ui.label(
-                            egui::RichText::new(format!("{}", self.direction_changes)).size(18.0),
+                            egui::RichText::new(format!("{}", self.wheel.direction_changes))
+                                .size(18.0),
                         );
                     });
                     ui.add_space(30.0);
                     ui.vertical(|ui| {
                         ui.label("Avg Step Size");
                         let avg = if self.step_count > 0 {
-                            (self.total_up.abs() + self.total_down.abs()) / self.step_count as f32
+                            let total = self.total_up.abs() + self.total_down.abs();
+                            format!("{:.1}", total / self.step_count as f32)
                         } else {
-                            0.0
+                            "-".to_string()
                         };
-                        ui.label(egui::RichText::new(format!("{:.1}", avg)).size(18.0));
+                        ui.label(egui::RichText::new(avg).size(18.0));
                     });
                     ui.add_space(30.0);
                     ui.vertical(|ui| {
                         ui.label("Balance");
                         let total = self.total_up.abs() + self.total_down.abs();
                         let balance = if total > 0.0 {
-                            (self.total_up.abs() / total) * 100.0
+                            format!("{:.0}% up", self.total_up.abs() / total * 100.0)
                         } else {
-                            50.0
+                            "-".to_string()
                         };
-                        ui.label(egui::RichText::new(format!("{:.0}% up", balance)).size(18.0));
+                        ui.label(egui::RichText::new(balance).size(18.0));
                     });
                 });
             });
@@ -381,7 +390,7 @@ impl ScrollPanel {
         ui.add_space(20.0);
 
         // Instructions
-        let min_each = self.wheel.min_each();
+        let target = self.wheel.target_each();
         let skip_ms = mouse_testkit::analysis::diagnostics::Config::default().scroll_reversal_ms;
         egui::Frame::new()
             .fill(ui.visuals().faint_bg_color)
@@ -392,13 +401,13 @@ impl ScrollPanel {
                 ui.label("1. Click Start, then hover over the test area");
                 ui.label(format!(
                     "2. Scroll steadily down at least {} notches, then up at least {}",
-                    min_each, min_each
+                    target, target
                 ));
                 ui.label(format!(
-                    "3. A notch reported the opposite way within {:.0} ms of the previous one is a skip: a finger cannot turn the wheel back that fast (raw input only: the system's wheel events are timed by display frame)",
+                    "3. A notch reported the opposite way within {:.0} ms of the previous one, while the wheel turns on, is a skip: a finger cannot turn the wheel back that fast. A slower one that comes alone during a turn is counted as Lone Wrong-Way (both with raw input only: the system's wheel events are timed by display frame)",
                     skip_ms
                 ));
-                ui.label("4. Lost notches are not detected automatically: roll the wheel slowly by 10 clicks you can feel and check the counter rose by exactly 10");
+                ui.label("4. To find lost notches, press Reset and Start and roll the wheel slowly down by 10 clicks you can feel: Scroll Down should rise by 10 and Scroll Up stay the same (9 to 11 is fine on a high-resolution wheel). Then the same upwards");
                 ui.add_space(5.0);
                 ui.label(
                     egui::RichText::new(
@@ -481,14 +490,6 @@ impl ScrollPanel {
 
         self.step_count += 1;
 
-        // Check for direction change
-        if let Some(last_dir) = self.last_direction {
-            if last_dir != direction_up {
-                self.direction_changes += 1;
-            }
-        }
-        self.last_direction = Some(direction_up);
-
         // Skip and dead-direction checks, on seconds since the first report.
         // A frame's wheel events share one time stamp, so a frame-timed
         // notch is only counted: fed a second after the last, it is never a
@@ -528,14 +529,13 @@ impl ScrollPanel {
     /// Title, colour and explanation for the current wheel verdict.
     fn verdict_text(&self) -> (String, egui::Color32, String) {
         let w = &self.wheel;
-        let skip_ms = mouse_testkit::analysis::diagnostics::Config::default().scroll_reversal_ms;
         match w.verdict() {
             WheelVerdict::Skipping => (
                 "Wheel is skipping".to_string(),
                 egui::Color32::from_rgb(255, 90, 90),
                 format!(
-                    "{} notches were reported in the opposite direction within {:.0} ms of the previous notch, faster than a finger can turn the wheel back. The encoder is worn or dirty: the page will jump back while scrolling.",
-                    w.skips, skip_ms
+                    "{} That is faster than a finger can turn the wheel back: the encoder is worn or dirty, and the page will jump back while scrolling.",
+                    w.wrong_way_summary()
                 ),
             ),
             WheelVerdict::OneDirectionOnly { .. } if self.system_directions => (
@@ -565,8 +565,16 @@ impl ScrollPanel {
                 "Possible skip".to_string(),
                 egui::Color32::YELLOW,
                 format!(
-                    "{} notch(es) reversed direction within {:.0} ms of the previous notch. This can be the hand flicking the wheel back; keep scrolling steadily one way, and if it repeats the encoder is failing.",
-                    w.skips, skip_ms
+                    "{} A finger turning the wheel back for a moment can look the same. Scroll steadily one way, then the other; if it repeats, the encoder is worn or dirty.",
+                    w.wrong_way_summary()
+                ),
+            ),
+            WheelVerdict::ComesBackAtStops => (
+                "Notches that came back".to_string(),
+                egui::Color32::YELLOW,
+                format!(
+                    "{} times the wheel reported a notch back just as it stopped. A healthy wheel let go between two clicks springs back like that, but a worn encoder looks the same when the wheel is turned a click at a time. Turn the wheel in longer strokes to tell them apart.",
+                    w.came_back
                 ),
             ),
             WheelVerdict::KeepScrolling => (
@@ -574,7 +582,7 @@ impl ScrollPanel {
                 egui::Color32::LIGHT_GRAY,
                 format!(
                     "Scroll at least {} notches each way to check the wheel ({} down, {} up so far).",
-                    w.min_each(),
+                    w.target_each(),
                     w.down,
                     w.up
                 ),
@@ -590,12 +598,21 @@ impl ScrollPanel {
             WheelVerdict::NoFaultFound => (
                 "No skipping detected".to_string(),
                 egui::Color32::GREEN,
-                format!(
-                    "{} notches, both directions register and none were reversed.",
-                    w.total()
-                ),
+                self.no_fault_text(),
             ),
         }
+    }
+
+    /// What was checked, and what the notches do not tell.
+    fn no_fault_text(&self) -> String {
+        let w = &self.wheel;
+        let skip_ms = mouse_testkit::analysis::diagnostics::Config::default().scroll_reversal_ms;
+        format!(
+            "{} notches, both directions register. While the wheel was turning, none came back within {:.0} ms and none came alone the wrong way.{}",
+            w.total(),
+            skip_ms,
+            w.remarks()
+        )
     }
 
     #[cfg(test)]
@@ -609,8 +626,6 @@ impl ScrollPanel {
         self.total_up = 0.0;
         self.total_down = 0.0;
         self.step_count = 0;
-        self.direction_changes = 0;
-        self.last_direction = None;
         self.speed_samples.clear();
         self.last_scroll_time = None;
         self.current_speed = 0.0;
@@ -643,10 +658,12 @@ impl ScrollPanel {
             total_steps: self.step_count,
             scroll_up: self.total_up,
             scroll_down: self.total_down,
-            direction_changes: self.direction_changes,
+            direction_changes: self.wheel.direction_changes,
             avg_speed_sps: avg_speed,
             consistency_percent: consistency,
             skips: self.wheel.skips,
+            lone_reversals: self.wheel.lone,
+            came_back_at_stops: self.wheel.came_back,
             skips_measured: self.run_raw,
             skip_window_ms: mouse_testkit::analysis::diagnostics::Config::default()
                 .scroll_reversal_ms,
@@ -740,17 +757,69 @@ mod tests {
         let mut panel = ScrollPanel::new();
         panel.start_for_test();
         // Steady scrolling down, 25 ms per notch; every 5th report jumps up
-        let mut notches: Vec<(u64, i32)> = (1..=40)
+        let mut notches: Vec<(u64, i32)> = (1..=42)
             .map(|i| (i * 25, if i % 5 == 0 { 1 } else { -1 }))
             .collect();
         notches.extend((1..=12).map(|i| (2000 + i * 25, 1)));
         run(&mut panel, &notches);
+        assert_eq!(panel.step_count, 54);
         assert_eq!(panel.wheel.skips, 8);
         assert_eq!(panel.wheel.verdict(), WheelVerdict::Skipping);
         let export = panel.export().unwrap();
         assert_eq!(export.skips, 8);
         assert_eq!(export.consistency_percent, 85);
         assert_eq!(export.verdict, "Wheel is skipping");
+    }
+
+    #[test]
+    fn a_pass_says_what_was_checked() {
+        // Turned to and fro by hand, two notches at a time
+        let mut panel = ScrollPanel::new();
+        panel.start_for_test();
+        let notches: Vec<(u64, i32)> = (0..24)
+            .map(|i| (i * 150, if i / 2 % 2 == 0 { -1 } else { 1 }))
+            .collect();
+        run(&mut panel, &notches);
+        let (title, _, message) = panel.verdict_text();
+        assert_eq!(title, "No skipping detected");
+        assert!(!message.contains("none were reversed"), "{}", message);
+        assert!(
+            message.contains("The direction changed 11 times"),
+            "{}",
+            message
+        );
+
+        // A wrong notch at a slow pace asks for a re-test
+        let mut panel = ScrollPanel::new();
+        panel.start_for_test();
+        let mut notches: Vec<(u64, i32)> = (1..=16)
+            .map(|i| (i * 180, if i == 8 { 1 } else { -1 }))
+            .collect();
+        notches.extend((1..=12).map(|i| (4000 + i * 180, 1)));
+        run(&mut panel, &notches);
+        let export = panel.export().unwrap();
+        assert_eq!((export.skips, export.lone_reversals), (0, 1));
+        assert_eq!(export.verdict, "Possible skip");
+    }
+
+    #[test]
+    fn a_wheel_springing_back_as_it_stops_is_not_skipping() {
+        // A notch at a time; every time the wheel falls back one
+        let mut panel = ScrollPanel::new();
+        panel.start_for_test();
+        let notches: Vec<(u64, i32)> = (0..20)
+            .flat_map(|i| {
+                let dir = if i < 10 { -1 } else { 1 };
+                [(i * 400, dir), (i * 400 + 25, -dir)]
+            })
+            .collect();
+        run(&mut panel, &notches);
+        // The last one is judged when the run ends
+        assert_eq!(panel.wheel.came_back, 19);
+        panel.input_changed();
+        let export = panel.export().unwrap();
+        assert_eq!((export.skips, export.came_back_at_stops), (0, 20));
+        assert_eq!(export.verdict, "Notches that came back");
     }
 
     #[test]
@@ -963,7 +1032,7 @@ mod tests {
         assert_eq!(export.skip_window_ms, 60.0);
         assert_eq!(
             export.verdict,
-            "Inconclusive: fewer than 10 notches each way"
+            "Inconclusive: fewer than 5 notches each way"
         );
     }
 

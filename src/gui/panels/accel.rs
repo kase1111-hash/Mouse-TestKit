@@ -16,17 +16,19 @@ use egui_plot::{Line, Plot, PlotPoints, Points};
 use std::collections::VecDeque;
 use std::time::Instant;
 
+use super::input_changed_notice;
 use crate::export::{AccelerationExport, AngleSnapExport};
 use crate::input_bridge::{RawInputEvent, RawInputKind};
 use mouse_testkit::analysis::acceleration::{
-    analyze_strokes, stroke_sample, AccelAnalysis, AccelVerdict, NotAPass, StrokeSample,
-    MIN_STROKES_PER_GROUP, MIN_STROKE_COUNTS,
+    analyze_strokes, select_passes, stroke_sample, within_percent, AccelAnalysis, AccelVerdict,
+    StrokeSample, MIN_STROKES_PER_GROUP, MIN_STROKE_COUNTS,
 };
 use mouse_testkit::analysis::angle_snap::{
-    analyze_shapes, stroke_shape, AngleSnapAnalysis, StrokeShape, MIN_NEAR_AXIS_STROKES,
-    NEAR_AXIS_DEG,
+    analyze_shapes, stroke_shape, AngleSnapAnalysis, SnapVerdict, StrokeShape,
+    MIN_NEAR_AXIS_STROKES, TILT_ADVICE,
 };
 use mouse_testkit::analysis::strokes::{Stroke, StrokeSegmenter};
+use mouse_testkit::analysis::stutter::ClipCheck;
 
 /// A pause this long (seconds) ends a stroke.
 const STROKE_GAP_S: f64 = 0.25;
@@ -55,11 +57,14 @@ pub struct AccelPanel {
     /// Wall-clock origin for converting event timestamps to seconds.
     epoch: Instant,
     accel_segmenter: StrokeSegmenter,
+    /// Every movement of the run, in order; the analysis sorts out which
+    /// are passes.
     accel_strokes: Vec<StrokeSample>,
     /// End time (s) of the stroke behind the last entry of `accel_strokes`.
     accel_last_end: Option<f64>,
-    /// Strokes left out because they turned back on themselves.
-    accel_turned_back: usize,
+    /// Reports pinned at the largest value the mouse can send: fast passes
+    /// come up short then, whatever the sensor does.
+    accel_clip: ClipCheck,
     /// Reports were lost during a pass (see `RawInputEvent::lost_before`):
     /// the next stroke finished is the rest of it, not a pass of its own.
     accel_skip_stroke: bool,
@@ -67,11 +72,15 @@ pub struct AccelPanel {
     /// Whether the current or last acceleration run read raw counts (true)
     /// or the on-screen pointer, which includes OS acceleration.
     accel_raw: bool,
+    /// The run was ended because the measured input changed.
+    accel_stopped_for_input: bool,
 
     // Angle snapping detection
     angle_running: bool,
     /// Whether the current angle-snapping run reads raw counts.
     angle_raw: bool,
+    /// The run was ended because the measured input changed.
+    angle_stopped_for_input: bool,
     angle_segmenter: StrokeSegmenter,
     angle_shapes: Vec<StrokeShape>,
     /// Strokes too short to analyse (shown so the user knows why).
@@ -90,8 +99,9 @@ pub struct AccelPanel {
 /// points. Rounding each frame on its own would lose or add up to half a
 /// point per frame, and a slow pass moves only a point or two per frame on a
 /// high-refresh display: the counts of slow passes would be off by tens of
-/// percent and look like acceleration.
-fn take_whole_points(remainder: &mut (f32, f32), delta: egui::Vec2) -> (i32, i32) {
+/// percent and look like acceleration, and the creep of an untouched mouse
+/// would not show at all in Auto Diagnostics.
+pub(super) fn take_whole_points(remainder: &mut (f32, f32), delta: egui::Vec2) -> (i32, i32) {
     remainder.0 += delta.x;
     remainder.1 += delta.y;
     let (dx, dy) = (remainder.0.round(), remainder.1.round());
@@ -108,12 +118,14 @@ impl AccelPanel {
             accel_segmenter: StrokeSegmenter::new(STROKE_GAP_S),
             accel_strokes: Vec::new(),
             accel_last_end: None,
-            accel_turned_back: 0,
+            accel_clip: ClipCheck::new(),
             accel_skip_stroke: false,
             accel_result: None,
             accel_raw: true,
+            accel_stopped_for_input: false,
             angle_running: false,
             angle_raw: true,
+            angle_stopped_for_input: false,
             angle_segmenter: StrokeSegmenter::new(STROKE_GAP_S),
             angle_shapes: Vec::new(),
             angle_short_strokes: 0,
@@ -144,8 +156,7 @@ impl AccelPanel {
             self.stop_accel(self.secs(Instant::now()), StopBy::InputChanged);
         }
         if self.angle_running {
-            self.angle_segmenter.reset();
-            self.stop_angle();
+            self.stop_angle_for_input();
         }
     }
 
@@ -244,6 +255,10 @@ impl AccelPanel {
         }
         ui.add_space(15.0);
 
+        if self.accel_stopped_for_input {
+            input_changed_notice(ui);
+            ui.add_space(8.0);
+        }
         ui.horizontal(|ui| {
             if self.is_running {
                 if ui.button("Stop Test").clicked() {
@@ -271,28 +286,23 @@ impl AccelPanel {
                             .color(egui::Color32::GREEN),
                     );
                     ui.add_space(5.0);
-                    ui.label("Move the mouse across the SAME physical distance each time (for example the full width of your mousepad).");
+                    ui.label("Move the mouse across the SAME physical distance each time: between two marks, or against a hard stop at each end.");
                     ui.label("Pause briefly after every pass. Do about 5 passes slowly, then 5 passes quickly.");
                     ui.label("Press Enter or Esc to stop without moving the mouse.");
                     ui.add_space(10.0);
-                    let in_progress = self
+                    let (dx, dy) = self
                         .accel_segmenter
                         .in_progress()
-                        .map(|s| s.path_length())
-                        .unwrap_or(0.0);
+                        .map(|s| s.net_displacement())
+                        .unwrap_or_default();
+                    let picked = select_passes(&self.accel_strokes);
                     ui.label(format!(
                         "Passes recorded: {}   |   current pass: {:.0} counts",
-                        self.accel_strokes.len(),
-                        in_progress
+                        picked.passes.len(),
+                        dx.hypot(dy)
                     ));
-                    if self.accel_turned_back > 0 {
-                        ui.label(
-                            egui::RichText::new(format!(
-                                "{} movement(s) went there and back without a pause and were left out - pause after each pass.",
-                                self.accel_turned_back
-                            ))
-                            .color(egui::Color32::YELLOW),
-                        );
+                    if let Some(note) = picked.left_out_note() {
+                        ui.label(egui::RichText::new(note).color(egui::Color32::YELLOW));
                     }
                 });
         } else {
@@ -308,7 +318,7 @@ impl AccelPanel {
                     ui.add_space(10.0);
                     ui.label(egui::RichText::new("During the test:").strong());
                     ui.label(format!(
-                        "1. Choose a fixed distance (a pass must be at least {:.0} counts).",
+                        "1. Choose a fixed distance between two marks or hard stops (a pass must be at least {:.0} counts).",
                         MIN_STROKE_COUNTS
                     ));
                     ui.label("2. Move across it, pause, move back, pause - about 5 times slowly.");
@@ -322,35 +332,34 @@ impl AccelPanel {
 
         ui.add_space(20.0);
 
-        ui.heading("Counts per Pass vs Speed");
+        ui.heading("Counts per Pass vs Duration");
+        let picked = select_passes(&self.accel_strokes);
         let median_counts = {
-            let mut c: Vec<f64> = self.accel_strokes.iter().map(|s| s.counts).collect();
+            let mut c: Vec<f64> = picked.passes.iter().map(|s| s.counts).collect();
             mouse_testkit::analysis::polling::median_in_place(&mut c).unwrap_or(1.0)
         };
-        let points: PlotPoints = self
-            .accel_strokes
+        // Every pass covers the same distance, so its duration is its speed;
+        // counts per second would make a pass that lost counts look slow
+        let points: PlotPoints = picked
+            .passes
             .iter()
-            .map(|s| [s.velocity, s.counts / median_counts.max(1.0)])
+            .map(|s| [s.secs, s.counts / median_counts.max(1.0)])
             .collect();
-        let max_v = self
-            .accel_strokes
-            .iter()
-            .map(|s| s.velocity)
-            .fold(1000.0, f64::max);
+        let longest = picked.passes.iter().map(|s| s.secs).fold(1.0, f64::max);
 
         let scatter = Points::new("Passes", points)
             .color(egui::Color32::from_rgb(100, 200, 255))
             .radius(5.0);
         let ideal_line = Line::new(
             "No Acceleration (Ideal)",
-            PlotPoints::from_explicit_callback(|_x| 1.0, 0.0..max_v * 1.1, 2),
+            PlotPoints::from_explicit_callback(|_x| 1.0, 0.0..longest * 1.1, 2),
         )
         .color(egui::Color32::GREEN)
         .width(2.0);
 
         Plot::new("accel_plot")
             .height(250.0)
-            .x_axis_label("Pass speed (counts/s)")
+            .x_axis_label("Duration of the pass (s) - fast passes on the left")
             .y_axis_label("Counts relative to median pass")
             .include_y(0.0)
             .include_y(2.0)
@@ -371,28 +380,15 @@ impl AccelPanel {
                 .inner_margin(20.0)
                 .corner_radius(8.0)
                 .show(ui, |ui| {
-                    // Fewer counts on fast passes is almost always the sensor
-                    // losing tracking, not an acceleration setting to turn off.
-                    let loses_counts = result.verdict == AccelVerdict::LosesCounts;
-                    let (status, color) = match result.verdict {
-                        AccelVerdict::Inconclusive => {
-                            ("Inconclusive - vary your speed more", egui::Color32::YELLOW)
+                    let status = result.title(raw);
+                    let color = match result.verdict {
+                        AccelVerdict::NoAcceleration => egui::Color32::GREEN,
+                        AccelVerdict::Acceleration | AccelVerdict::LosesCounts => {
+                            egui::Color32::RED
                         }
-                        AccelVerdict::LosesCounts => {
-                            ("Fast Passes LOSE Counts", egui::Color32::RED)
-                        }
-                        AccelVerdict::Acceleration if raw => {
-                            ("Sensor/Firmware Acceleration DETECTED", egui::Color32::RED)
-                        }
-                        AccelVerdict::Acceleration => {
-                            ("Pointer Acceleration DETECTED", egui::Color32::RED)
-                        }
-                        AccelVerdict::NoAcceleration if raw => {
-                            ("No Sensor/Firmware Acceleration", egui::Color32::GREEN)
-                        }
-                        AccelVerdict::NoAcceleration => {
-                            ("No Pointer Acceleration Detected", egui::Color32::GREEN)
-                        }
+                        AccelVerdict::SpeedsTooSimilar
+                        | AccelVerdict::PassesDiffer
+                        | AccelVerdict::ReportsFull(_) => egui::Color32::YELLOW,
                     };
                     ui.label(egui::RichText::new(status).size(24.0).strong().color(color));
                     ui.add_space(15.0);
@@ -413,53 +409,37 @@ impl AccelPanel {
                         });
                         ui.add_space(40.0);
                         ui.vertical(|ui| {
-                            ui.label("Confidence");
+                            ui.label("Passes agree within");
                             ui.label(
-                                egui::RichText::new(format!("{:.0}%", result.confidence_percent))
-                                    .size(20.0),
+                                egui::RichText::new(format!(
+                                    "{:.0}%",
+                                    within_percent(result.spread_percent)
+                                ))
+                                .size(20.0),
                             );
                         });
                     });
                     ui.add_space(10.0);
                     ui.label(format!(
-                        "Slow passes: {}, typically {:.0} counts at {:.0} counts/s   |   Fast passes: {}, typically {:.0} counts at {:.0} counts/s (medians)",
+                        "Slow passes: {}, typically {:.0} counts in {:.2} s   |   Fast passes: {}, typically {:.0} counts in {:.2} s (medians)",
                         result.slow_count,
                         result.slow_median_counts,
-                        result.slow_median_velocity,
+                        result.slow_median_secs,
                         result.fast_count,
                         result.fast_median_counts,
-                        result.fast_median_velocity
+                        result.fast_median_secs
                     ));
-                    if !result.conclusive {
-                        ui.add_space(10.0);
-                        ui.label(
-                            egui::RichText::new(
-                                "The fast passes were not clearly faster than the slow ones. Make the slow passes slower and the fast passes faster.",
-                            )
-                            .color(egui::Color32::YELLOW),
-                        );
-                    } else if loses_counts {
-                        ui.add_space(10.0);
-                        ui.label(
-                            egui::RichText::new(if raw {
-                                "The sensor may be losing tracking at speed: try another mousepad or surface, or the mouse may be moving faster than it is rated for."
-                            } else {
-                                "The pointer moved less on fast passes: it may have hit the screen edge, or the sensor is losing tracking at speed."
-                            })
-                            .color(egui::Color32::YELLOW),
-                        );
-                    } else if result.has_acceleration {
-                        ui.add_space(10.0);
-                        ui.label(
-                            egui::RichText::new(if raw {
-                                "Recommendation: turn off acceleration, \"enhanced\" or smoothing modes in the mouse's own software or on-board settings"
-                            } else {
-                                "Recommendation: disable pointer acceleration / \"enhance pointer precision\" in your OS and mouse software"
-                            })
-                            .color(egui::Color32::YELLOW),
-                        );
+                    ui.add_space(10.0);
+                    let advice = result.advice(raw);
+                    ui.label(if result.verdict == AccelVerdict::NoAcceleration {
+                        egui::RichText::new(advice)
+                    } else {
+                        egui::RichText::new(advice).color(egui::Color32::YELLOW)
+                    });
+                    if let Some(note) = picked.left_out_note() {
+                        ui.label(egui::RichText::new(note).weak());
                     }
-                    if result.conclusive && raw {
+                    if result.verdict.is_conclusive() && raw {
                         ui.add_space(5.0);
                         ui.label(
                             egui::RichText::new(
@@ -471,16 +451,17 @@ impl AccelPanel {
                     }
                 });
         } else if !self.is_running && !self.accel_strokes.is_empty() {
-            ui.label(
-                egui::RichText::new(format!(
-                    "{} pass(es) recorded - not enough for a verdict. Need at least {} slow and {} fast passes of {:.0}+ counts.",
-                    self.accel_strokes.len(),
-                    MIN_STROKES_PER_GROUP,
-                    MIN_STROKES_PER_GROUP,
-                    MIN_STROKE_COUNTS
-                ))
-                .color(egui::Color32::YELLOW),
+            let mut text = format!(
+                "{} pass(es) recorded - not enough for a verdict. Need at least {} slow and {} fast passes of {:.0}+ counts.",
+                picked.passes.len(),
+                MIN_STROKES_PER_GROUP,
+                MIN_STROKES_PER_GROUP,
+                MIN_STROKE_COUNTS
             );
+            if let Some(note) = picked.left_out_note() {
+                text = format!("{text} {note}");
+            }
+            ui.label(egui::RichText::new(text).color(egui::Color32::YELLOW));
         }
 
         if self.is_running {
@@ -505,6 +486,9 @@ impl AccelPanel {
             if gaps.contains(&i) {
                 self.accel_input_gap();
             }
+            if self.accel_raw {
+                self.accel_clip.feed(dx, dy);
+            }
             if let Some(stroke) = self.accel_segmenter.feed(t, dx, dy) {
                 self.record_accel_stroke(&stroke);
             }
@@ -526,13 +510,9 @@ impl AccelPanel {
         if std::mem::take(&mut self.accel_skip_stroke) {
             return;
         }
-        match stroke_sample(stroke) {
-            Ok(sample) => {
-                self.accel_strokes.push(sample);
-                self.accel_last_end = Some(stroke.end);
-            }
-            Err(NotAPass::TurnsBack) => self.accel_turned_back += 1,
-            Err(NotAPass::TooShort) => {}
+        if let Some(sample) = stroke_sample(stroke) {
+            self.accel_strokes.push(sample);
+            self.accel_last_end = Some(stroke.end);
         }
     }
 
@@ -543,8 +523,9 @@ impl AccelPanel {
         self.accel_segmenter.reset();
         self.accel_strokes.clear();
         self.accel_last_end = None;
-        self.accel_turned_back = 0;
+        self.accel_clip = ClipCheck::new();
         self.accel_skip_stroke = false;
+        self.accel_stopped_for_input = false;
         self.accel_result = None;
     }
 
@@ -553,6 +534,7 @@ impl AccelPanel {
     /// that ended within [`STOP_TRIP_S`].
     fn stop_accel(&mut self, now: f64, by: StopBy) {
         self.is_running = false;
+        self.accel_stopped_for_input = matches!(by, StopBy::InputChanged);
         match by {
             StopBy::Key => {
                 if let Some(stroke) = self.accel_segmenter.flush() {
@@ -570,15 +552,16 @@ impl AccelPanel {
             }
             StopBy::InputChanged => self.accel_segmenter.reset(),
         }
-        self.accel_result = analyze_strokes(&self.accel_strokes);
+        self.accel_result = analyze_strokes(&self.accel_strokes, self.accel_clip.clipping());
     }
 
     fn clear_accel(&mut self) {
         self.accel_segmenter.reset();
         self.accel_strokes.clear();
         self.accel_last_end = None;
-        self.accel_turned_back = 0;
+        self.accel_clip = ClipCheck::new();
         self.accel_skip_stroke = false;
+        self.accel_stopped_for_input = false;
         self.accel_result = None;
     }
 
@@ -594,8 +577,7 @@ impl AccelPanel {
         // Raw counts and OS-processed pointer movement cannot be mixed in one
         // run: stop it, keeping the lines measured so far.
         if self.angle_running && has_bridge != self.angle_raw {
-            self.angle_segmenter.reset();
-            self.stop_angle();
+            self.stop_angle_for_input();
         }
         ui.heading("Angle Snapping Detection");
         ui.add_space(5.0);
@@ -613,6 +595,10 @@ impl AccelPanel {
         }
         ui.add_space(15.0);
 
+        if self.angle_stopped_for_input {
+            input_changed_notice(ui);
+            ui.add_space(8.0);
+        }
         ui.horizontal(|ui| {
             if self.angle_running {
                 if ui.button("Stop Test").clicked() {
@@ -640,13 +626,17 @@ impl AccelPanel {
                             .color(egui::Color32::GREEN),
                     );
                     ui.add_space(5.0);
-                    ui.label("Draw freehand lines that are ALMOST horizontal or vertical (tilted 5-10 degrees), one at a time.");
-                    ui.label("Pause briefly between lines. Do not use a ruler - a natural hand wobble is what the test looks for.");
-                    ui.add_space(10.0);
                     ui.label(format!(
-                        "Lines recorded: {}   |   too short to judge: {}",
-                        self.angle_shapes.len(),
-                        self.angle_short_strokes
+                        "Draw freehand lines of 5-10 cm that are ALMOST horizontal or vertical ({TILT_ADVICE}), one at a time."
+                    ));
+                    ui.label("Pause briefly between lines. Do not use a ruler or a pad edge - a natural hand wobble is what the test looks for.");
+                    ui.add_space(10.0);
+                    let usable = self.angle_shapes.iter().filter(|s| s.is_usable()).count();
+                    ui.label(format!(
+                        "Lines recorded: {}   |   close enough to an axis: {}   |   too tilted or too short: {}",
+                        self.angle_shapes.len() + self.angle_short_strokes,
+                        usable,
+                        self.angle_shapes.len() - usable + self.angle_short_strokes
                     ));
                 });
         } else {
@@ -658,13 +648,14 @@ impl AccelPanel {
                     ui.label(egui::RichText::new("What is Angle Snapping?").strong());
                     ui.add_space(5.0);
                     ui.label("Angle snapping (prediction) forces near-horizontal or near-vertical movements onto a perfectly straight axis line.");
-                    ui.label("A hand cannot draw a perfectly straight line, so a slightly tilted freehand stroke that comes out exactly on-axis with zero wobble is the signature of snapping.");
+                    ui.label("A hand cannot draw a perfectly straight line, so slightly tilted freehand lines that run exactly along the axis with zero wobble are the signature of snapping.");
                     ui.add_space(10.0);
                     ui.label(egui::RichText::new("During the test:").strong());
-                    ui.label("Draw 5 or more slightly tilted freehand lines, pausing between them, then press Stop Test.");
                     ui.label(format!(
-                        "Lines must be within {:.0} degrees of an axis and at least 100 counts long; {} such lines are needed for a verdict.",
-                        NEAR_AXIS_DEG, MIN_NEAR_AXIS_STROKES
+                        "Draw 5 or more freehand lines of 5-10 cm, {TILT_ADVICE}, pausing between them, then press Stop Test."
+                    ));
+                    ui.label(format!(
+                        "Snapping acts only within a few degrees of an axis: steeper lines cannot show it. At least {MIN_NEAR_AXIS_STROKES} usable lines are needed for a verdict."
                     ));
                 });
         }
@@ -695,23 +686,21 @@ impl AccelPanel {
                 .inner_margin(20.0)
                 .corner_radius(8.0)
                 .show(ui, |ui| {
-                    let (status, color) = if !result.conclusive {
-                        ("Inconclusive - draw more near-axis lines", egui::Color32::YELLOW)
-                    } else if result.has_snapping {
-                        ("Angle Snapping DETECTED", egui::Color32::RED)
-                    } else {
-                        ("No Angle Snapping Detected", egui::Color32::GREEN)
+                    let color = match result.verdict {
+                        SnapVerdict::Snapping => egui::Color32::RED,
+                        SnapVerdict::NoneSeen => egui::Color32::GREEN,
+                        SnapVerdict::Unclear
+                        | SnapVerdict::TooTilted
+                        | SnapVerdict::TooFewLines => egui::Color32::YELLOW,
                     };
-                    ui.label(egui::RichText::new(status).size(24.0).strong().color(color));
+                    ui.label(
+                        egui::RichText::new(result.title())
+                            .size(24.0)
+                            .strong()
+                            .color(color),
+                    );
                     ui.add_space(15.0);
-                    ui.label(format!(
-                        "Lines analysed: {}   |   near an axis: {}   |   perfectly straight: {}",
-                        result.total_strokes, result.near_axis_strokes, result.snapped_strokes
-                    ));
-                    ui.label(format!(
-                        "Snap strength: {:.0}% of near-axis lines were snapped",
-                        result.snap_strength * 100.0
-                    ));
+                    ui.label(result.summary());
                     if !result.dominant_angles.is_empty() {
                         ui.add_space(10.0);
                         ui.label("Snapped axes:");
@@ -724,15 +713,12 @@ impl AccelPanel {
                             ui.label(format!("  • {:.0}° ({})", angle, name));
                         }
                     }
-                    if result.has_snapping {
-                        ui.add_space(15.0);
-                        ui.label(
-                            egui::RichText::new(
-                                "Recommendation: turn off angle snapping / prediction in the mouse software",
-                            )
-                            .color(egui::Color32::YELLOW),
-                        );
-                    }
+                    ui.add_space(10.0);
+                    ui.label(if result.verdict == SnapVerdict::NoneSeen {
+                        egui::RichText::new(result.advice())
+                    } else {
+                        egui::RichText::new(result.advice()).color(egui::Color32::YELLOW)
+                    });
                 });
         }
 
@@ -776,6 +762,7 @@ impl AccelPanel {
         self.angle_segmenter.reset();
         self.angle_shapes.clear();
         self.angle_short_strokes = 0;
+        self.angle_stopped_for_input = false;
         self.angle_result = None;
         self.angle_points.clear();
         self.angle_accumulated_pos = (0.0, 0.0);
@@ -789,10 +776,18 @@ impl AccelPanel {
         self.angle_result = Some(analyze_shapes(&self.angle_shapes));
     }
 
+    /// The measured input changed: the line being drawn is not judged.
+    fn stop_angle_for_input(&mut self) {
+        self.angle_segmenter.reset();
+        self.stop_angle();
+        self.angle_stopped_for_input = true;
+    }
+
     fn clear_angle(&mut self) {
         self.angle_segmenter.reset();
         self.angle_shapes.clear();
         self.angle_short_strokes = 0;
+        self.angle_stopped_for_input = false;
         self.angle_result = None;
         self.angle_points.clear();
         self.angle_accumulated_pos = (0.0, 0.0);
@@ -830,25 +825,34 @@ impl AccelPanel {
                 "on-screen pointer (includes OS pointer acceleration)"
             }
             .to_string(),
-            has_acceleration: result.has_acceleration,
-            conclusive: result.conclusive,
+            has_acceleration: result.verdict == AccelVerdict::Acceleration,
+            conclusive: result.verdict.is_conclusive(),
             accel_factor: result.factor,
             speed_ratio: result.speed_ratio,
             confidence_percent: result.confidence_percent,
             slow_sample_count: result.slow_count,
             fast_sample_count: result.fast_count,
+            passes_differ_percent: result.spread_percent,
+            left_out_count: {
+                let picked = select_passes(&self.accel_strokes);
+                picked.short + picked.turned_back
+            },
+            clipped_at_counts: self.accel_clip.clipping().map(|c| c.limit),
         })
     }
 
     pub fn export_angle(&self) -> Option<AngleSnapExport> {
         self.angle_result.as_ref().map(|result| AngleSnapExport {
-            has_snapping: result.has_snapping,
-            conclusive: result.conclusive,
+            has_snapping: result.has_snapping(),
+            conclusive: result.is_conclusive(),
             snap_strength_percent: result.snap_strength * 100.0,
             dominant_angles: result.dominant_angles.clone(),
             stroke_count: result.total_strokes,
             near_axis_stroke_count: result.near_axis_strokes,
             snapped_stroke_count: result.snapped_strokes,
+            verdict: result.title().to_string(),
+            usable_stroke_count: result.usable_strokes,
+            flat_stretch_percent: result.flat_share * 100.0,
         })
     }
 }
@@ -906,6 +910,64 @@ mod tests {
     }
 
     #[test]
+    fn a_hand_trembling_between_passes_does_not_join_them() {
+        // A count this way or that every 20 ms while the mouse rests on the
+        // mark: no pause without reports in the whole run
+        let mut p = AccelPanel::new();
+        p.start_accel(true);
+        let mut t = 0.0;
+        for pass in 0..10 {
+            t = passes(&mut p, t, 1, 8000, if pass < 5 { 4 } else { 40 }) - 0.4;
+            let tremor: Vec<(f64, i32, i32)> = (1..50)
+                .map(|k| {
+                    (
+                        t + 0.02 * k as f64,
+                        [1, 0, -1, 0][k % 4],
+                        [0, 1, 0, -1][k % 4],
+                    )
+                })
+                .collect();
+            t += 1.0;
+            p.feed_accel(&tremor, t);
+        }
+        p.stop_accel(t, StopBy::Key);
+        let r = p.accel_result.as_ref().unwrap();
+        assert_eq!(r.verdict, AccelVerdict::NoAcceleration);
+        assert_eq!((r.slow_count, r.fast_count), (5, 5));
+    }
+
+    #[test]
+    fn short_reports_are_not_blamed_on_the_sensor() {
+        // 125 Hz, at most 127 counts per report: the fast passes come up
+        // short of the slow ones' 8000 counts
+        let mut p = AccelPanel::new();
+        p.start_accel(true);
+        let mut t = 0.0;
+        for pass in 0..10 {
+            let steady = if pass < 5 {
+                vec![33; 230]
+            } else {
+                vec![127; 34]
+            };
+            let motion: Vec<(f64, i32, i32)> = [30, 70, 110]
+                .into_iter()
+                .chain(steady)
+                .chain([110, 70, 30])
+                .enumerate()
+                .map(|(k, dx)| (t + 0.008 * k as f64, dx, 0))
+                .collect();
+            t += 0.008 * motion.len() as f64 + 0.5;
+            p.feed_accel(&motion, t);
+        }
+        p.stop_accel(t, StopBy::Key);
+        let r = p.accel_result.as_ref().unwrap();
+        assert!(matches!(r.verdict, AccelVerdict::ReportsFull(c) if c.limit == 127));
+        let e = p.export_accel().unwrap();
+        assert_eq!(e.clipped_at_counts, Some(127));
+        assert_eq!((e.verdict.as_str(), e.conclusive), ("inconclusive", false));
+    }
+
+    #[test]
     fn a_pass_cut_by_dropped_reports_is_not_recorded() {
         // A fast pass of 8000 counts loses 40 ms of its reports (1600
         // counts) while the reader falls behind. Neither its part before the
@@ -954,8 +1016,9 @@ mod tests {
         motion.extend((200..400).map(|k| (t + 0.001 * k as f64, -40, 0)));
         p.feed_accel(&motion, t + 1.0);
         p.stop_accel(t + 1.5, StopBy::Key);
-        assert_eq!(p.accel_turned_back, 1);
-        assert_eq!(p.accel_strokes.len(), 9);
+        let picked = select_passes(&p.accel_strokes);
+        assert_eq!(picked.turned_back, 1);
+        assert_eq!(picked.passes.len(), 9);
     }
 
     #[test]

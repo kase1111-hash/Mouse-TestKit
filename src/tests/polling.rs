@@ -5,16 +5,16 @@
 //! movement and reversals legitimately skip polls. As in the GUI panel, a
 //! rate is only taken from the intervals between reports sent while the
 //! mouse moved fast enough to report at every poll
-//! (`analysis::polling::rate_hz`); a window without enough of them
+//! (`analysis::polling::window_reading`); a window without enough of them
 //! publishes nothing, so it cannot drag Min/Avg down. Reports delivered in
 //! batches (a Bluetooth mouse, `analysis::polling::batched_delivery`) are
 //! measured per delivery, and no USB rate is named for them.
 
+use super::standard::TestOutcome;
 use crate::terminal;
 use crossterm::event::{self, Event, KeyCode, KeyEvent};
 use mouse_testkit::analysis::polling::{
-    batched_delivery, rate_hz, saturated_intervals_ms, usb_nominal_rate, Batching, PollingStats,
-    MIN_FAST_INTERVALS, USB_MIN_POLLING_HZ,
+    rate_notes, usb_nominal_rate, window_reading, Batching, DeliveredStats, PollingStats, Reading,
 };
 use std::time::{Duration, Instant};
 
@@ -23,9 +23,8 @@ use crate::input::{self, MouseEvent};
 #[cfg(target_os = "windows")]
 use crate::input_windows::{self as input, MouseEvent};
 
-/// Returns false when no mouse was selected, so the test suite does not
-/// count the test as run.
-pub fn run() -> bool {
+/// Returns what the test found, for the test suite's summary.
+pub fn run() -> TestOutcome {
     println!("\n=== Polling Rate Monitor ===");
     println!("Move your mouse quickly and continuously (e.g. in circles) to measure");
     println!("its polling rate. Slow movement sends fewer reports and is not measured.");
@@ -36,12 +35,14 @@ pub fn run() -> bool {
         None => {
             println!("\nNo mouse selected. Returning to menu...");
             terminal::wait_for_enter();
-            return false;
+            return TestOutcome::NoDevice;
         }
     };
 
     // Set non-blocking and grab device
-    terminal::grab_device(&mut device);
+    if !terminal::grab_device(&mut device) {
+        return TestOutcome::NoDevice;
+    }
 
     let mut stats = PollingStats::new();
     let mut last_print = Instant::now();
@@ -50,6 +51,7 @@ pub fn run() -> bool {
     // readings are then deliveries per second)
     let mut batching: Option<Batching> = None;
     let mut ever_batched = false;
+    let mut delivered = DeliveredStats::default();
     let mut gaps = 0usize;
     let mut device_lost = false;
 
@@ -96,14 +98,16 @@ pub fn run() -> bool {
             reports.retain(|r| now.saturating_duration_since(r.0) < Duration::from_secs(1));
 
             print!("\r\x1B[K");
-            match window_rate(&reports) {
-                Some((hz, batched)) => {
+            match read_window(&reports) {
+                Some(reading) => {
+                    let hz = reading.poll_hz();
                     stats.update(hz);
-                    if batched.is_some() {
-                        batching = batched;
+                    delivered.update(&reading);
+                    if reading.batching.is_some() {
+                        batching = reading.batching;
                         ever_batched = true;
                     }
-                    let label = match batched {
+                    let label = match reading.batching {
                         Some(_) => " (batched)".to_string(),
                         None => nominal_label(hz as f64),
                     };
@@ -111,10 +115,15 @@ pub fn run() -> bool {
                     print!("Min: {:4} Hz | ", stats.min_hz);
                     print!("Max: {:4} Hz | ", stats.max_hz);
                     print!("Avg: {:6.1} Hz | ", stats.avg_hz);
+                    if let Some(arriving) = reading.delivered_apart() {
+                        print!("Arriving: {:.0}/s | ", arriving);
+                    }
                     print!("Samples: {}", stats.samples);
                 }
                 None if !reports.is_empty() => {
-                    print!("Current:    - (move faster: too slow to send a report every poll)")
+                    print!(
+                        "Current:    - (move faster, or raise the DPI to 1600+ at 2000 Hz and up)"
+                    )
                 }
                 None => print!("Current:    - (move the mouse)"),
             }
@@ -129,6 +138,9 @@ pub fn run() -> bool {
 
     println!("\n\nPolling rate test complete.");
     if stats.samples > 0 {
+        if let Some(arriving) = delivered.apart_from(stats.avg_hz) {
+            println!("Reports arriving: {:.0} a second", arriving);
+        }
         println!(
             "Final stats - Min: {} Hz, Max: {} Hz, Avg: {:.1} Hz{}",
             stats.min_hz,
@@ -146,11 +158,14 @@ pub fn run() -> bool {
                 b.reports_per_event, b.event_period_ms
             );
         }
-        if let Some(note) = no_usb_rate_note(stats.avg_hz, ever_batched) {
+        for note in rate_notes(stats.avg_hz, &delivered, ever_batched) {
             println!("{}", note);
         }
     } else {
-        println!("No rate measured: move the mouse quickly and continuously.");
+        println!(
+            "No rate measured: move the mouse quickly and continuously. If it runs at 2000 Hz"
+        );
+        println!("or more, raise its DPI to 1600 or more for this test.");
     }
 
     terminal::print_lost_data_note(gaps);
@@ -158,12 +173,17 @@ pub fn run() -> bool {
         terminal::print_device_lost();
     }
     terminal::wait_for_enter();
-    true
+    if stats.samples > 0 {
+        let hz = delivered.apart_from(stats.avg_hz).unwrap_or(stats.avg_hz);
+        TestOutcome::MeasuredRate(hz.round() as u32)
+    } else {
+        TestOutcome::Inconclusive
+    }
 }
 
-/// Polling rate of the last second's reports, from fast movement only, and
-/// their batching: with batched delivery the rate is deliveries per second.
-fn window_rate(reports: &[(Instant, i32, i32)]) -> Option<(u32, Option<Batching>)> {
+/// Polling rate of the last second's reports, from fast movement only (with
+/// batched delivery the rate is deliveries per second).
+fn read_window(reports: &[(Instant, i32, i32)]) -> Option<Reading> {
     let origin = reports.first()?.0;
     let reports: Vec<(f64, i32, i32)> = reports
         .iter()
@@ -175,21 +195,7 @@ fn window_rate(reports: &[(Instant, i32, i32)]) -> Option<(u32, Option<Batching>
             )
         })
         .collect();
-    let intervals = saturated_intervals_ms(&reports);
-    let hz = rate_hz(&intervals, MIN_FAST_INTERVALS)?;
-    Some((hz, batched_delivery(&intervals)))
-}
-
-/// Why no USB rate is named for an average rate, if none is and the
-/// batching note (deliveries are no USB rate) does not already say so.
-fn no_usb_rate_note(avg_hz: f64, batched: bool) -> Option<&'static str> {
-    if avg_hz < USB_MIN_POLLING_HZ as f64 {
-        Some("Under 110 Hz no USB rate fits: normal for a Bluetooth mouse (67-133 Hz),\nlow for a USB mouse, which should report 125 Hz or more.")
-    } else if batched || usb_nominal_rate(avg_hz).is_some() {
-        None
-    } else {
-        Some("No USB rate fits: a USB mouse measures at or just under its rate, never well\nabove it. About 133 Hz is a Bluetooth mouse on a 7.5 ms connection interval.")
-    }
+    window_reading(&reports)
 }
 
 /// " (~1000 Hz)" for a rate a USB mouse runs at; nothing for the Bluetooth
@@ -220,9 +226,10 @@ mod tests {
         // A 1 kHz mouse at ordinary hand speed and 800 DPI: one count every
         // 3-8 ms. Timing every report would read about 200 Hz.
         let slow = window((0..200).map(|i| 3000 + 1000 * (i % 6)), 1);
-        assert_eq!(window_rate(&slow), None);
+        assert_eq!(read_window(&slow), None);
         let fast = window((0..900).map(|_| 1000), 3);
-        assert_eq!(window_rate(&fast), Some((1000, None)));
+        let r = read_window(&fast).unwrap();
+        assert_eq!((r.poll_hz(), r.batching), (1000, None));
     }
 
     #[test]
@@ -240,15 +247,19 @@ mod tests {
             }
             sent = made;
         }
-        let (hz, batching) = window_rate(&reports).unwrap();
-        assert_eq!(hz, 114);
-        let b = batching.expect("batched");
+        let r = read_window(&reports).unwrap();
+        assert_eq!(r.poll_hz(), 114);
+        let b = r.batching.expect("batched");
         assert!((b.event_period_ms - 8.75).abs() < 0.1, "{:?}", b);
         // 114 deliveries a second are not a 125 Hz USB mouse
-        assert_eq!(no_usb_rate_note(hz as f64, true), None);
+        assert_eq!(nominal_label(r.poll_hz() as f64), "");
+        let mut delivered = DeliveredStats::default();
+        delivered.update(&r);
+        assert!(rate_notes(114.0, &delivered, true).is_empty());
         // A USB mouse's window is never batched
         let usb = window((0..900).map(|_| 8000), 3);
-        assert_eq!(window_rate(&usb), Some((125, None)));
+        let r = read_window(&usb).unwrap();
+        assert_eq!((r.poll_hz(), r.batching), (125, None));
     }
 
     #[test]
@@ -256,10 +267,9 @@ mod tests {
         assert_eq!(nominal_label(89.0), "");
         assert_eq!(nominal_label(133.0), "");
         assert_eq!(nominal_label(997.0), " (~1000 Hz)");
-        assert!(no_usb_rate_note(89.0, false)
-            .unwrap()
-            .starts_with("Under 110 Hz"));
-        assert!(no_usb_rate_note(133.0, false).unwrap().contains("7.5 ms"));
-        assert_eq!(no_usb_rate_note(997.0, false), None);
+        let notes = |hz| rate_notes(hz, &DeliveredStats::default(), false);
+        assert!(notes(89.0)[0].starts_with("Under 110 Hz"));
+        assert!(notes(133.0)[0].contains("7.5 ms"));
+        assert!(notes(997.0).is_empty());
     }
 }

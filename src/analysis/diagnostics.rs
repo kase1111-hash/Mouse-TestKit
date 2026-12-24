@@ -13,9 +13,11 @@
 //!    normal and says nothing about the link.
 //! 3. **Clicks** - normal clicking. Looks for switch bounce (accidental
 //!    double clicks), extremely short presses, sticky releases and buttons
-//!    that never release.
+//!    that never release, with the rules of the click tests
+//!    (`analysis::clicks`).
 //! 4. **Scroll** - scrolling both ways. Looks for encoder skipping (a notch
-//!    reported in the wrong direction) and a wheel that only works one way.
+//!    reported in the wrong direction) and a wheel that only works one way
+//!    (`analysis::scroll`).
 //! 5. **Lift** - lifting and replacing the mouse. Looks for cursor jumps on
 //!    lift and set-down with the rules of the Lift-Off Jump test
 //!    (`analysis::liftoff`), using `Config::dpi` to measure them in mm.
@@ -32,19 +34,26 @@
 
 use serde::Serialize;
 
+use crate::analysis::clicks::{by_button, typical_ms, ClickLog, HoldKind, LOST_CLICKS};
 use crate::analysis::liftoff::{
-    self, counts_to_mm, mm_to_counts, LiftDetector, LiftTally, LiftVerdict, JUMP_THRESHOLD_MM,
-    JUMP_WINDOW_MS,
+    self, counts_to_mm, mm_to_counts, LiftDetector, LiftState, LiftTally, LiftVerdict,
+    JUMP_THRESHOLD_MM, JUMP_WINDOW_MS,
 };
 use crate::analysis::polling::{
-    batched_delivery, estimate_hz, event_intervals_ms, is_saturated_pair, median_in_place, rate_hz,
-    usb_nominal_rate, MAX_POLL_INTERVAL_MS, USB_MIN_POLLING_HZ,
+    delivered_note, event_intervals_ms, is_saturated_pair, loss_advice, low_setting_hint,
+    median_in_place, no_usb_rate_note, read_rate, usb_nominal_rate, usb_port_rate,
+    without_catch_up, FastInterval, Shortfall, CHOPPY_POLLING_HZ, MAX_POLL_INTERVAL_MS,
+    MIN_EVENT_PERIOD_MS, MIN_FAST_INTERVALS, USB_MIN_POLLING_HZ,
 };
-use crate::analysis::scroll::{WheelCheck, SKIP_FAULT_COUNT};
+use crate::analysis::rest::{self, PhantomInput, RestRecording, Scale};
+use crate::analysis::scroll::{WheelCheck, LOST_NOTCHES, SKIP_FAULT_COUNT};
 use crate::analysis::stutter::{
-    is_dropout, is_freeze, turned_gap, ClipCheck, GapEdgeTracker, GapEdges, CONFIRMED_FREEZES,
-    MAX_FREEZE_MS, MIN_RELATIVE_REPORT_SIZE,
+    judge_gap, rate_stutters, stops_text, unexplained_stops, ClipCheck, Clipping, Gap, GapKind,
+    GapTracker, Pace, StutterRating, CONFIRMED_FREEZES, DPI_TELLS_STOPS_APART, FAIR_LOST_PERCENT,
+    IF_NOT_STOPPED, LOST_LOOKS_LIKE_A_STOP, MAX_FREEZE_MS, MAX_JUDGED_GAP_MS,
+    MIN_RELATIVE_REPORT_SIZE, MIN_STUTTER_GAP_MS, MODERATE_LATE_MS, POOR_LOST_PERCENT,
 };
+use crate::device::DeviceInfo;
 use crate::types::{MouseButton, MouseEvent};
 
 /// The guided phases, in order.
@@ -72,12 +81,14 @@ impl Phase {
         match self {
             Phase::Rest => "Take your hand off the mouse and do not touch it or the desk.",
             Phase::Movement => {
-                "Move the mouse continuously in brisk, wide circles without lifting it. Keep it moving until this step ends."
+                "Move the mouse in brisk, wide circles. Keep it on the surface and moving until this step ends: do not lift it or stop."
             }
             Phase::Clicks => {
-                "Click the left button at a normal pace (about 20 times), then the right button a few times. Do not hold the buttons."
+                "Click the left button about 20 times at a normal pace, then the right button about 10 times. Do not hold them. Left and right mean the buttons themselves, even if you swapped them in the system settings. Other buttons can be checked too: click each a few times before the right one. If you have to click clearly more often than the counter shows, clicks are being lost."
             }
-            Phase::Scroll => "Scroll the wheel down about 10 notches, then up about 10 notches.",
+            Phase::Scroll => {
+                "Scroll the wheel down about 10 notches, then up about 10 notches. If you have to turn it clearly further than the counter shows, notches are being lost."
+            }
             Phase::Lift => {
                 "Lift the mouse straight up about 1 cm and set it straight back down without sliding it. Keep it still for a second, then move it in a small circle and stop. Repeat 3 times."
             }
@@ -110,6 +121,8 @@ pub struct Finding {
     pub phase: Phase,
     pub title: String,
     pub detail: String,
+    /// Explains why its step could not be judged.
+    pub undecided: bool,
 }
 
 /// Overall outcome.
@@ -136,6 +149,26 @@ impl Verdict {
     }
 }
 
+/// What one button did in the click step.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct ButtonMetrics {
+    /// "left", "right", "middle", ... (see `types::MouseButton::name`).
+    pub button: String,
+    /// Clicks, one that bounced counted once.
+    pub clicks: usize,
+    /// Extra presses made by switch bounce...
+    pub bounces: usize,
+    /// ... and the share of the clicks they came from.
+    pub bounced_clicks_percent: f64,
+    /// Presses shorter than `Config::micro_press_ms`.
+    pub micro_presses: usize,
+    /// Clicks held longer than `Config::sticky_threshold_ms`.
+    pub long_holds: usize,
+    /// The median and the longest hold.
+    pub typical_hold_ms: f64,
+    pub max_hold_ms: f64,
+}
+
 /// Raw numbers behind the findings.
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct Metrics {
@@ -146,6 +179,14 @@ pub struct Metrics {
     pub rest_scroll_events: usize,
     /// Separate one-second windows of the rest phase that saw movement.
     pub rest_motion_seconds: usize,
+    /// Furthest the cursor got from where it was (`rest_distance_counts` is
+    /// the length of its path, which flicker on the spot inflates)...
+    pub rest_reach_counts: f64,
+    /// ... and in mm, when the DPI is known.
+    pub rest_reach_mm: Option<f64>,
+    /// Net speed (counts a minute) of a cursor creeping steadily one way,
+    /// None when it did not.
+    pub rest_drift_per_minute: Option<f64>,
     // Movement
     /// Report intervals used for the timing checks: those between reports
     /// sent while the mouse moved fast enough to report on every poll.
@@ -156,6 +197,15 @@ pub struct Metrics {
     /// Bluetooth range or a USB mouse running slow. None too when reports
     /// arrive batched (`batched_delivery`): the rate is then deliveries.
     pub polling_nominal_hz: Option<u32>,
+    /// Reports (deliveries when batched) that really arrived per second of
+    /// fast movement; `polling_hz` is the typical spacing and hides the
+    /// polls that brought nothing. None when the reports held too few
+    /// counts to tell (see `polling::MIN_DELIVERED_COUNTS`).
+    pub delivered_hz: Option<u32>,
+    /// `delivered_hz` is lower than the rate the mouse is asked at because
+    /// it makes its reports on its own, slower clock, not because any are
+    /// lost (see `polling::Shortfall`).
+    pub own_pace: bool,
     /// Reports arrived several at a time, one Bluetooth connection event
     /// apart (see `polling::batched_delivery`): the rate, stutter and
     /// stability numbers are per delivery.
@@ -164,14 +214,19 @@ pub struct Metrics {
     pub stutter_rate_percent: f64,
     pub unstable_interval_percent: f64,
     pub max_interval_ms: f64,
-    /// Gaps of 0.1-1 s while the mouse kept moving the same way, after
-    /// which the held-back movement arrived at once (see
-    /// `analysis::stutter::is_freeze`), or after which the reports went on
-    /// at full speed with the movement lost (see
-    /// `analysis::stutter::is_dropout`)...
+    /// Gaps of 0.1-3 s while the mouse kept moving, after which the
+    /// held-back movement arrived at once, or the reports went on at full
+    /// speed with the movement lost (see `analysis::stutter::judge_gap`)...
     pub movement_freezes: usize,
     /// ... of which this many lost the movement.
     pub movement_dropouts: usize,
+    /// Gaps of 0.1-3 s that were a freeze, or a hard stop of the hand or a
+    /// lift of the mouse: the reports do not show which.
+    pub movement_abrupt_stops: usize,
+    /// All gaps of 0.1-1 s, the hand's own stops included, and the longest
+    /// of them (ms). Longer ones are `movement_pauses`.
+    pub movement_gaps: usize,
+    pub longest_gap_ms: f64,
     /// Fast reports pinned at the largest value the mouse's report format
     /// holds (see `analysis::stutter::ClipCheck`), 0 when not clipping...
     pub clipped_reports: usize,
@@ -179,6 +234,7 @@ pub struct Metrics {
     pub clip_limit_counts: Option<i32>,
     pub movement_pauses: usize,
     // Clicks
+    /// Clicks per button, one that bounced counted once.
     pub left_clicks: usize,
     pub right_clicks: usize,
     pub other_clicks: usize,
@@ -189,10 +245,20 @@ pub struct Metrics {
     pub avg_hold_ms: f64,
     pub max_hold_ms: f64,
     pub min_press_interval_ms: Option<f64>,
+    /// The same per button, for every button that was pressed.
+    pub buttons: Vec<ButtonMetrics>,
     // Scroll
     pub scroll_up: usize,
     pub scroll_down: usize,
+    /// Notches reversed within `Config::scroll_reversal_ms`...
     pub scroll_reversals: usize,
+    /// ... those that did so as the wheel stopped, which a healthy wheel
+    /// can do (not counted in `scroll_reversals`)...
+    pub scroll_came_back: usize,
+    /// ... and slower ones that came alone, the wrong way, during a turn.
+    pub scroll_lone_reversals: usize,
+    /// How often the direction changed, for whatever reason.
+    pub scroll_direction_changes: usize,
     // Lift
     /// Movements after a pause that carried the cursor further than the
     /// jump limit: jumps and possible jumps (smooth hand nudges are left
@@ -209,16 +275,46 @@ pub struct Metrics {
     pub lift_dpi_assumed: bool,
 }
 
+/// What a run found out about one of its steps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StepState {
+    Judged,
+    /// It ran, but gave no result (see [`Report::undecided`]).
+    Undecided,
+    /// The run was stopped before it ended.
+    NotFinished,
+}
+
+/// Steps that gave no result for one and the same reason.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct UndecidedSteps {
+    pub steps: Vec<Phase>,
+    pub reason: String,
+}
+
 /// Final report.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Report {
     pub verdict: Verdict,
+    /// Worst first, and among the notes those that say why a step could not
+    /// be judged first.
     pub findings: Vec<Finding>,
     pub metrics: Metrics,
+    /// The mouse the run measured (`Config::device`).
+    pub device: Option<DeviceInfo>,
+    /// The steps of this run, in order.
+    pub phases: Vec<Phase>,
     pub phases_completed: Vec<Phase>,
     /// Steps that ran but had too little data to judge (or found a part
     /// that registered nothing).
     pub untested: Vec<Phase>,
+    /// Every step without a result, stopped ones included, and why.
+    pub undecided: Vec<UndecidedSteps>,
+    /// Steps left out because the user said they do not apply to this device
+    /// (`Config::include_scroll`, `Config::include_lift`): a trackball cannot
+    /// be lifted, some devices have no wheel. They do not rule out a Healthy
+    /// verdict, but whoever shows it must name them.
+    pub left_out: Vec<Phase>,
     pub aborted: bool,
     /// False when timestamps came from a frame-rate-limited source, in which
     /// case the timing-based checks were skipped.
@@ -242,13 +338,166 @@ impl Report {
         self.step_ran(phase) && !self.untested.contains(&phase)
     }
 
+    pub fn step_state(&self, phase: Phase) -> StepState {
+        if self.untested.contains(&phase) {
+            StepState::Undecided
+        } else if self.step_ran(phase) {
+            StepState::Judged
+        } else {
+            StepState::NotFinished
+        }
+    }
+
+    // What to print around the findings. The GUI, the CLI and the exports
+    // all take these lines from here, so they cannot disagree.
+
+    /// Nothing was found, but the timing checks could not be made.
+    pub fn is_limited(&self) -> bool {
+        self.verdict == Verdict::Healthy && !self.timing_reliable
+    }
+
+    /// The verdict in words. "Healthy" is only said when every check ran.
+    pub fn headline(&self) -> &'static str {
+        if self.is_limited() {
+            "No fault found (limited check)"
+        } else {
+            self.verdict.label()
+        }
+    }
+
+    /// `Mouse: G502 HERO Gaming Mouse (046D:C08B, USB)`.
+    pub fn device_line(&self) -> Option<String> {
+        self.device
+            .as_ref()
+            .map(|device| format!("Mouse: {}", device.label()))
+    }
+
+    /// `3 of 5 steps gave a result in 61 s`.
+    pub fn steps_line(&self) -> String {
+        let judged = self.phases.iter().filter(|&&p| self.step_judged(p));
+        format!(
+            "{} of {} steps gave a result in {:.0} s{}",
+            judged.count(),
+            self.phases.len(),
+            self.duration_secs,
+            if self.aborted { " (stopped early)" } else { "" }
+        )
+    }
+
+    /// The steps the user left out, with the reason they gave.
+    pub fn left_out_line(&self) -> Option<String> {
+        let steps: Vec<String> = self
+            .left_out
+            .iter()
+            .map(|&phase| {
+                let reason = match phase {
+                    Phase::Scroll => " (you said this device has none)",
+                    Phase::Lift => " (you said this device cannot be lifted)",
+                    _ => "",
+                };
+                format!("{}{}", phase.title(), reason)
+            })
+            .collect();
+        (!steps.is_empty()).then(|| format!("Left out: {}", steps.join(", ")))
+    }
+
+    /// One line for every step without a result (or several with the same
+    /// reason): `Not decided: Button clicks - no right clicks ...`.
+    pub fn undecided_lines(&self) -> Vec<String> {
+        self.undecided
+            .iter()
+            .map(|u| format!("Not decided: {} - {}", self.step_names(&u.steps), u.reason))
+            .collect()
+    }
+
+    /// The steps a finding is about, to print beside its title: its own, and
+    /// undecided ones that have no finding because this one explains them.
+    pub fn finding_steps(&self, finding: &Finding) -> String {
+        let explained_here = |step: &&Phase| {
+            **step == finding.phase
+                || !self
+                    .findings
+                    .iter()
+                    .any(|f| f.undecided && f.phase == **step)
+        };
+        let group = self
+            .undecided
+            .iter()
+            .find(|u| finding.undecided && u.steps.contains(&finding.phase));
+        match group {
+            Some(u) => {
+                let steps: Vec<Phase> = u.steps.iter().filter(explained_here).copied().collect();
+                self.step_names(&steps)
+            }
+            None => finding.phase.title().to_string(),
+        }
+    }
+
+    fn step_names(&self, steps: &[Phase]) -> String {
+        if steps.len() > 1 && steps.len() == self.phases.len() {
+            return "every step".to_string();
+        }
+        let titles: Vec<&str> = steps.iter().map(|p| p.title()).collect();
+        titles.join(", ")
+    }
+
+    /// The findings in the groups they are shown in, worst first; empty
+    /// groups are left out.
+    pub fn finding_groups(&self) -> Vec<(&'static str, Severity, Vec<&Finding>)> {
+        [
+            ("Faults", Severity::Critical, false),
+            ("Warnings", Severity::Warning, false),
+            ("Not decided", Severity::Info, true),
+            ("Notes", Severity::Info, false),
+        ]
+        .into_iter()
+        .map(|(heading, severity, undecided)| {
+            let group: Vec<&Finding> = self
+                .findings
+                .iter()
+                .filter(|f| {
+                    f.severity == severity
+                        && (severity != Severity::Info || f.undecided == undecided)
+                })
+                .collect();
+            (heading, severity, group)
+        })
+        .filter(|(_, _, group)| !group.is_empty())
+        .collect()
+    }
+
+    /// What no run of this check-up says anything about.
+    pub fn not_covered_line(&self) -> String {
+        let m = &self.metrics;
+        let clicked: Vec<&str> = [("left", m.left_clicks), ("right", m.right_clicks)]
+            .into_iter()
+            .filter(|&(_, clicks)| clicks > 0)
+            .map(|(name, _)| name)
+            .collect();
+        // Which other buttons a mouse has is not known, so none is named
+        let buttons = if m.other_clicks > 0 {
+            "any button you did not click".to_string()
+        } else if clicked.is_empty() {
+            "every button".to_string()
+        } else {
+            format!("every button except {}", clicked.join(" and "))
+        };
+        format!(
+            "Not covered: DPI accuracy, angle snapping and acceleration (each has its own test), click latency, and {}.",
+            buttons
+        )
+    }
+
     // The headline numbers, `None` where the check was not run or had too
     // little data: a 0 there would read as a measured pass.
 
-    /// Stutters as a percentage of the timed movement intervals.
+    /// Stutters as a percentage of the timed movement intervals. They are
+    /// timed whenever the rate is, even if a stop in the movement leaves the
+    /// step undecided.
     pub fn stutter_rate_percent(&self) -> Option<f64> {
-        self.step_judged(Phase::Movement)
-            .then_some(self.metrics.stutter_rate_percent)
+        self.metrics
+            .polling_hz
+            .map(|_| self.metrics.stutter_rate_percent)
     }
 
     /// Switch bounces, judged only on device timestamps.
@@ -278,6 +527,13 @@ impl Report {
         let notches = self.metrics.scroll_up + self.metrics.scroll_down;
         (self.timing_reliable && self.step_ran(Phase::Scroll) && notches > 0)
             .then_some(self.metrics.scroll_reversals)
+    }
+
+    /// Notches that came alone, the wrong way, during a turn, judged only
+    /// when [`Self::scroll_reversals`] are.
+    pub fn scroll_lone_reversals(&self) -> Option<usize> {
+        self.scroll_reversals()
+            .map(|_| self.metrics.scroll_lone_reversals)
     }
 
     /// Cursor jumps on lift, when the lift step had something to judge.
@@ -327,8 +583,9 @@ pub struct Config {
     /// (between reports of a saturated pair, see
     /// `polling::is_saturated_pair`) are recorded...
     pub movement_target_intervals: usize,
-    /// ... and once this many seconds of fast movement are recorded, so a
-    /// 2-8 kHz mouse is not judged on a fraction of a second.
+    /// ... and once this many seconds of fast movement are recorded: a link
+    /// that drops out every few seconds shows only then, and one late report
+    /// does not weigh more than it should.
     pub movement_target_secs: f64,
     /// Below this many fast-movement intervals the movement phase is
     /// inconclusive...
@@ -336,20 +593,35 @@ pub struct Config {
     /// ... and below this many seconds of fast movement.
     pub movement_min_secs: f64,
     pub clicks_secs: f64,
+    /// The click step goes on past `clicks_secs` until no button was pressed
+    /// for this long...
+    pub clicks_idle_secs: f64,
+    /// ... but no longer than this.
+    pub clicks_max_secs: f64,
+    /// Seconds without a press or release before the step ends on its
+    /// targets: the last click can still bounce.
+    pub clicks_settle_secs: f64,
     pub clicks_target_left: usize,
     pub clicks_target_right: usize,
+    /// Fewer clicks than these say nothing about a switch.
     pub clicks_min_left: usize,
+    pub clicks_min_right: usize,
     pub scroll_secs: f64,
     pub scroll_target_each: usize,
+    /// Fewer notches than this in a direction say nothing about it.
+    pub scroll_min_each: usize,
     pub lift_secs: f64,
     /// Two presses of the same button closer than this are switch bounce.
     pub bounce_threshold_ms: f64,
     /// A press that follows the previous release of the same button within
-    /// this gap is switch bounce (the contact re-closing as it opens).
+    /// this gap is switch bounce (the contact re-closing as it opens). Both
+    /// only when one of the two presses is much shorter than a usual click
+    /// (see `analysis::clicks`).
     pub bounce_gap_ms: f64,
     /// A press shorter than this cannot be a human click.
     pub micro_press_ms: f64,
-    /// A press held longer than this, when told to click normally, is sticky.
+    /// A press held longer than this, when told to click normally, is long,
+    /// and sticky when it is out of line with the button's other clicks.
     pub sticky_threshold_ms: f64,
     /// A button still down for this long at the end of the phase is stuck.
     pub stuck_threshold_ms: f64,
@@ -377,7 +649,11 @@ pub struct Config {
     pub rest_spread_windows: usize,
     /// A direction change within this many ms of the previous notch is a skip.
     pub scroll_reversal_ms: f64,
-    /// Whether to run the lift-off phase at all. Lift-off jumps are judged
+    /// Whether to run the scroll phase at all: false for a device without a
+    /// wheel.
+    pub include_scroll: bool,
+    /// Whether to run the lift-off phase at all: false for a device that
+    /// cannot be lifted (trackball, pointing stick). Lift-off jumps are judged
     /// with the rules in `analysis::liftoff`.
     pub include_lift: bool,
     /// The mouse's DPI, used to turn lift-off motion into mm. `None` when
@@ -385,6 +661,25 @@ pub struct Config {
     /// so, and jumps found then make the step inconclusive rather than a
     /// warning, since at a higher DPI they may be ordinary set-down shifts.
     pub dpi: Option<f64>,
+    /// The mouse under test, copied to the report so a result can be told
+    /// from another mouse's. It changes nothing in how the run is judged.
+    pub device: Option<DeviceInfo>,
+}
+
+impl Config {
+    /// What to do in `phase`, for this device: a trackball or pointing stick
+    /// (`include_lift` off) is not moved about to move the cursor.
+    pub fn instruction(&self, phase: Phase) -> &'static str {
+        match phase {
+            Phase::Rest if !self.include_lift => {
+                "Take your hand off the device and do not touch it or the desk."
+            }
+            Phase::Movement if !self.include_lift => {
+                "Keep the cursor moving in brisk, wide circles: roll the ball or push the stick. Keep it moving until this step ends."
+            }
+            _ => phase.instruction(),
+        }
+    }
 }
 
 impl Default for Config {
@@ -396,15 +691,20 @@ impl Default for Config {
             rest_secs: 5.0,
             movement_secs: 12.0,
             movement_target_intervals: 3000,
-            movement_target_secs: 3.0,
+            movement_target_secs: 10.0,
             movement_min_intervals: 200,
             movement_min_secs: 1.0,
             clicks_secs: 20.0,
+            clicks_idle_secs: 4.0,
+            clicks_max_secs: 45.0,
+            clicks_settle_secs: 0.1,
             clicks_target_left: 20,
-            clicks_target_right: 5,
-            clicks_min_left: 5,
+            clicks_target_right: 10,
+            clicks_min_left: 10,
+            clicks_min_right: 2,
             scroll_secs: 12.0,
             scroll_target_each: 10,
+            scroll_min_each: 5,
             lift_secs: 10.0,
             bounce_threshold_ms: 50.0,
             bounce_gap_ms: 25.0,
@@ -412,13 +712,15 @@ impl Default for Config {
             sticky_threshold_ms: 250.0,
             stuck_threshold_ms: 1000.0,
             stutter_multiplier: 2.5,
-            min_stutter_gap_ms: 2.0,
+            min_stutter_gap_ms: MIN_STUTTER_GAP_MS,
             unstable_fraction: 0.5,
             timing_jitter_ms: 0.5,
             rest_spread_windows: 3,
             scroll_reversal_ms: 60.0,
+            include_scroll: true,
             include_lift: true,
             dpi: None,
+            device: None,
         }
     }
 }
@@ -444,46 +746,31 @@ enum State {
     Finished,
 }
 
-const BUTTONS: usize = 6;
-
-fn button_index(b: MouseButton) -> usize {
-    match b {
-        MouseButton::Left => 0,
-        MouseButton::Right => 1,
-        MouseButton::Middle => 2,
-        MouseButton::Side => 3,
-        MouseButton::Extra => 4,
-        MouseButton::Unknown => 5,
-    }
-}
-
-fn button_name(i: usize) -> &'static str {
-    ["left", "right", "middle", "side", "extra", "unknown"][i.min(5)]
-}
-
-/// Fewer reports than a 60 Hz screen shows frames: the pointer moves in
-/// visible steps whatever the connection. A healthy Bluetooth link (15 ms at
-/// most, 67 Hz) stays above it.
-const CHOPPY_POLLING_HZ: u32 = 60;
-
 /// Severity, title and detail for a measured report rate below what a USB
-/// mouse uses, or None when the rate is normal for any mouse.
-fn low_polling_finding(hz: u32) -> Option<(Severity, &'static str, String)> {
+/// mouse uses, or None when the rate is normal for any mouse. `usb`: the
+/// mouse is known to be on a USB port.
+fn low_polling_finding(hz: u32, usb: bool) -> Option<(Severity, &'static str, String)> {
     if hz < CHOPPY_POLLING_HZ {
         Some((
             Severity::Warning,
             "Very low polling rate",
             format!(
-                "{} Hz is fewer reports than a 60 Hz screen shows frames, so the pointer moves in visible steps. A Bluetooth mouse normally reports at 67-133 Hz: this slow, it is likely in a power-saving mode (charge it) or the computer set up a slow Bluetooth connection. A USB mouse should report 125 Hz or more: check the polling rate in its software and try another USB port.",
-                hz
+                "{} Hz is fewer reports than a 60 Hz screen shows frames, so the pointer moves in visible steps. {}A USB mouse should report 125 Hz or more: {}check the polling rate in its software and try another USB port.",
+                hz,
+                if usb {
+                    ""
+                } else {
+                    "A Bluetooth mouse normally reports at 67-133 Hz: this slow, it is likely in a power-saving mode (charge it) or the computer set up a slow Bluetooth connection (re-pair it). "
+                },
+                if usb { "charge it if it has a battery, " } else { "" }
             ),
         ))
-    } else if hz < USB_MIN_POLLING_HZ {
+    } else if hz < USB_MIN_POLLING_HZ && !usb {
         Some((
             Severity::Info,
-            "Low polling rate (normal for Bluetooth)",
+            "Low polling rate",
             format!(
-                "{} Hz is normal for a Bluetooth mouse, which reports once per connection interval (about 67-133 Hz). A USB mouse, wired or with a receiver, should report 125 Hz or more: if this is one, check the polling rate in its software and try another USB port.",
+                "{} Hz is normal for a Bluetooth mouse, which reports once per connection interval (about 67-133 Hz), and for one on a PS/2 port (100 Hz). A USB mouse, wired or with a receiver, should report 125 Hz or more: if this is one, check the polling rate in its software and try another USB port.",
                 hz
             ),
         ))
@@ -492,12 +779,96 @@ fn low_polling_finding(hz: u32) -> Option<(Severity, &'static str, String)> {
     }
 }
 
-/// Switch bounces in one run at which the switch is failing. Neither a
-/// finger nor a healthy switch can re-press within the bounce gaps
-/// (`Config::bounce_gap_ms`, `Config::bounce_threshold_ms`), but one or two
-/// can be a fluke, so they ask for a re-test, as scroll skips do
-/// (`scroll::SKIP_FAULT_COUNT`). Every test that counts bounces (Auto
-/// Diagnostics, the GUI and CLI Double-Click tests) uses this rule.
+/// A DPI at which a mouse moved briskly fills every report at 8 kHz.
+const HIGH_RATE_DPI: f64 = 1600.0;
+
+/// An interval of fast movement in the movement step.
+#[derive(Debug)]
+struct TimedInterval {
+    interval: FastInterval,
+    /// Counts in the smaller of its two reports, to leave out the small
+    /// reports around a brief stop.
+    smaller: f64,
+    /// Intervals of up to a poll seen before it, fast or not.
+    all_before: usize,
+}
+
+/// The report rate is unsteady when more than this percentage of the
+/// intervals are off the typical one...
+const MAX_UNSTABLE_PERCENT: f64 = 10.0;
+/// ... or this, over Bluetooth, while hardly any report is missing. A mouse
+/// that makes 125 reports a second skips one event in fifteen of a 7.5 ms
+/// connection, and an ordinary link misses a few more.
+const MAX_UNSTABLE_PERCENT_BLUETOOTH: f64 = 20.0;
+
+const DROPOUT_ADVICE: &str = "The connection is dropping out: move a wireless receiver closer and away from USB 3 ports and cables, charge the mouse, re-pair a Bluetooth mouse, or try another USB port, hub or cable.";
+
+/// `text` to go on a sentence with.
+fn lower_first(text: &str) -> String {
+    let mut chars = text.chars();
+    chars
+        .next()
+        .map(|c| c.to_lowercase().chain(chars).collect())
+        .unwrap_or_default()
+}
+
+/// "Once" or "3 times".
+fn times(n: usize) -> String {
+    if n == 1 {
+        "Once".to_string()
+    } else {
+        format!("{} times", n)
+    }
+}
+
+fn longest(gaps: &[f64]) -> f64 {
+    gaps.iter().copied().fold(0.0, f64::max)
+}
+
+/// "250 ms" or "200-1200 ms".
+fn ms_range(gaps: &[f64]) -> String {
+    let longest = longest(gaps).round();
+    let shortest = gaps.iter().copied().fold(f64::MAX, f64::min).round();
+    if shortest < longest {
+        format!("{:.0}-{:.0} ms", shortest, longest)
+    } else {
+        format!("{:.0} ms", longest)
+    }
+}
+
+/// What the gaps of the movement step were (lengths in ms).
+#[derive(Default)]
+struct JudgedGaps {
+    caught_up: Vec<f64>,
+    lost: Vec<f64>,
+    abrupt: Vec<f64>,
+    /// How many of the abrupt ones no hand can have made without lifting the
+    /// mouse (see `GapKind::CutOff`).
+    cut_off: usize,
+    /// Those of up to a second that were taken for the hand stopping.
+    stops: Vec<f64>,
+    /// Whether at this rate a freeze that loses the movement can be told
+    /// from a hard stop.
+    certain: bool,
+}
+
+/// What the intervals of the fast movement showed.
+struct Timed<'a> {
+    /// Late reports (or deliveries, see `unit`)...
+    stutters: usize,
+    /// ... of this many intervals.
+    intervals: usize,
+    unit: &'a str,
+    /// The longest interval (ms).
+    worst: f64,
+    lost_percent: f64,
+}
+
+/// Switch bounces in one run at which the switch is failing. A healthy
+/// switch does not split clicks (see `analysis::clicks`), but one or two can
+/// be a fluke or a very fast finger, so they ask for a re-test, as scroll
+/// skips do (`scroll::SKIP_FAULT_COUNT`). Every test that counts bounces
+/// (Auto Diagnostics, the GUI and CLI Double-Click tests) uses this rule.
 pub const CONFIRMED_BOUNCES: usize = 3;
 
 /// What a number of switch bounces in one run means.
@@ -518,29 +889,50 @@ pub fn bounce_verdict(bounces: usize) -> BounceVerdict {
     }
 }
 
-/// Rest movement (counts) below which it is ordinary sensor noise.
-const REST_NOISE_COUNTS: f64 = 3.0;
-
 /// Title of the finding [`AutoTest::input_lost`] adds once per step.
 const INPUT_LOST_TITLE: &str = "Input lost during the step";
+/// ... and what the line under the verdict says of it.
+const INPUT_LOST_REASON: &str = "input from the mouse stopped (it was unplugged, its link dropped out, or another input was chosen).";
 
-/// Movement seen in one second of the rest phase.
-#[derive(Debug, Default, Clone, Copy)]
-struct RestSecond {
-    reports: usize,
-    distance: f64,
+/// How to get the checks that need raw input.
+pub fn raw_input_advice(os: &str) -> &'static str {
+    match os {
+        "linux" | "windows" => "To run what needs raw input, set Measure on the Dashboard to Auto or to your mouse and click with it: the input source must read RAW INPUT. If it does not, the Dashboard says why.",
+        _ => "This system gives programs no more precise input, so what needs raw input can only be run on Linux or Windows.",
+    }
 }
 
-#[derive(Debug, Default)]
-struct ButtonState {
-    pressed_at: Option<f64>,
-    last_press: Option<f64>,
-    last_release: Option<f64>,
-    presses: usize,
-    releases: usize,
-    bounces: usize,
-    micro_presses: usize,
-    sticky: usize,
+/// The part of a finding that fits on one line under the verdict: whole
+/// sentences from its start, or its title when even the first is too long.
+fn short_reason(f: &Finding) -> String {
+    const MAX_CHARS: usize = 170;
+    let mut end = 0;
+    let mut chars = f.detail.char_indices().peekable();
+    while let Some((at, c)) = chars.next() {
+        let next_is_space = chars.peek().is_none_or(|&(_, next)| next == ' ');
+        if c == '.' && next_is_space {
+            if f.detail[..=at].chars().count() > MAX_CHARS {
+                break;
+            }
+            end = at + 1;
+        }
+    }
+    if end == 0 {
+        format!("{} (see below).", uncapitalised(&f.title))
+    } else {
+        uncapitalised(&f.detail[..end])
+    }
+}
+
+/// `text` to go on after a dash. Names and abbreviations keep their capital.
+fn uncapitalised(text: &str) -> String {
+    let mut chars = text.chars();
+    match (chars.next(), chars.clone().next()) {
+        (Some(first), Some(second)) if !second.is_uppercase() => {
+            first.to_lowercase().chain(chars).collect()
+        }
+        _ => text.to_string(),
+    }
 }
 
 /// The diagnostics state machine.
@@ -556,44 +948,39 @@ pub struct AutoTest {
     phases_completed: Vec<Phase>,
     report: Option<Report>,
     /// Phases whose data was too thin to judge (or that found a part which
-    /// registered nothing); any entry rules out a Healthy verdict.
+    /// registered nothing); any entry rules out a Healthy verdict. Push the
+    /// phase just before the finding that says why: `push` then marks it.
     untested: Vec<Phase>,
+    /// How many entries of `untested` have such a finding.
+    explained: usize,
+    /// Events seen in the rest step (settling time included), and after it.
+    rest_events: usize,
+    active_events: usize,
+    /// Movement seen in any step.
+    motion_seen: bool,
     // Rest
-    rest_distance: f64,
-    rest_seconds: Vec<RestSecond>,
+    rest: RestRecording,
     // Movement
     /// Time and counts of the previous motion report.
     last_move: Option<(f64, i32, i32)>,
     /// Intervals (up to a poll) between consecutive reports that form a
-    /// saturated pair...
-    fast_intervals_ms: Vec<f64>,
-    /// ... with the size (counts) of the smaller of the two reports and of
-    /// the later one, to leave out the small reports around a brief stop.
-    fast_sizes: Vec<(f64, f64)>,
-    /// Longer gaps between the reports of a saturated pair or a
-    /// `stutter::turned_gap`, up to `MAX_FREEZE_MS`, with the sizes of the
-    /// smaller report and of the later one: a stop, a lift or a freeze, told
-    /// apart by those sizes once the median is known (see
-    /// `stutter::is_freeze`).
-    long_gaps: Vec<(f64, f64, f64)>,
-    /// Motion reports seen in the movement step, numbering them for...
-    move_reports: usize,
-    /// ... the reports around each long gap, and the gaps whose four
-    /// reports are known, judged as dropouts once the median is known (see
-    /// `stutter::is_dropout`).
-    gap_edges: GapEdgeTracker,
-    dropout_gaps: Vec<GapEdges>,
+    /// saturated pair, and all intervals up to a poll (ms).
+    fast: Vec<TimedInterval>,
+    /// Whether the last report ended one of them.
+    last_was_fast: bool,
+    all_ms: Vec<f64>,
+    /// Gaps longer than a poll, judged once the usual speed is known: a
+    /// stop, a lift or a freeze (see `stutter::judge_gap`).
+    gap_tracker: GapTracker,
+    gaps: Vec<Gap>,
     /// Reports pinned at the report format's limit.
     clip: ClipCheck,
-    /// Running sum of `fast_intervals_ms`, checked on every report.
+    /// Running sum of the `fast` intervals, checked on every report.
     fast_total_ms: f64,
-    /// All report intervals, for the "move faster" hint.
-    all_intervals: usize,
     movement_pauses: usize,
     // Clicks
-    buttons: Vec<ButtonState>,
-    holds_ms: Vec<f64>,
-    min_press_interval_ms: Option<f64>,
+    /// The click tests' record of every button, so all judge alike.
+    clicks: ClickLog,
     // Scroll
     /// The Scroll Wheel test's checker, so both count skips alike.
     wheel: WheelCheck,
@@ -610,14 +997,17 @@ impl AutoTest {
             phases.push(Phase::Movement);
         }
         phases.push(Phase::Clicks);
-        phases.push(Phase::Scroll);
+        if cfg.include_scroll {
+            phases.push(Phase::Scroll);
+        }
         // Lift-off sums raw sensor counts over the first 100 ms of motion and
         // converts them to mm with the DPI; per-frame, OS-accelerated pointer
         // deltas cannot be judged that way.
         if cfg.include_lift && cfg.timing_reliable {
             phases.push(Phase::Lift);
         }
-        let wheel = WheelCheck::with_thresholds(cfg.scroll_reversal_ms, cfg.scroll_target_each);
+        let wheel = WheelCheck::with_config(&cfg);
+        let clicks = ClickLog::new(&cfg);
         Self {
             cfg,
             phases,
@@ -629,22 +1019,21 @@ impl AutoTest {
             phases_completed: Vec::new(),
             report: None,
             untested: Vec::new(),
-            rest_distance: 0.0,
-            rest_seconds: Vec::new(),
+            explained: 0,
+            rest_events: 0,
+            active_events: 0,
+            motion_seen: false,
+            rest: RestRecording::default(),
             last_move: None,
-            fast_intervals_ms: Vec::new(),
-            fast_sizes: Vec::new(),
-            long_gaps: Vec::new(),
-            move_reports: 0,
-            gap_edges: GapEdgeTracker::new(),
-            dropout_gaps: Vec::new(),
+            fast: Vec::new(),
+            last_was_fast: false,
+            all_ms: Vec::new(),
+            gap_tracker: GapTracker::new(MAX_JUDGED_GAP_MS),
+            gaps: Vec::new(),
             clip: ClipCheck::new(),
             fast_total_ms: 0.0,
-            all_intervals: 0,
             movement_pauses: 0,
-            buttons: (0..BUTTONS).map(|_| ButtonState::default()).collect(),
-            holds_ms: Vec::new(),
-            min_press_interval_ms: None,
+            clicks,
             wheel,
             lift: None,
             lift_tally: LiftTally::default(),
@@ -702,15 +1091,33 @@ impl AutoTest {
         &self.findings
     }
 
+    /// Whether a step that has ended gave no result.
+    pub fn step_undecided(&self, phase: Phase) -> bool {
+        self.untested.contains(&phase)
+    }
+
     /// Feed one input event that happened at time `t` (seconds).
     pub fn feed(&mut self, t: f64, event: &MouseEvent) {
         self.now = self.now.max(t);
+        // The click step waits a moment after its last click: an event after
+        // that belongs to the next step.
+        if let State::Running { index, phase_start } = self.state {
+            if self.phases[index] == Phase::Clicks {
+                self.advance_if_done(index, phase_start);
+            }
+        }
         let (index, phase_start) = match self.state {
             State::Running { index, phase_start } => (index, phase_start),
             _ => return,
         };
         let phase = self.phases[index];
         let elapsed = t - phase_start;
+        self.motion_seen |= matches!(*event, MouseEvent::Move { dx, dy } if dx != 0 || dy != 0);
+        if phase == Phase::Rest {
+            self.rest_events += 1;
+        } else {
+            self.active_events += 1;
+        }
         match phase {
             Phase::Rest => self.feed_rest(elapsed, event),
             Phase::Movement => self.feed_movement(t, event),
@@ -731,6 +1138,9 @@ impl AutoTest {
         let Some(phase) = self.current_phase() else {
             return;
         };
+        // A release that came meanwhile is lost: a button that was down is no
+        // stuck switch, and the first movement afterwards is no jump
+        self.input_gap(self.now);
         if self
             .findings
             .iter()
@@ -760,11 +1170,8 @@ impl AutoTest {
     /// of the first event after the gap.
     pub fn input_gap(&mut self, t: f64) {
         self.last_move = None;
-        for st in &mut self.buttons {
-            st.pressed_at = None;
-            st.last_press = None;
-            st.last_release = None;
-        }
+        self.gap_tracker.break_continuity();
+        self.clicks.input_gap();
         if self.lift.is_some() {
             let (dpi, _) = self.lift_dpi();
             self.lift = Some(LiftDetector::new(dpi).watching_from(t));
@@ -810,9 +1217,21 @@ impl AutoTest {
         match phase {
             Phase::Rest => self.cfg.rest_settle_secs + self.cfg.rest_secs,
             Phase::Movement => self.cfg.movement_secs,
-            Phase::Clicks => self.cfg.clicks_secs,
+            Phase::Clicks => self.clicks_time_limit(),
             Phase::Scroll => self.cfg.scroll_secs,
             Phase::Lift => self.cfg.lift_secs,
+        }
+    }
+
+    /// Somebody still clicking is still following the instruction, so the
+    /// click step waits for them.
+    fn clicks_time_limit(&self) -> f64 {
+        let shortest = self.cfg.clicks_secs;
+        match (self.state, self.clicks.last_press()) {
+            (State::Running { phase_start, .. }, Some((t, _))) => (t - phase_start
+                + self.cfg.clicks_idle_secs)
+                .clamp(shortest, self.cfg.clicks_max_secs.max(shortest)),
+            _ => shortest,
         }
     }
 
@@ -830,31 +1249,50 @@ impl AutoTest {
                 },
             ),
             Phase::Movement => {
-                let n = self.fast_intervals_ms.len();
+                let n = self.fast.len();
                 let progress = (n as f64 / self.cfg.movement_target_intervals as f64)
                     .min(self.fast_secs() / self.cfg.movement_target_secs);
-                let hz = rate_hz(&self.fast_intervals_ms, 20)
-                    .map(|h| format!("~{} Hz", h))
+                // The latest few seconds are enough to show, at any rate
+                let recent = &self.fast[n.saturating_sub(2000)..];
+                let all = recent.first().map_or(0, |f| f.all_before);
+                let intervals: Vec<FastInterval> = recent.iter().map(|f| f.interval).collect();
+                let reading = read_rate(&intervals, &self.all_ms[all..], MIN_FAST_INTERVALS);
+                let hz = reading
+                    .map(|r| match r.delivered_apart() {
+                        Some(delivered) => format!("~{:.0} reports/s", delivered),
+                        None => format!("~{} Hz", r.poll_hz()),
+                    })
                     .unwrap_or_else(|| "measuring...".to_string());
                 // Most reports too slow to time: tell the user while they can
                 // still do something about it.
-                let hint = if self.all_intervals >= 50 && n * 2 < self.all_intervals {
-                    " - move faster"
+                let seen = self.all_ms.len();
+                let too_slow = seen >= 50 && n * 2 < seen;
+                let hint = if too_slow || (reading.is_none() && n >= MIN_FAST_INTERVALS) {
+                    let mut latest = self.all_ms[seen.saturating_sub(200)..].to_vec();
+                    if median_in_place(&mut latest).is_some_and(|ms| ms < 0.4) {
+                        " - move faster, or raise the DPI to 1600 or more"
+                    } else {
+                        " - move faster"
+                    }
                 } else {
                     ""
                 };
                 (progress, format!("{} fast reports, {}{}", n, hz, hint))
             }
             Phase::Clicks => {
-                let l = self.buttons[0].releases;
-                let r = self.buttons[1].releases;
+                let l = self.clicks.clicks(MouseButton::Left);
+                let r = self.clicks.clicks(MouseButton::Right);
                 let p = (l as f64 / self.cfg.clicks_target_left as f64)
                     .min(r as f64 / self.cfg.clicks_target_right as f64);
                 (
                     p,
                     format!(
-                        "Left {}/{}, right {}/{}",
-                        l, self.cfg.clicks_target_left, r, self.cfg.clicks_target_right
+                        "Left {}/{}, right {}/{}{}",
+                        l,
+                        self.cfg.clicks_target_left,
+                        r,
+                        self.cfg.clicks_target_right,
+                        self.other_clicks_detail()
                     ),
                 )
             }
@@ -882,12 +1320,19 @@ impl AutoTest {
         match phase {
             Phase::Rest | Phase::Lift => false,
             Phase::Movement => {
-                self.fast_intervals_ms.len() >= self.cfg.movement_target_intervals
+                self.fast.len() >= self.cfg.movement_target_intervals
                     && self.fast_secs() >= self.cfg.movement_target_secs
             }
             Phase::Clicks => {
-                self.buttons[0].releases >= self.cfg.clicks_target_left
-                    && self.buttons[1].releases >= self.cfg.clicks_target_right
+                // Without precise times bounce is not judged: no need to wait
+                let settled = !self.cfg.timing_reliable
+                    || self
+                        .clicks
+                        .last_edge()
+                        .is_none_or(|t| self.now - t >= self.cfg.clicks_settle_secs);
+                settled
+                    && self.clicks.clicks(MouseButton::Left) >= self.cfg.clicks_target_left
+                    && self.clicks.clicks(MouseButton::Right) >= self.cfg.clicks_target_right
             }
             Phase::Scroll => {
                 self.metrics.scroll_up >= self.cfg.scroll_target_each
@@ -917,6 +1362,7 @@ impl AutoTest {
     }
 
     fn finish(&mut self, aborted: bool) {
+        let covered = self.settle_undecided(aborted);
         let has_critical = self
             .findings
             .iter()
@@ -941,26 +1387,46 @@ impl AutoTest {
         } else {
             Verdict::Healthy
         };
-        if !self.cfg.timing_reliable {
-            self.findings.push(Finding {
-                severity: Severity::Info,
-                phase: Phase::Movement,
-                title: "Timing checks skipped".to_string(),
-                detail: "Raw input is not available, so only checks that need neither precise report timing nor raw sensor counts were run (phantom input at rest, buttons and wheel directions registering, stuck or sticky buttons). Polling rate, stutters, switch bounce, very short presses, scroll-wheel skips and lift-off jumps were NOT tested.".to_string(),
-            });
-        }
+        let undecided = self.undecided_steps(&covered);
         let mut findings = self.findings.clone();
-        findings.sort_by_key(|f| std::cmp::Reverse(f.severity));
+        if !self.cfg.timing_reliable {
+            // First among the notes: it limits what all the others mean
+            findings.insert(
+                0,
+                Finding {
+                    severity: Severity::Info,
+                    phase: Phase::Movement,
+                    title: "Timing checks skipped".to_string(),
+                    detail: format!(
+                        "Raw input is not available, so only checks that need neither precise report timing nor raw sensor counts were run (phantom input at rest, buttons and wheel directions registering, stuck or sticky buttons). Polling rate, stutters, switch bounce, very short presses, scroll-wheel skips and lift-off jumps were NOT tested. {}",
+                        raw_input_advice(std::env::consts::OS)
+                    ),
+                    undecided: false,
+                },
+            );
+        }
+        findings.sort_by_key(|f| (std::cmp::Reverse(f.severity), !f.undecided));
         self.report = Some(Report {
             verdict,
             findings,
             metrics: self.metrics.clone(),
+            device: self.cfg.device.clone(),
+            phases: self.phases.clone(),
             phases_completed: self.phases_completed.clone(),
             untested: {
                 let mut untested = self.untested.clone();
                 untested.dedup();
                 untested
             },
+            undecided,
+            left_out: [
+                (Phase::Scroll, self.cfg.include_scroll),
+                (Phase::Lift, self.cfg.include_lift),
+            ]
+            .into_iter()
+            .filter(|&(_, included)| !included)
+            .map(|(phase, _)| phase)
+            .collect(),
             aborted,
             timing_reliable: self.cfg.timing_reliable,
             duration_secs: self.now - self.started_at,
@@ -968,49 +1434,150 @@ impl AutoTest {
         self.state = State::Finished;
     }
 
+    /// Now that the whole run is known, drop what the single steps could
+    /// only guess at: a step that saw no click says the button may be dead,
+    /// but not when the mouse was gone or never sent anything at all.
+    /// Returns the steps that one finding (on the first of them) now speaks
+    /// for, if any.
+    fn settle_undecided(&mut self, aborted: bool) -> Vec<Phase> {
+        let lost: Vec<Phase> = self
+            .findings
+            .iter()
+            .filter(|f| f.title == INPUT_LOST_TITLE)
+            .map(|f| f.phase)
+            .collect();
+        // "Perfectly still" is no result of a mouse that was not there
+        let unseen_at_rest = lost.contains(&Phase::Rest) && self.metrics.rest_move_events == 0;
+        self.findings.retain(|f| {
+            f.title == INPUT_LOST_TITLE
+                || f.severity != Severity::Info
+                || !(f.undecided && lost.contains(&f.phase)
+                    || unseen_at_rest && f.phase == Phase::Rest)
+        });
+        if aborted || !lost.is_empty() {
+            return Vec::new();
+        }
+        let steps = |cover: &dyn Fn(Phase) -> bool| -> Vec<Phase> {
+            self.phases.iter().copied().filter(|&p| cover(p)).collect()
+        };
+        let (covered, title, detail) = if self.active_events == 0 {
+            // A device that never sent anything was not seen to be still
+            // either; one that did in the rest step was.
+            let silent = self.rest_events == 0;
+            let detail = if !self.cfg.timing_reliable {
+                "Nothing was received during the steps: either nothing was done, or it was done outside this window, where clicks and scrolls are not seen. Run it again with the pointer over this window."
+            } else if silent {
+                "Nothing was received from this device: either it is not the mouse you used, another program has taken it, or nothing was done during the steps. If you did use a mouse, choose its entry and run the check again."
+            } else {
+                "Nothing was received from this device after the first step: either it is not the mouse you used, its connection was lost, or nothing was done. Run the check again and use the mouse as each step asks."
+            };
+            (
+                steps(&|p| silent || p != Phase::Rest),
+                "No input received",
+                detail,
+            )
+        } else if !self.motion_seen && self.phases_completed.contains(&Phase::Movement) {
+            (
+                steps(&|p| matches!(p, Phase::Movement | Phase::Lift)),
+                "No movement received",
+                "Clicks or scrolling arrived, but no movement at all: if you did move it, its sensor may be dead, or it is a virtual machine, remote desktop or tablet pointer. If the pointer follows it outside this test, the sensor works: test the mouse on the computer it is plugged into.",
+            )
+        } else {
+            return Vec::new();
+        };
+        self.findings
+            .retain(|f| f.severity != Severity::Info || !covered.contains(&f.phase));
+        self.untested.retain(|p| !covered.contains(p));
+        self.explained = self.untested.len();
+        self.untested.push(covered[0]);
+        self.push(Severity::Info, covered[0], title, detail.to_string());
+        self.untested.extend(&covered[1..]);
+        let order = |p: &Phase| self.phases.iter().position(|q| q == p);
+        self.untested.sort_by_key(order);
+        covered
+    }
+
+    /// The steps without a result and why, in order. `covered` are the steps
+    /// the finding on the first of them speaks for.
+    fn undecided_steps(&self, covered: &[Phase]) -> Vec<UndecidedSteps> {
+        let mut out: Vec<UndecidedSteps> = Vec::new();
+        for &phase in &self.phases {
+            if covered.iter().skip(1).any(|&p| p == phase) {
+                continue;
+            }
+            let of_step = || self.findings.iter().filter(|f| f.phase == phase);
+            let reasons: Vec<&Finding> = of_step().filter(|f| f.undecided).collect();
+            let reason =
+                match reasons[..] {
+                    [one] if one.title == INPUT_LOST_TITLE => INPUT_LOST_REASON.to_string(),
+                    [one] => short_reason(one),
+                    [_, _, ..] => {
+                        let titles: Vec<String> =
+                            reasons.iter().map(|f| uncapitalised(&f.title)).collect();
+                        format!("{} (see below).", titles.join("; "))
+                    }
+                    [] if self.untested.contains(&phase) => {
+                        match of_step().max_by_key(|f| f.severity) {
+                        Some(f) if f.severity > Severity::Info => {
+                            "a problem was found, but the rest of the step could not be checked (see below).".to_string()
+                        }
+                        Some(f) => format!("{} (see below).", uncapitalised(&f.title)),
+                        None => "too little was recorded.".to_string(),
+                    }
+                    }
+                    [] if self.phases_completed.contains(&phase) => continue,
+                    [] => "not finished, the run was stopped.".to_string(),
+                };
+            match out.last_mut() {
+                Some(last) if last.reason == reason => last.steps.push(phase),
+                _ => out.push(UndecidedSteps {
+                    steps: if covered.first() == Some(&phase) {
+                        covered.to_vec()
+                    } else {
+                        vec![phase]
+                    },
+                    reason,
+                }),
+            }
+        }
+        out
+    }
+
     /// Seconds of fast movement timed so far.
     fn fast_secs(&self) -> f64 {
         self.fast_total_ms / 1000.0
     }
 
-    /// Unit of rest-phase movement: raw sensor counts, or pointer points when
-    /// only the window system's (accelerated) pointer deltas are available.
-    fn move_unit(&self) -> &'static str {
-        if self.cfg.timing_reliable {
-            "counts"
-        } else {
-            "pointer units"
-        }
-    }
-
     fn push(&mut self, severity: Severity, phase: Phase, title: &str, detail: String) {
+        // The first note after a step was entered in `untested` says why
+        let undecided = severity == Severity::Info
+            && self.untested.len() > self.explained
+            && self.untested.last() == Some(&phase);
+        if undecided {
+            self.explained = self.untested.len();
+        }
         self.findings.push(Finding {
             severity,
             phase,
             title: title.to_string(),
             detail,
+            undecided,
         });
     }
 
     // ── Rest ───────────────────────────────────────────────────────────
 
     fn feed_rest(&mut self, elapsed: f64, event: &MouseEvent) {
-        if elapsed < self.cfg.rest_settle_secs {
+        let t = elapsed - self.cfg.rest_settle_secs;
+        if t < 0.0 {
             return;
         }
+        self.rest.event(t, event);
         match event {
             MouseEvent::Move { dx, dy } => {
                 if *dx != 0 || *dy != 0 {
-                    let distance = ((*dx as f64).powi(2) + (*dy as f64).powi(2)).sqrt();
                     self.metrics.rest_move_events += 1;
-                    self.rest_distance += distance;
-                    let second = ((elapsed - self.cfg.rest_settle_secs).floor() as usize)
-                        .min(self.cfg.rest_secs.ceil() as usize);
-                    if self.rest_seconds.len() <= second {
-                        self.rest_seconds.resize(second + 1, RestSecond::default());
-                    }
-                    self.rest_seconds[second].reports += 1;
-                    self.rest_seconds[second].distance += distance;
+                    self.metrics.rest_distance_counts += (*dx as f64).hypot(*dy as f64);
                 }
             }
             MouseEvent::ButtonPress(_) => self.metrics.rest_clicks += 1,
@@ -1019,129 +1586,56 @@ impl AutoTest {
         }
     }
 
+    /// The step is judged by `rest::judge`, as the Jitter tests are.
     fn finalize_rest(&mut self) {
-        self.metrics.rest_distance_counts = self.rest_distance;
-        let moved = |s: &&RestSecond| s.reports > 0;
-        self.metrics.rest_motion_seconds = self.rest_seconds.iter().filter(moved).count();
-        let n = self.metrics.rest_move_events;
-        let d = self.rest_distance;
-        let unit = self.move_unit();
-        // Movement that runs from the start of the step and then stops for
-        // good is the hand still leaving the mouse, however long that took.
-        // Only movement after it can show the sensor moving on its own.
-        let windows_in_step = self.cfg.rest_secs.ceil() as usize;
-        let lead = self
-            .rest_seconds
-            .iter()
-            .take_while(|s| s.reports > 0)
-            .count();
-        // A hand resting on the mouse moves it only now and then, so it can
-        // also leave after a still second: the largest burst is the hand
-        // lifting off when it moved the mouse at least as far as everything
-        // before it and only noise follows it for at least a whole second;
-        // everything before it was the hand too. A noisy sensor's busiest
-        // second is no larger than its noise before it. A burst in the last
-        // second is not excused: it may be the next step started early.
-        let distance = |seconds: &[RestSecond]| seconds.iter().map(|s| s.distance).sum::<f64>();
-        let lift_off = self
-            .rest_seconds
-            .iter()
-            .enumerate()
-            .max_by(|a, b| a.1.distance.total_cmp(&b.1.distance))
-            .filter(|&(i, burst)| {
-                i + 1 < windows_in_step
-                    && burst.distance >= distance(&self.rest_seconds[..i])
-                    && distance(&self.rest_seconds[i + 1..]) < REST_NOISE_COUNTS
-            })
-            .map_or(0, |(i, _)| i + 1);
-        let skip = if lead < windows_in_step { lead } else { 0 }.max(lift_off);
-        let later = &self.rest_seconds[skip.min(self.rest_seconds.len())..];
-        let windows = later.iter().filter(moved).count();
-        let later_reports: usize = later.iter().map(|s| s.reports).sum();
-        let later_distance: f64 = later.iter().map(|s| s.distance).sum();
-        // One burst (the mouse or desk nudged) cannot make a fault by itself,
-        // so severity is judged on the movement outside the largest one.
-        let burst = later.iter().map(|s| s.distance).fold(0.0, f64::max);
-        let spread = later_distance - burst;
-        if n == 0 {
-            self.push(
-                Severity::Info,
-                Phase::Rest,
-                "Sensor perfectly still at rest",
-                "No movement was reported while the mouse was untouched.".to_string(),
-            );
-        } else if d < REST_NOISE_COUNTS {
-            self.push(
-                Severity::Info,
-                Phase::Rest,
-                "Slight sensor noise at rest",
-                format!(
-                    "{} movement report(s) totalling {:.1} {} in {:.0} s. This is within normal sensor noise.",
-                    n, d, unit, self.cfg.rest_secs
-                ),
-            );
-        } else if windows == 0 {
-            self.push(
-                Severity::Info,
-                Phase::Rest,
-                "Movement at the start of the rest step",
-                format!(
-                    "{} movement report(s) totalling {:.1} {} in the first {} second(s) after the {:.0} s allowed for letting go, then none until the step ended: the hand leaving the mouse late, not the sensor. A drifting sensor keeps moving. If nobody touched the mouse then, re-run to check.",
-                    n, d, unit, skip, self.cfg.rest_settle_secs
-                ),
-            );
-        } else if windows < self.cfg.rest_spread_windows || spread < REST_NOISE_COUNTS {
-            self.push(
-                Severity::Info,
-                Phase::Rest,
-                "Brief movement at rest",
-                format!(
-                    "{} movement report(s) totalling {:.1} {}, in short bursts rather than the steady movement of a drifting or noisy sensor, as when the hand leaves late or the mouse or desk is nudged. Re-run without touching the mouse or desk if unsure.",
-                    n, d, unit
-                ),
-            );
-        } else if spread < 20.0 {
-            self.push(
-                Severity::Warning,
-                Phase::Rest,
-                "Sensor jitter at rest",
-                format!(
-                    "{} movement report(s) totalling {:.1} {} in {} separate seconds while untouched. Try a different surface or clean the sensor lens; if it persists the sensor is noisy.",
-                    later_reports, later_distance, unit, windows
-                ),
-            );
-        } else {
-            self.push(
-                Severity::Critical,
-                Phase::Rest,
-                "Sensor moves on its own",
-                format!(
-                    "{} movement report(s) totalling {:.1} {} in {} separate seconds while untouched. The sensor is drifting or the surface is unsuitable (glass, glossy, or patterned). If your hand was on the mouse, re-run without touching it.",
-                    later_reports, later_distance, unit, windows
-                ),
-            );
+        let scale = Scale::new(self.cfg.timing_reliable, self.cfg.dpi);
+        let judged = rest::judge(
+            &self.rest,
+            self.cfg.rest_secs.ceil() as usize,
+            self.cfg.rest_spread_windows,
+            scale,
+        );
+        self.metrics.rest_motion_seconds = judged.active_seconds;
+        self.metrics.rest_reach_counts = judged.reach;
+        self.metrics.rest_reach_mm = match scale {
+            Scale::Dpi(_) => scale.mm(judged.reach),
+            _ => None,
+        };
+        self.metrics.rest_drift_per_minute = judged.drift_per_minute();
+        let severity = match judged.kind.rank() {
+            3 => Severity::Critical,
+            2 => Severity::Warning,
+            1 => {
+                self.untested.push(Phase::Rest);
+                Severity::Info
+            }
+            _ => Severity::Info,
+        };
+        self.push(
+            severity,
+            Phase::Rest,
+            judged.kind.title(),
+            judged.movement_text(!self.cfg.include_lift),
+        );
+        if let Some((title, text)) = judged.click_text() {
+            let severity = match judged.clicks {
+                PhantomInput::Repeated(_) => Severity::Critical,
+                PhantomInput::Once => Severity::Warning,
+                PhantomInput::ByHand | PhantomInput::None => {
+                    self.untested.push(Phase::Rest);
+                    Severity::Info
+                }
+            };
+            self.push(severity, Phase::Rest, title, text);
         }
-        if self.metrics.rest_clicks > 0 {
-            self.push(
-                Severity::Critical,
-                Phase::Rest,
-                "Phantom clicks",
-                format!(
-                    "{} button press(es) were reported while the mouse was untouched. A switch is firing on its own.",
-                    self.metrics.rest_clicks
-                ),
-            );
-        }
-        if self.metrics.rest_scroll_events > 0 {
-            self.push(
-                Severity::Warning,
-                Phase::Rest,
-                "Phantom scroll events",
-                format!(
-                    "{} scroll notch(es) were reported while the mouse was untouched. The wheel encoder may be dirty or failing.",
-                    self.metrics.rest_scroll_events
-                ),
-            );
+        if let Some((title, text)) = judged.scroll_text() {
+            let severity = if judged.scrolls == PhantomInput::ByHand {
+                self.untested.push(Phase::Rest);
+                Severity::Info
+            } else {
+                Severity::Warning
+            };
+            self.push(severity, Phase::Rest, title, text);
         }
     }
 
@@ -1153,148 +1647,169 @@ impl AutoTest {
                 return;
             }
             self.clip.feed(dx, dy);
-            let index = self.move_reports;
-            self.move_reports += 1;
+            self.gaps.extend(self.gap_tracker.feed(t * 1000.0, dx, dy));
+            let follows = std::mem::take(&mut self.last_was_fast);
             if let Some((last_t, ldx, ldy)) = self.last_move {
                 let interval_ms = (t - last_t) * 1000.0;
                 if interval_ms > MAX_FREEZE_MS {
                     self.movement_pauses += 1;
+                } else if interval_ms > MAX_POLL_INTERVAL_MS {
+                    self.metrics.movement_gaps += 1;
+                    self.metrics.longest_gap_ms = self.metrics.longest_gap_ms.max(interval_ms);
                 } else if interval_ms > 0.0 {
-                    self.all_intervals += 1;
-                    let size = (dx as f64).hypot(dy as f64);
-                    let last_size = (ldx as f64).hypot(ldy as f64);
-                    let saturated = is_saturated_pair((ldx, ldy), (dx, dy));
-                    let turned = turned_gap((ldx, ldy), (dx, dy), interval_ms);
-                    // The reports around long gaps, as in the Stutter test
-                    if saturated || turned {
-                        let done = self.gap_edges.pair(index, interval_ms, last_size, size);
-                        self.dropout_gaps.extend(done.map(|(_, edges)| edges));
-                    }
-                    let smaller = last_size.min(size);
                     // Only fast movement in a steady direction is certain to
                     // report on every poll (a reversal inside one poll
                     // cancels its counts), as in the Stutter test.
-                    if saturated && interval_ms <= MAX_POLL_INTERVAL_MS {
-                        self.fast_intervals_ms.push(interval_ms);
-                        self.fast_sizes.push((smaller, size));
+                    if is_saturated_pair((ldx, ldy), (dx, dy)) {
+                        let size = (dx as f64).hypot(dy as f64);
+                        let all_before = self.all_ms.len();
+                        self.last_was_fast = true;
+                        self.fast.push(TimedInterval {
+                            interval: FastInterval {
+                                ms: interval_ms,
+                                size,
+                                follows,
+                            },
+                            smaller: size.min((ldx as f64).hypot(ldy as f64)),
+                            all_before,
+                        });
                         self.fast_total_ms += interval_ms;
-                    } else if saturated || turned {
-                        // Longer gaps are a stop or a freeze, not a poll (as
-                        // in `estimate_hz`), and must not count as timed
-                        // movement. A freeze is told by the size of the
-                        // report after it, whichever way that points: while
-                        // circling, the held-back movement is the chord of
-                        // the arc missed.
-                        self.long_gaps.push((interval_ms, smaller, size));
                     }
+                    self.all_ms.push(interval_ms);
                 }
             }
             self.last_move = Some((t, dx, dy));
         }
     }
 
-    /// Fast-movement intervals to judge (those whose smaller report is not
-    /// one of the small reports of a hand slowing to a stop, see
-    /// `stutter::MIN_RELATIVE_REPORT_SIZE`), freezes after which the
-    /// held-back movement arrived (see `stutter::is_freeze`), and freezes
-    /// after which it was lost (see `stutter::is_dropout`).
-    fn judged_movement(&self) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
-        let mut sizes: Vec<f64> = self.fast_sizes.iter().map(|&(_, size)| size).collect();
+    /// Fast-movement intervals to judge: those whose smaller report is not
+    /// one of the small reports of a hand slowing to a stop (see
+    /// `stutter::MIN_RELATIVE_REPORT_SIZE`).
+    fn judged_intervals(&self) -> Vec<FastInterval> {
+        let mut sizes: Vec<f64> = self.fast.iter().map(|f| f.interval.size).collect();
         let Some(median_size) = median_in_place(&mut sizes) else {
-            return (Vec::new(), Vec::new(), Vec::new());
+            return Vec::new();
         };
-        let intervals: Vec<f64> = self
-            .fast_intervals_ms
+        let mut left_out = false;
+        let judged: Vec<FastInterval> = self
+            .fast
             .iter()
-            .zip(&self.fast_sizes)
-            .filter(|(_, &(smaller, _))| smaller >= MIN_RELATIVE_REPORT_SIZE * median_size)
-            .map(|(&ms, _)| ms)
-            .collect();
-        let freezes = self
-            .long_gaps
-            .iter()
-            .filter(|&&(ms, smaller, after)| is_freeze(ms, smaller, after, median_size))
-            .map(|&(ms, ..)| ms)
-            .collect();
-        // Reports delivered in batches were made a sample period apart, not
-        // their arrival interval apart: judge them by the delivery period,
-        // which is far too long for a hand's slowing down to show
-        let period = match batched_delivery(&intervals) {
-            Some(b) => b.event_period_ms,
-            None => median_in_place(&mut intervals.clone()).unwrap_or(0.0),
-        };
-        let dropouts = self
-            .dropout_gaps
-            .iter()
-            .filter(|e| {
-                let smaller = e.sizes[1].min(e.sizes[2]);
-                // A gap that is also a freeze is counted once, as a freeze
-                !is_freeze(e.gap_ms, smaller, e.sizes[2], median_size)
-                    && is_dropout(e, period, median_size)
+            .filter_map(|f| {
+                let keep = f.smaller >= MIN_RELATIVE_REPORT_SIZE * median_size;
+                let follows = f.interval.follows && !left_out;
+                left_out = !keep;
+                keep.then_some(FastInterval {
+                    follows,
+                    ..f.interval
+                })
             })
-            .map(|e| e.gap_ms)
             .collect();
-        (intervals, freezes, dropouts)
+        without_catch_up(&judged)
+    }
+
+    /// Judge the gaps longer than a poll (see `stutter::judge_gap`), and
+    /// take the catch-up after a freeze out of the clipping check.
+    fn judge_gaps(&mut self, usable: &[FastInterval]) -> JudgedGaps {
+        self.gaps.extend(self.gap_tracker.finish());
+        let mut judged = JudgedGaps::default();
+        // The poll period, however slow the hand was: a link that keeps
+        // dropping out may be why little was timed
+        let reading = read_rate(usable, &[], 1);
+        // What a hand can do to a mouse does not hold for a ball or a stick:
+        // a finger sets a ball off and stops it within a few milliseconds
+        let dpi = self.cfg.dpi.filter(|_| self.cfg.include_lift);
+        let Some(pace) = reading.and_then(|r| {
+            let batched = r.batching.is_some();
+            Pace::new(usable.iter().copied(), r.period_ms, batched, dpi)
+        }) else {
+            return judged;
+        };
+        judged.certain = pace.no_hand_stops_so_fast();
+        for gap in &self.gaps {
+            match judge_gap(gap, &pace) {
+                GapKind::CaughtUp => {
+                    self.clip.forget_catch_up(gap);
+                    judged.caught_up.push(gap.ms);
+                }
+                GapKind::Lost => judged.lost.push(gap.ms),
+                kind @ (GapKind::Abrupt | GapKind::CutOff) => {
+                    judged.abrupt.push(gap.ms);
+                    judged.cut_off += usize::from(kind == GapKind::CutOff);
+                }
+                GapKind::Stop if gap.ms <= MAX_FREEZE_MS => judged.stops.push(gap.ms),
+                GapKind::Stop => {}
+            }
+        }
+        judged
     }
 
     fn finalize_movement(&mut self) {
-        let (usable, freezes, dropouts) = self.judged_movement();
-        let usable_secs = usable.iter().sum::<f64>() / 1000.0;
+        let usable = self.judged_intervals();
+        // An empty sum is -0.0, which would be printed as such
+        let usable_secs = usable.iter().map(|i| i.ms).sum::<f64>() / 1000.0 + 0.0;
+        let gaps = self.judge_gaps(&usable);
+        let frozen: Vec<f64> = gaps.caught_up.iter().chain(&gaps.lost).copied().collect();
+        // A silence that lasts until the step ends has no report after it
+        let input_lost = self
+            .findings
+            .iter()
+            .any(|f| f.phase == Phase::Movement && f.title == INPUT_LOST_TITLE);
+        let silent = |(t, ..): (f64, i32, i32)| (self.now - t) * 1000.0 > MAX_FREEZE_MS;
+        if !input_lost && self.last_move.is_some_and(silent) {
+            self.movement_pauses += 1;
+        }
         self.metrics.move_intervals = usable.len();
         self.metrics.movement_pauses = self.movement_pauses;
-        self.metrics.movement_freezes = freezes.len() + dropouts.len();
-        self.metrics.movement_dropouts = dropouts.len();
+        self.metrics.movement_freezes = frozen.len();
+        self.metrics.movement_dropouts = gaps.lost.len();
+        self.metrics.movement_abrupt_stops = gaps.abrupt.len();
+        self.metrics.max_interval_ms = frozen.iter().copied().fold(0.0, f64::max);
         // A freeze is judged whether or not enough movement was timed: the
         // link dropping out may be why there was too little.
-        self.push_movement_freezes(&freezes, &dropouts);
+        self.push_movement_freezes(&gaps);
+        let all_gaps = self
+            .gaps
+            .iter()
+            .filter(|g| g.ms <= MAX_JUDGED_GAP_MS)
+            .count();
+        let unexplained =
+            unexplained_stops(frozen.len(), gaps.abrupt.len(), gaps.cut_off, all_gaps);
+        if let Some(stops) = unexplained {
+            self.push_unexplained_stops(stops, &gaps);
+        }
+        // Gaps over a second that no finding above covers
+        let mut covered = frozen.clone();
+        if unexplained.is_some() {
+            covered.extend(&gaps.abrupt);
+        }
+        let pauses = self
+            .movement_pauses
+            .saturating_sub(covered.iter().filter(|&&ms| ms > MAX_FREEZE_MS).count());
+
+        let reading = read_rate(&usable, &self.all_ms, 1);
         // So is clipping: it only shows in fast movement.
         if let Some(c) = self.clip.clipping() {
-            self.metrics.clipped_reports = c.pinned;
-            self.metrics.clip_limit_counts = Some(c.limit);
-            self.push(
-                Severity::Warning,
-                Phase::Movement,
-                "Movement clipped at high speed",
-                format!(
-                    "{} of {} reports sent while moving fast ({:.0}%) held exactly {} counts on one axis, the most the mouse's reports can carry, and none held more. Moving faster than that, the mouse cannot report all of its movement: the rest is lost or sent late, so fast movements come up short or lag. This is not a stutter. Lower the DPI, or raise the polling rate if the mouse allows it (both make each report smaller).",
-                    c.pinned,
-                    c.fast_reports,
-                    c.percent(),
-                    c.limit
-                ),
-            );
+            let rate = (usable_secs > 0.0).then(|| usable.len() as f64 / usable_secs);
+            self.push_clipping(c, rate);
         }
-
-        if usable.len() < self.cfg.movement_min_intervals
-            || usable_secs < self.cfg.movement_min_secs
-        {
+        let Some(reading) = reading.filter(|_| {
+            usable.len() >= self.cfg.movement_min_intervals
+                && usable_secs >= self.cfg.movement_min_secs
+        }) else {
             self.untested.push(Phase::Movement);
-            self.push(
-                Severity::Info,
-                Phase::Movement,
-                "Not enough fast movement recorded",
-                format!(
-                    "Only {} of {} report intervals ({:.1} s) were captured while the mouse moved fast enough to report on every poll (need {} over {:.0} s). A slowly moving mouse skips polls that carry no motion, so its gaps say nothing about polling. Polling rate and stutter checks are inconclusive; move in brisk, wide circles for the whole step.",
-                    usable.len(),
-                    self.all_intervals,
-                    usable_secs,
-                    self.cfg.movement_min_intervals,
-                    self.cfg.movement_min_secs
-                ),
-            );
-            if self.movement_pauses > 0 {
-                self.push_movement_pauses();
-            }
+            self.push_too_slow(usable.len(), usable_secs, reading.is_none());
+            self.push_movement_pauses(pauses);
             return;
-        }
+        };
 
         // A Bluetooth mouse can deliver several reports at once, one
         // connection event apart: the cursor moves once per delivery, so
         // rate and steadiness are judged per delivery.
-        let batching = batched_delivery(&usable);
+        let batching = reading.batching;
+        let ms: Vec<f64> = usable.iter().map(|i| i.ms).collect();
         let timed = match batching {
-            Some(_) => event_intervals_ms(&usable),
-            None => usable.clone(),
+            Some(_) => event_intervals_ms(&ms),
+            None => ms,
         };
         let timed_secs = timed.iter().sum::<f64>() / 1000.0;
         let unit = if batching.is_some() {
@@ -1304,22 +1819,32 @@ impl AutoTest {
         };
         // Saturated reports come once per poll, so their typical interval is
         // the poll period itself.
-        let mut sorted = timed.clone();
-        let period = median_in_place(&mut sorted).unwrap_or(0.0);
-        let hz = estimate_hz(&timed, 1);
+        let period = reading.period_ms;
+        let hz = reading.poll_hz();
         // Deliveries 5+ ms apart are connection events, not a USB rate
-        let nominal = hz
-            .filter(|_| batching.is_none())
-            .and_then(|h| usb_nominal_rate(h as f64));
-        self.metrics.polling_hz = hz;
+        let nominal = usb_nominal_rate(hz as f64).filter(|_| batching.is_none());
+        let bluetooth = period >= MIN_EVENT_PERIOD_MS && nominal.is_none();
+        // The reports that are missing show the USB rate the mouse is asked
+        // at: then it is no Bluetooth mouse, and has no odd rate of its own
+        let port_known = usb_port_rate(reading.shortfall, batching.is_some()).is_some();
+        let apart = reading.delivered_apart();
+        let own_pace = matches!(reading.shortfall, Shortfall::OwnPace { .. });
+        self.metrics.polling_hz = Some(hz);
         self.metrics.polling_nominal_hz = nominal;
+        self.metrics.delivered_hz = reading.delivered_hz.map(|hz| hz.round() as u32);
+        self.metrics.own_pace = own_pace && apart.is_some();
         self.metrics.batched_delivery = batching.is_some();
-        self.metrics.max_interval_ms = timed.iter().copied().fold(0.0, f64::max);
+        let worst = timed.iter().copied().fold(0.0, f64::max);
+        self.metrics.max_interval_ms = self.metrics.max_interval_ms.max(worst);
 
         let stutter_gap = (period * self.cfg.stutter_multiplier).max(self.cfg.min_stutter_gap_ms);
         let unstable_dev = (period * self.cfg.unstable_fraction).max(self.cfg.timing_jitter_ms);
         let late: Vec<f64> = timed.iter().copied().filter(|&i| i > stutter_gap).collect();
         let stutters = late.len();
+        let noticeable = late
+            .iter()
+            .filter(|&&i| i - period >= MODERATE_LATE_MS)
+            .count();
         let unstable = timed
             .iter()
             .filter(|&&i| (i - period).abs() > unstable_dev)
@@ -1335,48 +1860,97 @@ impl AutoTest {
             / (timed_secs * 1000.0).max(f64::MIN_POSITIVE)
             * 100.0;
 
-        if let Some(hz) = hz {
-            let looks_like = nominal
-                .map(|n| format!(" (looks like a {} Hz mouse)", n))
-                .unwrap_or_default();
+        self.push(
+            Severity::Info,
+            Phase::Movement,
+            "Polling rate measured",
+            format!(
+                "{}Typical {} {:.3} ms = {} Hz, from {} reports sent in {:.0} s of fast movement.{}",
+                apart.map_or(String::new(), |delivered| format!(
+                    "About {:.0} {} a second arrive. ",
+                    delivered, unit
+                )),
+                match batching {
+                    Some(_) => "interval between deliveries",
+                    None => "report interval",
+                },
+                period,
+                hz,
+                usable.len(),
+                usable_secs,
+                match nominal.filter(|_| apart.is_none()) {
+                    Some(n) => format!(
+                        " The mouse is running at {} Hz.{}",
+                        n,
+                        low_setting_hint(n).map_or(String::new(), |hint| format!(" {}", hint))
+                    ),
+                    // Rates under the lowest USB one have a finding of
+                    // their own
+                    None => no_usb_rate_note(hz as f64)
+                        .filter(|_| batching.is_none() && !own_pace && !port_known)
+                        .filter(|_| hz >= USB_MIN_POLLING_HZ)
+                        .map_or(String::new(), |note| format!(" {}", note)),
+                }
+            ),
+        );
+        if let Some(b) = batching {
             self.push(
                 Severity::Info,
                 Phase::Movement,
-                "Polling rate measured",
-                match batching {
-                    Some(_) => format!(
-                        "Typical interval between deliveries {:.3} ms = {} Hz{}, from {} reports sent while moving fast.",
-                        period,
-                        hz,
-                        looks_like,
-                        usable.len()
-                    ),
-                    None => format!(
-                        "Typical report interval {:.3} ms = {} Hz{}, from {} reports sent while moving fast.",
-                        period,
-                        hz,
-                        looks_like,
-                        usable.len()
-                    ),
-                },
+                "Reports arrive in batches",
+                format!(
+                    "{:.1} reports arrive together per delivery on average, one delivery every {:.1} ms, as a Bluetooth mouse sends the reports it has ready once per connection event. The cursor moves once per delivery, so the rate and steadiness here are judged per delivery ({} Hz), not per report.",
+                    b.reports_per_event, b.event_period_ms, hz
+                ),
             );
-            if let Some(b) = batching {
+        }
+        let arriving = apart.map_or(hz, |delivered| delivered.round() as u32);
+        if let Some((severity, title, detail)) = low_polling_finding(arriving, port_known) {
+            self.push(severity, Phase::Movement, title, detail);
+        }
+        // Stutters and an unsteady rate, below, say what they cost
+        let limit = if bluetooth && apart.is_none() && reading.delivered_hz.is_some() {
+            MAX_UNSTABLE_PERCENT_BLUETOOTH
+        } else {
+            MAX_UNSTABLE_PERCENT
+        };
+        let uneven = self.metrics.unstable_interval_percent > limit && !own_pace;
+        // Reports that get lost are named as such, not as an unsteady rate
+        let lossy = apart.is_some_and(|delivered| reading.shortfall.is_fault(delivered));
+        let is_unstable = uneven && !reading.in_groups && !lossy;
+        // The Stutter test rates by the same rule. It needs a few seconds
+        // of movement; the time lost counts from the first
+        let rating = rate_stutters(timed_secs, stutters, noticeable, lost_percent);
+        let has_stutters = lost_percent > FAIR_LOST_PERCENT
+            || matches!(rating, StutterRating::Fair | StutterRating::Poor);
+        if let Some(note) = apart.and_then(|delivered| {
+            delivered_note(hz as f64, delivered, reading.shortfall, batching.is_some())
+        }) {
+            if own_pace {
                 self.push(
                     Severity::Info,
                     Phase::Movement,
-                    "Reports arrive in batches",
-                    format!(
-                        "{:.1} reports arrive together per delivery on average, one delivery every {:.1} ms, as a Bluetooth mouse sends the reports it has ready once per connection event. The cursor moves once per delivery, so the rate and steadiness here are judged per delivery ({} Hz), not per report.",
-                        b.reports_per_event, b.event_period_ms, hz
-                    ),
+                    "The mouse reports at its own pace",
+                    note,
                 );
-            }
-            if let Some((severity, title, detail)) = low_polling_finding(hz) {
-                self.push(severity, Phase::Movement, title, detail);
+            } else if lossy {
+                self.push(
+                    Severity::Warning,
+                    Phase::Movement,
+                    "Reports are being lost",
+                    note,
+                );
+            } else if !is_unstable {
+                self.push(
+                    Severity::Info,
+                    Phase::Movement,
+                    "Some reports do not arrive",
+                    note,
+                );
             }
         }
 
-        if lost_percent > 5.0 {
+        if lost_percent > POOR_LOST_PERCENT {
             self.push(
                 Severity::Critical,
                 Phase::Movement,
@@ -1388,51 +1962,182 @@ impl AutoTest {
                     unit,
                     stutter_gap,
                     period,
-                    self.metrics.max_interval_ms,
+                    worst,
                     lost_percent
                 ),
             );
-        } else if lost_percent > 1.0 {
+        } else if has_stutters {
             self.push(
                 Severity::Warning,
                 Phase::Movement,
                 "Occasional stutters",
                 format!(
-                    "{} of {} {} arrived late (worst gap {:.1} ms), costing {:.1}% of the movement time. Usually a busy USB hub, wireless interference, or background load.",
+                    "{} of {} {} arrived late (worst gap {:.1} ms), costing {:.1}% of the movement time. Usually a busy USB hub, wireless interference, or background load: plug the mouse or its receiver straight into the computer, keep the receiver close, close heavy programs and test again.",
                     stutters,
                     timed.len(),
                     unit,
-                    self.metrics.max_interval_ms,
+                    worst,
                     lost_percent
                 ),
             );
         }
-        if self.metrics.unstable_interval_percent > 10.0 && lost_percent <= 5.0 {
+        if is_unstable && lost_percent <= POOR_LOST_PERCENT {
             self.push(
                 Severity::Warning,
                 Phase::Movement,
                 "Unstable polling interval",
                 format!(
-                    "{:.1}% of the intervals between {} while moving fast were more than {:.2} ms away from the typical {:.3} ms. The report rate is not steady.",
+                    "{:.1}% of the intervals between {} while moving fast were more than {:.2} ms away from the typical {:.3} ms: the report rate is not steady. {} A mouse whose own clock runs at another rate than its port looks similar and is harmless: if the pointer moves smoothly, compare with another polling rate setting.",
                     self.metrics.unstable_interval_percent,
                     unit,
                     unstable_dev,
-                    period
+                    period,
+                    loss_advice(hz as f64, batching.is_some())
                 ),
             );
         }
-        if self.movement_pauses > 0 {
-            self.push_movement_pauses();
+        if uneven && reading.in_groups && !has_stutters {
+            self.push(
+                Severity::Info,
+                Phase::Movement,
+                "Reports arrive in groups",
+                format!(
+                    "The computer hands the reports over several at a time, up to {:.1} ms apart. Next to none are missing, so the mouse is fine: the rate above is the average. If the pointer feels uneven, close heavy programs and try another USB port.",
+                    worst
+                ),
+            );
         }
+        let steady = !has_stutters && !is_unstable && !lossy;
+        if steady && frozen.is_empty() && unexplained.is_none() {
+            let seen = Timed {
+                stutters,
+                intervals: timed.len(),
+                unit,
+                worst,
+                lost_percent,
+            };
+            self.push_steady(&seen, &gaps, pauses);
+        }
+        self.push_movement_pauses(pauses);
+    }
+
+    /// Too little of the movement was fast enough to time; `no_rate` when
+    /// even the poll period does not show.
+    fn push_too_slow(&mut self, usable: usize, usable_secs: f64, no_rate: bool) {
+        let dpi_advice = match self.cfg.dpi {
+            Some(dpi) if dpi >= HIGH_RATE_DPI => "",
+            Some(_) => " If that is not enough, raise the mouse's DPI to 1600 or more for this test and give the new value before the run; set both back afterwards.",
+            None => " If that is not enough, raise the mouse's DPI to 1600 or more for this test and set it back afterwards.",
+        };
+        let seen = if self.all_ms.is_empty() {
+            "No continuous movement was recorded in this step.".to_string()
+        } else if no_rate && usable >= self.cfg.movement_min_intervals {
+            format!(
+                "The mouse moved too slowly to fill a report at every poll ({:.1} s of it was fast), so the polling rate cannot be told from the gaps.",
+                usable_secs
+            )
+        } else {
+            format!(
+                "Only {} of {} report intervals ({:.1} s) were captured while the mouse moved fast enough to report on every poll (need {} over {:.0} s). A slowly moving mouse skips polls that carry no motion, so its gaps say nothing about polling.",
+                usable,
+                self.all_ms.len(),
+                usable_secs,
+                self.cfg.movement_min_intervals,
+                self.cfg.movement_min_secs
+            )
+        };
+        self.push(
+            Severity::Info,
+            Phase::Movement,
+            "Not enough fast movement recorded",
+            format!(
+                "{} Polling rate and stutter checks are inconclusive; move in brisk, wide circles for the whole step.{}",
+                seen, dpi_advice
+            ),
+        );
+    }
+
+    fn push_clipping(&mut self, c: Clipping, reports_per_s: Option<f64>) {
+        self.metrics.clipped_reports = c.pinned;
+        self.metrics.clip_limit_counts = Some(c.limit);
+        let severity = if c.is_problem(self.cfg.dpi, reports_per_s) {
+            Severity::Warning
+        } else {
+            Severity::Info
+        };
+        self.push(
+            severity,
+            Phase::Movement,
+            "Movement clipped at high speed",
+            c.text(self.cfg.dpi, reports_per_s),
+        );
+    }
+
+    /// The step found nothing wrong: say what that covers. `pauses` are the
+    /// gaps over a second, which have a finding of their own.
+    fn push_steady(&mut self, seen: &Timed, gaps: &JudgedGaps, pauses: usize) {
+        let secs = self.fast_secs();
+        let stopped = pauses > 0 || !gaps.stops.is_empty() || !gaps.abrupt.is_empty();
+        let title = match (seen.stutters, stopped) {
+            (0, false) => "Steady movement",
+            (0, true) => "No late reports",
+            _ => "Few late reports",
+        };
+        let mut detail = if seen.stutters == 0 {
+            format!(
+                "{} in {:.0} s of fast movement: the longest interval between {} was {:.1} ms.",
+                // Whether a stop was a freeze is what the rest is about
+                if stopped {
+                    title
+                } else {
+                    "No stutters or freezes"
+                },
+                secs,
+                seen.unit,
+                seen.worst
+            )
+        } else {
+            format!(
+                "{} of {} {} arrived late in {:.0} s of fast movement (worst gap {:.1} ms), costing {:.2}% of the time. That little is normal now and then. If you see hitches, test again.",
+                seen.stutters, seen.intervals, seen.unit, secs, seen.worst, seen.lost_percent
+            )
+        };
+        if !gaps.stops.is_empty() {
+            detail.push_str(&format!(
+                " {} {}",
+                stops_text(gaps.stops.len(), longest(&gaps.stops)),
+                IF_NOT_STOPPED
+            ));
+        }
+        if !gaps.abrupt.is_empty() {
+            detail.push_str(&format!(
+                " {} the movement stopped abruptly for up to {:.0} ms: {}, or the connection dropped out briefly. If {}, run the test again.",
+                times(gaps.abrupt.len()),
+                longest(&gaps.abrupt),
+                if self.cfg.include_lift {
+                    "your hand stopped hard or lifted the mouse"
+                } else {
+                    "you stopped hard"
+                },
+                if self.cfg.include_lift {
+                    "you did neither"
+                } else {
+                    "you did not"
+                }
+            ));
+        } else if gaps.stops.is_empty() && !gaps.certain {
+            detail.push(' ');
+            detail.push_str(LOST_LOOKS_LIKE_A_STOP);
+        }
+        self.push(Severity::Info, Phase::Movement, title, detail);
     }
 
     /// Report freezes: `caught_up` ones after which the held-back movement
     /// arrived at once, and `lost` ones after which the reports went on at
     /// full speed without it (gap lengths, ms).
-    fn push_movement_freezes(&mut self, caught_up: &[f64], lost: &[f64]) {
+    fn push_movement_freezes(&mut self, gaps: &JudgedGaps) {
+        let (caught_up, lost) = (&gaps.caught_up, &gaps.lost);
         let all: Vec<f64> = caught_up.iter().chain(lost).copied().collect();
-        let longest = all.iter().copied().fold(0.0, f64::max);
-        let shortest = all.iter().copied().fold(f64::MAX, f64::min);
         const JUMPED: &str =
             "the held-back movement arrived all at once: the cursor froze, then jumped";
         const LOST: &str = "the reports went on at full speed with the movement in between lost: the cursor stopped, then carried on from where it stopped. No hand stops and sets off again that abruptly";
@@ -1440,64 +2145,112 @@ impl AutoTest {
         // them, or a sensor that loses track of the surface, loses it, and
         // so does a mouse lifted while moving.
         let causes = if lost.is_empty() {
-            "The connection is dropping out: move a wireless receiver closer and away from USB 3 ports and cables, re-pair a Bluetooth mouse, or try another USB port, hub or cable."
+            DROPOUT_ADVICE.to_string()
+        } else if !self.cfg.include_lift {
+            format!(
+                "{} The sensor losing track of the ball does it too: clean the ball and the sensor window.",
+                DROPOUT_ADVICE
+            )
         } else {
-            "The connection is dropping out, or the sensor is losing track of the surface: move a wireless receiver closer and away from USB 3 ports and cables, try another USB port or cable, and try another mouse pad or clean the sensor window. A mouse lifted while moving looks the same: if you lifted it, re-run without lifting it."
+            format!("If you lifted the mouse while it moved, run again without lifting it: that looks the same. If not, {} The sensor losing track of the surface does it too: try another mouse pad or clean the sensor window.", lower_first(DROPOUT_ADVICE))
         };
         if all.len() >= CONFIRMED_FREEZES {
             let what = match (caught_up.len(), lost.len()) {
                 (_, 0) => format!(", and then {}.", JUMPED),
                 (0, _) => format!(", and then {}.", LOST),
-                (c, l) => format!(
-                    ". {} times, then {}. {} times, then {}.",
-                    c, JUMPED, l, LOST
-                ),
+                (c, l) => format!(". {}, {}. {}, {}.", times(c), JUMPED, times(l), LOST),
             };
             self.push(
                 Severity::Warning,
                 Phase::Movement,
                 "Movement froze",
                 format!(
-                    "{} times the reports stopped for {:.0}-{:.0} ms while the mouse kept moving{} {}",
+                    "{} times the reports stopped for {} while the mouse kept moving{} {}",
                     all.len(),
-                    shortest,
-                    longest,
+                    ms_range(&all),
                     what,
                     causes
                 ),
             );
-        } else if caught_up.len() == 1 {
-            self.push(
-                Severity::Info,
-                Phase::Movement,
-                "One freeze during movement",
+        } else if all.len() == 1 {
+            let mut detail = if lost.is_empty() {
                 format!(
-                    "Once, the reports stopped for {:.0} ms while the mouse kept moving the same way, and then the held-back movement arrived all at once: the connection dropped out briefly. A single dropout can be a moment of radio interference; re-run to check whether it repeats.",
-                    longest
-                ),
-            );
-        } else if lost.len() == 1 {
-            self.push(
-                Severity::Info,
-                Phase::Movement,
-                "One freeze during movement",
+                    "Once, the reports stopped for {:.0} ms while the mouse kept moving, and then the held-back movement arrived all at once: the connection dropped out briefly. A single dropout can be a moment of radio interference; re-run to check whether it repeats.",
+                    all[0]
+                )
+            } else {
                 format!(
                     "Once, the reports stopped for {:.0} ms while the mouse was moving at full speed, and then {}: the connection dropped out or the sensor lost track of the surface briefly (a mouse lifted while moving looks the same). A single dropout can be a moment of interference; re-run to check whether it repeats.",
-                    longest, LOST
-                ),
+                    all[0], LOST
+                )
+            };
+            if !gaps.stops.is_empty() {
+                detail.push_str(&format!(
+                    " {} {}",
+                    stops_text(gaps.stops.len(), longest(&gaps.stops)),
+                    IF_NOT_STOPPED
+                ));
+            }
+            self.push(
+                Severity::Info,
+                Phase::Movement,
+                "One freeze during movement",
+                detail,
             );
         }
     }
 
-    fn push_movement_pauses(&mut self) {
+    /// Repeated abrupt stops that may be the hand's or the connection's: the
+    /// step cannot be judged.
+    fn push_unexplained_stops(&mut self, stops: usize, gaps: &JudgedGaps) {
+        self.untested.push(Phase::Movement);
+        let all: Vec<f64> = [&gaps.caught_up, &gaps.lost, &gaps.abrupt]
+            .into_iter()
+            .flatten()
+            .copied()
+            .collect();
+        self.push(
+            Severity::Info,
+            Phase::Movement,
+            &format!("Movement stopped {} times", stops),
+            format!(
+                "{} times the reports stopped for {} and then went on just as abruptly. Either the connection is dropping out, or {}: the two look the same here. Run again and {}.{} If it happens again, {}",
+                stops,
+                ms_range(&all),
+                if self.cfg.include_lift {
+                    "your hand stopped short or lifted the mouse"
+                } else {
+                    "you stopped short"
+                },
+                if self.cfg.include_lift {
+                    "keep the mouse moving on the surface"
+                } else {
+                    "do not stop until the step ends"
+                },
+                // It tells nothing about a ball or a stick (see judge_gaps)
+                if self.cfg.dpi.is_none() && self.cfg.include_lift {
+                    format!(" {}", DPI_TELLS_STOPS_APART)
+                } else {
+                    String::new()
+                },
+                lower_first(DROPOUT_ADVICE)
+            ),
+        );
+    }
+
+    fn push_movement_pauses(&mut self, pauses: usize) {
+        if pauses == 0 {
+            return;
+        }
         self.push(
             Severity::Info,
             Phase::Movement,
             "Pauses during movement",
             format!(
-                "{} gap(s) longer than {:.0} s were seen while you were asked to keep moving. If you did not stop, the connection is dropping out.",
-                self.movement_pauses,
-                MAX_FREEZE_MS / 1000.0
+                "{} gap(s) longer than {:.0} s were seen while you were asked to keep moving. If you did not stop, {}",
+                pauses,
+                MAX_FREEZE_MS / 1000.0,
+                lower_first(DROPOUT_ADVICE)
             ),
         );
     }
@@ -1505,157 +2258,239 @@ impl AutoTest {
     // ── Clicks ─────────────────────────────────────────────────────────
 
     fn feed_clicks(&mut self, t: f64, event: &MouseEvent) {
-        match event {
-            MouseEvent::ButtonPress(b) => {
-                let i = button_index(*b);
-                let (cfg_bounce, cfg_gap) = (self.cfg.bounce_threshold_ms, self.cfg.bounce_gap_ms);
-                // Bounce lives on a 1-50 ms scale; frame-quantised timestamps
-                // put a quick click's press and release in the same frame.
-                let timed = self.cfg.timing_reliable;
-                let st = &mut self.buttons[i];
-                st.presses += 1;
-                let mut bounced = false;
-                if let (Some(last), true) = (st.last_press, timed) {
-                    let interval_ms = (t - last) * 1000.0;
-                    if interval_ms < cfg_bounce {
-                        bounced = true;
-                    }
-                    self.min_press_interval_ms = Some(
-                        self.min_press_interval_ms
-                            .map_or(interval_ms, |m: f64| m.min(interval_ms)),
-                    );
-                }
-                if let (Some(last_release), true) = (st.last_release, timed) {
-                    if (t - last_release) * 1000.0 < cfg_gap {
-                        bounced = true;
-                    }
-                }
-                if bounced {
-                    st.bounces += 1;
-                }
-                st.last_press = Some(t);
-                st.pressed_at = Some(t);
-            }
+        match *event {
+            MouseEvent::ButtonPress(b) => self.clicks.press(t, b),
+            // A release with no matching press (e.g. the click that started
+            // the run) is ignored.
             MouseEvent::ButtonRelease(b) => {
-                let i = button_index(*b);
-                let (micro, sticky) = (self.cfg.micro_press_ms, self.cfg.sticky_threshold_ms);
-                let timed = self.cfg.timing_reliable;
-                let st = &mut self.buttons[i];
-                if let Some(pressed_at) = st.pressed_at.take() {
-                    let hold_ms = (t - pressed_at) * 1000.0;
-                    st.releases += 1;
-                    st.last_release = Some(t);
-                    if timed && hold_ms < micro {
-                        st.micro_presses += 1;
-                    }
-                    if hold_ms > sticky {
-                        st.sticky += 1;
-                    }
-                    self.holds_ms.push(hold_ms);
-                }
-                // A release with no matching press (e.g. the click that started
-                // the run) is ignored.
+                self.clicks.release(t, b);
             }
             _ => {}
         }
     }
 
-    fn finalize_clicks(&mut self) {
-        let end = self.now;
-        let mut stuck = 0usize;
-        let mut stuck_names: Vec<&'static str> = Vec::new();
-        for (i, st) in self.buttons.iter().enumerate() {
-            if let Some(pressed_at) = st.pressed_at {
-                if (end - pressed_at) * 1000.0 > self.cfg.stuck_threshold_ms {
-                    stuck += 1;
-                    stuck_names.push(button_name(i));
-                }
-            }
+    /// ", middle 3, side 2" for the buttons nobody was asked for.
+    fn other_clicks_detail(&self) -> String {
+        let mut clicks = self.clicks.clicks_by_button();
+        clicks.retain(|(b, _)| !matches!(b, MouseButton::Left | MouseButton::Right));
+        let others = by_button(clicks);
+        if others.is_empty() {
+            others
+        } else {
+            format!(", {}", others)
         }
-        let left = self.buttons[0].releases;
-        let right = self.buttons[1].releases;
-        let other: usize = self.buttons[2..].iter().map(|b| b.releases).sum();
-        let bounces: usize = self.buttons.iter().map(|b| b.bounces).sum();
-        let micro: usize = self.buttons.iter().map(|b| b.micro_presses).sum();
-        let sticky: usize = self.buttons.iter().map(|b| b.sticky).sum();
-        let total_presses: usize = self.buttons.iter().map(|b| b.presses).sum();
+    }
 
-        self.metrics.left_clicks = left;
-        self.metrics.right_clicks = right;
-        self.metrics.other_clicks = other;
-        self.metrics.bounce_events = bounces;
-        self.metrics.micro_presses = micro;
-        self.metrics.sticky_releases = sticky;
-        self.metrics.stuck_buttons = stuck;
-        self.metrics.min_press_interval_ms = self.min_press_interval_ms;
-        if !self.holds_ms.is_empty() {
-            self.metrics.avg_hold_ms =
-                self.holds_ms.iter().sum::<f64>() / self.holds_ms.len() as f64;
-            self.metrics.max_hold_ms = self.holds_ms.iter().copied().fold(0.0, f64::max);
+    /// Fill in the click numbers, in total and per button.
+    fn measure_clicks(&mut self) {
+        let mut all_holds = Vec::new();
+        for button in self.clicks.buttons() {
+            let counts = self.clicks.counts(button);
+            let holds = self.clicks.holds_ms(button);
+            let (beside, alone) = self.clicks.short_presses(button, self.cfg.micro_press_ms);
+            self.metrics.buttons.push(ButtonMetrics {
+                button: button.name().to_string(),
+                clicks: counts.clicks,
+                bounces: counts.bounces,
+                bounced_clicks_percent: counts.bounced_percent(),
+                micro_presses: beside + alone,
+                long_holds: holds
+                    .iter()
+                    .filter(|&&ms| ms > self.cfg.sticky_threshold_ms)
+                    .count(),
+                typical_hold_ms: typical_ms(&holds).unwrap_or(0.0),
+                max_hold_ms: holds.iter().copied().fold(0.0, f64::max),
+            });
+            all_holds.extend(holds);
         }
+        let m = &mut self.metrics;
+        m.left_clicks = self.clicks.clicks(MouseButton::Left);
+        m.right_clicks = self.clicks.clicks(MouseButton::Right);
+        m.other_clicks =
+            m.buttons.iter().map(|b| b.clicks).sum::<usize>() - m.left_clicks - m.right_clicks;
+        m.bounce_events = m.buttons.iter().map(|b| b.bounces).sum();
+        m.micro_presses = m.buttons.iter().map(|b| b.micro_presses).sum();
+        m.sticky_releases = m.buttons.iter().map(|b| b.long_holds).sum();
+        if self.cfg.timing_reliable {
+            m.min_press_interval_ms = self
+                .clicks
+                .pairs()
+                .iter()
+                .map(|p| p.interval_ms)
+                .reduce(f64::min);
+        }
+        if !all_holds.is_empty() {
+            m.avg_hold_ms = all_holds.iter().sum::<f64>() / all_holds.len() as f64;
+            m.max_hold_ms = all_holds.iter().copied().fold(0.0, f64::max);
+        }
+    }
+
+    fn finalize_clicks(&mut self) {
+        self.measure_clicks();
+        let stuck: Vec<MouseButton> = self
+            .clicks
+            .held()
+            .into_iter()
+            .filter(|&(_, since)| (self.now - since) * 1000.0 > self.cfg.stuck_threshold_ms)
+            .map(|(button, _)| button)
+            .collect();
+        self.metrics.stuck_buttons = stuck.len();
 
         // A button that never came back up is a fault however few clicks
         // happened: once it sticks, further clicks cannot register.
-        if stuck > 0 {
+        for button in &stuck {
             self.push(
                 Severity::Critical,
                 Phase::Clicks,
                 "Button stuck down",
                 format!(
-                    "The {} button was still reported as pressed at the end of the step. The switch is not releasing.",
-                    stuck_names.join(" and ")
+                    "The {} button was still reported as pressed at the end of the step. If you were not holding it, the switch is not releasing.",
+                    button.name()
                 ),
             );
         }
+        self.judge_click_counts(&stuck);
+        self.judge_bounces();
+        self.judge_holds();
+    }
 
-        let left_stuck = stuck_names.contains(&"left");
+    /// Whether enough clicks arrived to say anything, and what that covers.
+    fn judge_click_counts(&mut self, stuck: &[MouseButton]) {
+        let left = self.metrics.left_clicks;
+        let right = self.metrics.right_clicks;
+        let (asked_left, asked_right) = (self.cfg.clicks_target_left, self.cfg.clicks_target_right);
+        // Left-handed users may have swapped the buttons
+        let swapped = if left < asked_left && right > asked_right {
+            " Many right clicks arrived instead: if you swapped the buttons in the system settings, click the one on the left side of the mouse."
+        } else {
+            ""
+        };
+
         if left >= self.cfg.clicks_min_left {
-            self.push(
-                Severity::Info,
-                Phase::Clicks,
-                "Clicks recorded",
-                format!(
-                    "Left {}, right {}, other {}. Average hold {:.0} ms, longest {:.0} ms.",
-                    left, right, other, self.metrics.avg_hold_ms, self.metrics.max_hold_ms
-                ),
+            let mut detail = format!(
+                "Left {}, right {}{}. Average hold {:.0} ms, longest {:.0} ms.",
+                left,
+                right,
+                self.other_clicks_detail(),
+                self.metrics.avg_hold_ms,
+                self.metrics.max_hold_ms
             );
+            let mut enough = true;
+            for (button, asked, got) in [
+                (MouseButton::Left, asked_left, left),
+                (MouseButton::Right, asked_right, right),
+            ] {
+                let judged = got >= self.cfg.clicks_min_right && !stuck.contains(&button);
+                if got < asked && judged {
+                    enough = false;
+                    detail += &format!(
+                        " You were asked for {} {} clicks and {} were registered: if you clicked about {} times, clicks are being lost.",
+                        asked, button.name(), got, asked
+                    );
+                }
+            }
+            if enough {
+                detail += &format!(" {}", LOST_CLICKS);
+            }
+            detail += swapped;
+            let clicked = |wanted: fn(MouseButton) -> bool| self.clicks.buttons().any(wanted);
+            let mut unchecked = Vec::new();
+            if !clicked(|b| b == MouseButton::Middle) {
+                unchecked.push("the wheel button");
+            }
+            if !clicked(|b| {
+                matches!(
+                    b,
+                    MouseButton::Side | MouseButton::Extra | MouseButton::Other(_)
+                )
+            }) {
+                unchecked.push("side buttons");
+            }
+            // Tilt is not a button and is not read
+            let unchecked = match unchecked.as_slice() {
+                [] => "wheel tilt".to_string(),
+                some => format!("{} and wheel tilt", some.join(", ")),
+            };
+            detail += &format!(" Not checked: {} (if the mouse has them).", unchecked);
+            self.push(Severity::Info, Phase::Clicks, "Clicks recorded", detail);
         } else {
             self.untested.push(Phase::Clicks);
             // A stuck left button explains the low count by itself.
-            if !left_stuck {
-                let detail = if left == 0 {
-                    "No left-button clicks were registered. If you clicked the left button, it may be dead; if you did not, the switch checks were not run.".to_string()
+            if !stuck.contains(&MouseButton::Left) {
+                let (title, detail) = if left == 0 {
+                    (
+                        "No left clicks registered",
+                        "No left-button clicks were registered. If you clicked the left button, it may be dead, or set to a key or macro in the mouse's software; if you did not, the switch checks were not run.".to_string(),
+                    )
                 } else {
-                    format!(
-                        "Only {} left click(s) were registered (need at least {}). If you clicked more often than that, the button is missing clicks; otherwise the switch checks are inconclusive.",
-                        left, self.cfg.clicks_min_left
+                    (
+                        "Not enough clicks recorded",
+                        format!(
+                            "Only {} left click(s) were registered (need at least {}). If you clicked more often than that, the button is missing clicks; otherwise the switch checks are inconclusive.",
+                            left, self.cfg.clicks_min_left
+                        ),
                     )
                 };
-                let title = if left == 0 {
-                    "No left clicks registered"
-                } else {
-                    "Not enough clicks recorded"
-                };
-                self.push(Severity::Info, Phase::Clicks, title, detail);
+                self.push(Severity::Info, Phase::Clicks, title, detail + swapped);
+            } else {
+                self.explained = self.untested.len();
             }
         }
 
-        // Bounce evidence counts even in a short run. Neither a finger nor a
-        // healthy switch can re-press within these gaps, so severity follows
-        // the number of bounces, not their share (see `bounce_verdict`).
-        let bounce_rate = if total_presses > 0 {
-            bounces as f64 / total_presses as f64 * 100.0
+        if right >= self.cfg.clicks_min_right || stuck.contains(&MouseButton::Right) {
+            return;
+        }
+        self.untested.push(Phase::Clicks);
+        // Still on the left button when the longest time was up
+        let cut_off = self.clicks.last_press().is_some_and(|(t, b)| {
+            b == MouseButton::Left && self.now - t < self.cfg.clicks_idle_secs
+        });
+        let (title, detail) = if right > 0 {
+            (
+                "Not enough right clicks recorded",
+                format!(
+                    "Only {} right click(s) were registered (you were asked for {}). If you clicked more often than that, the right button is missing clicks; if you did not, it was not tested.",
+                    right, asked_right
+                ),
+            )
+        } else if cut_off {
+            (
+                "No right clicks registered",
+                "The step ended before you reached the right button, so it was not tested. Run the test again and go on to the right button once the left count is full.".to_string(),
+            )
         } else {
-            0.0
+            (
+                "No right clicks registered",
+                "No right-button clicks were registered. If you clicked the right button, it may be dead, or set to a key or macro in the mouse's software; if you did not, it was not tested.".to_string(),
+            )
         };
+        self.push(Severity::Info, Phase::Clicks, title, detail);
+    }
+
+    fn judge_bounces(&mut self) {
+        let limits = format!(
+            "Each split a click in two: it came within {:.0} ms of the button's last release or {:.0} ms of its last press, and one of the two parts was much shorter than your usual click.",
+            self.cfg.bounce_gap_ms, self.cfg.bounce_threshold_ms
+        );
+        // A link that stops for a moment delivers the clicks made meanwhile
+        // all at once.
+        let link = if self.metrics.movement_freezes > 0 {
+            " The movement step saw the connection stall, and clicks held back by a stall arrive bunched together too: repeat the test close to the receiver, or by cable, before blaming the switch."
+        } else {
+            ""
+        };
+        // Bounce evidence counts even in a short run, and severity follows
+        // the number of bounces, not their share (see `bounce_verdict`).
+        let bounces = self.metrics.bounce_events;
+        let which = self.clicks.bounce_summary();
         match bounce_verdict(bounces) {
             BounceVerdict::Failing => self.push(
                 Severity::Critical,
                 Phase::Clicks,
                 "Switch bounce (accidental double clicks)",
                 format!(
-                    "{} press(es) came within {:.0} ms of the previous release, or within {:.0} ms of the previous press, of the same button ({:.1}% of presses). This is the classic sign of a worn microswitch.",
-                    bounces, self.cfg.bounce_gap_ms, self.cfg.bounce_threshold_ms, bounce_rate
+                    "{} extra press(es): {}. {} This is the classic sign of a worn microswitch. Very fast clicking, or two fingers on one button, can look the same: if you did that, run the test again at a normal pace.{}",
+                    bounces, which, limits, link
                 ),
             ),
             BounceVerdict::Possible => self.push(
@@ -1663,53 +2498,26 @@ impl AutoTest {
                 Phase::Clicks,
                 "Possible switch bounce",
                 format!(
-                    "{} press(es) came within {:.0} ms of the previous release, or within {:.0} ms of the previous press, of the same button. Re-run the test; if it happens again the switch is starting to fail.",
-                    bounces, self.cfg.bounce_gap_ms, self.cfg.bounce_threshold_ms
+                    "{} extra press(es): {}. {} Run the test again, clicking at a normal pace: if it happens again the switch is starting to fail.{}",
+                    bounces, which, limits, link
                 ),
             ),
             BounceVerdict::None => {}
         }
-        if micro > 0 {
-            self.push(
-                Severity::Warning,
-                Phase::Clicks,
-                "Extremely short presses",
-                format!(
-                    "{} press(es) lasted under {:.0} ms, which a finger cannot do. This is contact bounce inside the switch.",
-                    micro, self.cfg.micro_press_ms
-                ),
-            );
-        }
-        if sticky >= 2 {
-            self.push(
-                Severity::Warning,
-                Phase::Clicks,
-                "Slow or sticky releases",
-                format!(
-                    "{} click(s) were held longer than {:.0} ms although you were asked to click normally (longest {:.0} ms). If you were not holding the button, the switch is releasing late.",
-                    sticky, self.cfg.sticky_threshold_ms, self.metrics.max_hold_ms
-                ),
-            );
-        } else if sticky == 1 {
-            self.push(
-                Severity::Info,
-                Phase::Clicks,
-                "One long click",
-                format!(
-                    "One click was held for {:.0} ms. A single long hold is usually just the hand, not the switch.",
-                    self.metrics.max_hold_ms
-                ),
-            );
-        }
-        if right == 0 && !stuck_names.contains(&"right") {
-            self.untested.push(Phase::Clicks);
-            self.push(
-                Severity::Info,
-                Phase::Clicks,
-                "No right clicks registered",
-                "No right-button clicks were registered. If you clicked the right button, it may be dead; if you did not, it was not tested."
-                    .to_string(),
-            );
+    }
+
+    fn judge_holds(&mut self) {
+        let buttons: Vec<MouseButton> = self.clicks.buttons().collect();
+        for note in self.clicks.hold_notes(&buttons, &self.cfg) {
+            if note.kind == HoldKind::LongerThanOther {
+                self.untested.push(Phase::Clicks);
+            }
+            let severity = if note.kind.is_problem() {
+                Severity::Warning
+            } else {
+                Severity::Info
+            };
+            self.push(severity, Phase::Clicks, note.kind.title(), note.text);
         }
     }
 
@@ -1718,43 +2526,68 @@ impl AutoTest {
     fn feed_scroll(&mut self, t: f64, event: &MouseEvent) {
         if let MouseEvent::Scroll { delta } = *event {
             self.wheel.feed(t, delta);
-            self.metrics.scroll_up = self.wheel.up;
-            self.metrics.scroll_down = self.wheel.down;
-            // A skip is a wrong-way notch within tens of ms, which frame-
-            // quantised timestamps cannot resolve.
-            if self.cfg.timing_reliable {
-                self.metrics.scroll_reversals = self.wheel.skips;
-            }
+            self.measure_scroll();
+        }
+    }
+
+    fn measure_scroll(&mut self) {
+        self.metrics.scroll_up = self.wheel.up;
+        self.metrics.scroll_down = self.wheel.down;
+        self.metrics.scroll_direction_changes = self.wheel.direction_changes;
+        // A skip is a wrong-way notch within tens of ms, which frame-
+        // quantised timestamps cannot resolve.
+        if self.cfg.timing_reliable {
+            self.metrics.scroll_reversals = self.wheel.skips;
+            self.metrics.scroll_lone_reversals = self.wheel.lone;
+            self.metrics.scroll_came_back = self.wheel.came_back;
         }
     }
 
     fn finalize_scroll(&mut self) {
+        self.wheel.finish();
+        self.measure_scroll();
         let up = self.metrics.scroll_up;
         let down = self.metrics.scroll_down;
         let total = up + down;
-        let reversals = self.metrics.scroll_reversals;
-        if total < 5 {
+        let min_each = self.cfg.scroll_min_each;
+        if total < min_each {
             self.untested.push(Phase::Scroll);
             self.push(
                 Severity::Info,
                 Phase::Scroll,
                 "Not enough scrolling recorded",
                 if total == 0 {
-                    "No scroll notches were registered. If you turned the wheel, it may be dead; if you did not, the wheel was not tested.".to_string()
+                    "No scroll notches were registered. If you turned the wheel, it may be dead; if you did not, the wheel was not tested. If there is no wheel, leave this step out before the run.".to_string()
                 } else {
                     format!(
-                        "Only {} notch(es) were registered (need 5). If you scrolled more than that, the wheel is missing notches; otherwise the wheel checks are inconclusive.",
-                        total
+                        "Only {} notch(es) were registered (need {} each way). If you scrolled more than that, the wheel is missing notches; otherwise the wheel checks are inconclusive.",
+                        total, min_each
                     )
                 },
             );
             return;
         }
+        let asked = self.cfg.scroll_target_each;
+        let skips = self.metrics.scroll_reversals;
+        let lone = self.metrics.scroll_lone_reversals;
+        let came_back = self.metrics.scroll_came_back;
+        let mut detail = format!("{} notches down, {} notches up.", down, up);
+        if up.min(down) >= min_each && up.min(down) < asked {
+            detail += &format!(
+                " You were asked for about {} each way: if you turned the wheel that far, it is losing notches.",
+                asked
+            );
+        } else {
+            detail += &format!(" {}", LOST_NOTCHES);
+        }
+        if self.cfg.timing_reliable && skips + lone == 0 && came_back < SKIP_FAULT_COUNT {
+            detail += &self.wheel.remarks();
+        }
         self.push(
             Severity::Info,
             Phase::Scroll,
             "Scroll wheel recorded",
-            format!("{} notches down, {} notches up.", down, up),
+            detail,
         );
         if up == 0 || down == 0 {
             // Without raw input up and down are the window system's, which
@@ -1783,28 +2616,58 @@ impl AutoTest {
                 "Wheel only registered one direction",
                 detail,
             );
+        } else if up.min(down) < min_each {
+            // A lost notch and one never turned look the same
+            let (few, way) = match (self.cfg.timing_reliable, up < down) {
+                (true, true) => (up, "up"),
+                (true, false) => (down, "down"),
+                (false, _) => (up.min(down), "one way"),
+            };
+            self.untested.push(Phase::Scroll);
+            self.push(
+                Severity::Info,
+                Phase::Scroll,
+                "Few notches in one direction",
+                format!(
+                    "Only {} notch(es) {} were registered, against {} the other way; you were asked for about {} each way. If you turned the wheel that far, it is losing notches in that direction; if you did not, run the test again.",
+                    few, way, up.max(down), asked
+                ),
+            );
         }
         // Like switch bounce, judged on the count. Three are needed because a
-        // healthy wheel let go just past a detent can spring back one notch.
-        let rate = reversals as f64 / total as f64 * 100.0;
-        if reversals >= SKIP_FAULT_COUNT {
+        // finger can flick the wheel back once or twice.
+        let wrong_way = self.wheel.wrong_way_summary();
+        if skips >= SKIP_FAULT_COUNT {
             self.push(
                 Severity::Critical,
                 Phase::Scroll,
                 "Scroll wheel skipping",
                 format!(
-                    "{} notch(es) were reported in the opposite direction within {:.0} ms of the previous notch ({:.1}%). The encoder is worn or dirty and the page will jump back while scrolling.",
-                    reversals, self.cfg.scroll_reversal_ms, rate
+                    "{} The encoder is worn or dirty and the page will jump back while scrolling.",
+                    wrong_way
                 ),
             );
-        } else if reversals > 0 {
+        } else if skips + lone > 0 {
             self.push(
                 Severity::Warning,
                 Phase::Scroll,
                 "Possible scroll wheel skip",
                 format!(
-                    "{} notch(es) reversed direction within {:.0} ms. Re-run the test; a repeat indicates a failing encoder.",
-                    reversals, self.cfg.scroll_reversal_ms
+                    "{} A finger turning the wheel back for a moment can look the same. Run the test again, turning steadily one way and then the other; a repeat indicates a worn or dirty encoder.",
+                    wrong_way
+                ),
+            );
+        } else if came_back >= SKIP_FAULT_COUNT {
+            // Turned a notch at a time, a worn encoder and a healthy wheel
+            // let go just past a click cannot be told apart.
+            self.untested.push(Phase::Scroll);
+            self.push(
+                Severity::Info,
+                Phase::Scroll,
+                "Notches that came back",
+                format!(
+                    "{} times the wheel reported a notch back just as it stopped. A healthy wheel let go between two clicks springs back like that, but a worn encoder looks the same when the wheel is turned a click at a time. Run the test again and turn the wheel in longer strokes to tell them apart.",
+                    came_back
                 ),
             );
         }
@@ -1881,13 +2744,18 @@ impl AutoTest {
             String::new()
         };
         // Smooth hand movements are not lifts; say how many were left out.
-        let nudges = match self.lift_tally.nudges {
+        let mut nudges = match self.lift_tally.nudges {
             0 => String::new(),
             k => format!(
                 " {} movement(s) that sped up and slowed down smoothly, as the hand moves the mouse, were not judged.",
                 k
             ),
         };
+        // A sensor that never stops tracking in the air moves the cursor just
+        // as the circles of this step do: only the user can tell.
+        if self.lift_tally.hand_movements() > 0 {
+            nudges += " If the cursor also moved while the mouse was in the air, the lift-off distance is too high.";
+        }
         // Without a way to count lifts, one movement after a pause is the
         // least sign that the step was done at all.
         match self.lift_tally.verdict(resumes, 1) {
@@ -1895,20 +2763,45 @@ impl AutoTest {
                 // Without a pause followed by movement there was no lift or
                 // set-down to check, so "no jumps" would claim something
                 // never measured.
+                let never_still = self
+                    .lift
+                    .as_ref()
+                    .is_some_and(|d| d.state() == LiftState::Settling);
                 self.untested.push(Phase::Lift);
                 self.push(
                     Severity::Info,
                     Phase::Lift,
                     "Lift-off not tested",
-                    "No movement after a pause was recorded, so cursor jumps on lift or set-down could not be checked. Lift the mouse, set it down, keep it still for a moment and then move it during this step.".to_string(),
+                    if never_still {
+                        let lay_still = if self.cfg.dpi.is_some() {
+                            "its sensor moves the cursor on its own: see the Sensor at rest step."
+                        } else {
+                            "enter its DPI and run again: at a DPI far above the assumed 800, ordinary sensor noise looks like movement."
+                        };
+                        format!(
+                            "The mouse was never still for 0.1 s in this step, so no lift or set-down could be told from other movement. Set it down and leave it still for a second before and after each lift. If it did lie still, {}",
+                            lay_still
+                        )
+                    } else {
+                        "No movement after a pause was recorded, so cursor jumps on lift or set-down could not be checked. Lift the mouse, set it down, keep it still for a moment and then move it during this step. A trackball or pointing stick cannot be lifted: say so before the run and the step is left out.".to_string()
+                    },
                 );
             }
-            LiftVerdict::Clean => {
+            LiftVerdict::Clean | LiftVerdict::MovedInLifts => {
                 // Sliding the mouse is no lift; say when nothing that looked
                 // like a lift or set-down was seen at all.
                 let seen = match self.lift_tally.quiet {
                     0 => "no small lift or set-down movement was seen, so either every lift was perfectly clean or the mouse was not lifted (the Lift-Off Jump test counts lifts for a definite result)".to_string(),
                     quiet => format!("{} lift or set-down movement(s) checked", quiet),
+                };
+                // What a wrong guess of the DPI would hide
+                let dpi_note = if assumed {
+                    format!(
+                        " The mouse's DPI was not given, so {:.0} DPI is assumed; if it is set lower, larger jumps than that could have passed.",
+                        dpi
+                    )
+                } else {
+                    String::new()
                 };
                 self.push(
                     Severity::Info,
@@ -1939,8 +2832,13 @@ impl AutoTest {
                     Phase::Lift,
                     "Possible cursor jumps on lift",
                     format!(
-                        "{} movements after a pause carried the cursor more than {} and then stopped (largest {:.1} mm), but {} of them started or stopped gently enough to be the hand - for example the mouse landing while it still moved sideways, or a mouse reporting too rarely to show how it moved. Set the mouse straight down without sliding it and repeat, or run the Lift-Off Jump test: if they come back, the lift-off distance is likely too high.{}{}",
-                        n, threshold, max_mm, possible, nudges, dpi_note
+                        "{} movements after a pause carried the cursor more than {} and then stopped (largest {:.1} mm), but the hand could have made them: {}. Set the mouse straight down without sliding it and repeat, or run the Lift-Off Jump test: if they come back, the lift-off distance is likely too high.{}{}",
+                        n,
+                        threshold,
+                        max_mm,
+                        self.lift_tally.why_possible(),
+                        nudges,
+                        dpi_note
                     ),
                 );
             }
@@ -1955,7 +2853,7 @@ impl AutoTest {
                     Phase::Lift,
                     "Possible cursor jumps on lift",
                     format!(
-                        "{} movements after a pause carried the cursor more than {} and then stopped (largest {:.1} mm). The mouse's DPI was not given: if it is set to {:.0} DPI or lower, the sensor keeps tracking while lifted (lower the lift-off distance or use a plainer surface); at a higher DPI the same counts are a shorter distance and may be ordinary set-down shifts. Run the Lift-Off Jump test with the mouse's DPI set to tell them apart.{}",
+                        "{} movements after a pause carried the cursor more than {} and then stopped (largest {:.1} mm). The mouse's DPI was not given: if it is set to {:.0} DPI or lower, the sensor keeps tracking while lifted (lower the lift-off distance or use a plainer surface); at a higher DPI the same counts are a shorter distance and may be ordinary set-down shifts. Enter the mouse's DPI and run again to tell them apart.{}",
                         n, threshold, max_mm, dpi, nudges
                     ),
                 );
@@ -2051,7 +2949,7 @@ mod tests {
 
         fn good_movement(&mut self) {
             assert_eq!(self.phase(), Some(Phase::Movement));
-            self.move_for(4.0, 1.0);
+            self.move_for(10.5, 1.0);
             self.at.tick(self.t);
         }
 
@@ -2060,7 +2958,7 @@ mod tests {
             for _ in 0..20 {
                 self.click(MouseButton::Left, 70.0, 200.0);
             }
-            for _ in 0..5 {
+            for _ in 0..10 {
                 self.click(MouseButton::Right, 80.0, 250.0);
             }
         }
@@ -2347,7 +3245,7 @@ mod tests {
                 hz,
                 f
             );
-            // At 1 kHz the step ends once 3 s of fast movement are timed
+            // The step ends once 10 s of fast movement are timed
             let freezes = sim.at.metrics.movement_freezes;
             assert!((2..=6).contains(&freezes), "{} Hz: {}", hz, freezes);
         }
@@ -2413,7 +3311,7 @@ mod tests {
             let mut sim = Sim::new(cfg());
             sim.good_rest();
             path_stream(&mut sim, 12.5, hz, passes, |_| false);
-            assert!(sim.at.long_gaps.len() >= 5, "{} Hz", hz);
+            assert!(sim.at.gaps.len() >= 5, "{} Hz", hz);
             assert_eq!(sim.at.metrics.movement_freezes, 0, "{} Hz", hz);
         }
     }
@@ -2516,6 +3414,67 @@ mod tests {
     }
 
     #[test]
+    fn test_lost_movement_at_125hz_needs_the_dpi_to_be_a_fault() {
+        // Fast circles (1.5 m/s at 1000 DPI) with the reports and their
+        // movement gone for 0.3 s every 2 s. A hand could stop that hard
+        // for all the counts say; at 1000 DPI it could not.
+        let circle = |t: f64| {
+            let a = std::f64::consts::TAU * 2.0 * t;
+            (4800.0 * a.cos(), 4800.0 * a.sin())
+        };
+        let lost = |t: f64| t % 2.0 > 1.7;
+        let run = |dpi: Option<f64>| {
+            let mut sim = Sim::new(Config { dpi, ..cfg() });
+            sim.good_rest();
+            lossy_stream(&mut sim, 12.5, 125.0, circle, lost, i64::MAX);
+            sim
+        };
+        let sim = run(Some(1000.0));
+        let f = movement_findings(&sim);
+        assert!(
+            f.contains(&(Severity::Warning, "Movement froze".to_string())),
+            "{:?}",
+            f
+        );
+
+        let mut sim = run(None);
+        let f = movement_findings(&sim);
+        assert!(f.iter().all(|(s, _)| *s == Severity::Info), "{:?}", f);
+        assert_eq!(sim.at.metrics.movement_freezes, 0);
+        let stops = sim.at.metrics.movement_abrupt_stops;
+        assert!(stops >= 5);
+        let told = detail_of(&sim, &format!("Movement stopped {} times", stops));
+        assert!(told.contains("hand") && told.contains("connection"));
+        sim.good_clicks();
+        sim.good_scroll();
+        sim.good_lift();
+        assert_eq!(sim.at.report().unwrap().verdict, Verdict::Inconclusive);
+    }
+
+    #[test]
+    fn test_freezes_over_a_second_are_flagged() {
+        // The link is gone for 1.3 s every 3.5 s: longer than the gaps the
+        // Stutter page calls freezes
+        let mut sim = Sim::new(cfg());
+        sim.good_rest();
+        let circle = |t: f64| {
+            let a = std::f64::consts::TAU * 1.5 * t;
+            (900.0 * a.cos(), 900.0 * a.sin())
+        };
+        let lost = |t: f64| t % 3.5 > 2.2;
+        lossy_stream(&mut sim, 12.5, 1000.0, circle, lost, i64::MAX);
+        let f = movement_findings(&sim);
+        assert!(
+            f.contains(&(Severity::Warning, "Movement froze".to_string())),
+            "{:?}",
+            f
+        );
+        // Explained by the freezes, so not listed as pauses as well
+        assert!(!f.iter().any(|(_, t)| t == "Pauses during movement"));
+        assert!(sim.at.metrics.max_interval_ms > 1290.0);
+    }
+
+    #[test]
     fn test_hard_stops_at_high_rates_are_not_freezes() {
         // Circles at 1 and 8 kHz, at about 400 and 26000 DPI, where the hand
         // stops for 0.3 s once a second, slowing down and speeding up over
@@ -2539,23 +3498,39 @@ mod tests {
     #[test]
     fn test_clipped_reports_are_flagged_not_stutters() {
         // Brisk circles at 125 Hz and 1600 DPI (about 200 counts a poll at
-        // the fastest) on a mouse with 8-bit reports
+        // the fastest) on a mouse with 8-bit reports, full at 25 cm/s
         let circle = |t: f64| {
             let a = std::f64::consts::TAU * t;
             (4000.0 * a.cos(), 4000.0 * a.sin())
         };
-        let mut sim = Sim::new(cfg());
-        sim.good_rest();
-        lossy_stream(&mut sim, 12.5, 125.0, circle, |_| false, 127);
-        let f = movement_findings(&sim);
+        let clipped = |dpi: Option<f64>| {
+            let mut sim = Sim::new(Config { dpi, ..cfg() });
+            sim.good_rest();
+            lossy_stream(&mut sim, 12.5, 125.0, circle, |_| false, 127);
+            sim
+        };
+        let severity = |sim: &Sim| {
+            movement_findings(sim)
+                .into_iter()
+                .find(|(_, title)| title == "Movement clipped at high speed")
+                .map(|(severity, _)| severity)
+        };
+        // At 800 DPI they are full at 50 cm/s: what an office mouse does.
+        // Without the DPI nobody can say which it is
+        assert_eq!(severity(&clipped(Some(800.0))), Some(Severity::Info));
+        let sim = clipped(None);
+        assert_eq!(severity(&sim), Some(Severity::Info));
+        let told = detail_of(&sim, "Movement clipped at high speed");
         assert!(
-            f.contains(&(
-                Severity::Warning,
-                "Movement clipped at high speed".to_string()
-            )),
-            "{:?}",
-            f
+            told.contains("50 cm/s if the mouse is set to 800"),
+            "{}",
+            told
         );
+        let sim = clipped(Some(1600.0));
+        assert_eq!(severity(&sim), Some(Severity::Warning));
+        let told = detail_of(&sim, "Movement clipped at high speed");
+        assert!(told.contains("about 25 cm/s"), "{}", told);
+        let f = movement_findings(&sim);
         assert!(!f.iter().any(|(_, t)| t.contains("tutter")), "{:?}", f);
         assert_eq!(sim.at.metrics.clip_limit_counts, Some(127));
         assert!(sim.at.metrics.clipped_reports > 100);
@@ -2566,6 +3541,30 @@ mod tests {
         let f = movement_findings(&sim);
         assert!(f.iter().all(|(s, _)| *s == Severity::Info), "{:?}", f);
         assert_eq!(sim.at.metrics.clipped_reports, 0);
+    }
+
+    #[test]
+    fn test_clipping_on_a_ps2_port_is_told_to_lower_the_dpi() {
+        // Nine bits a report, 100 a second: no setting raises that
+        let circle = |t: f64| {
+            let a = std::f64::consts::TAU * t;
+            (6000.0 * a.cos(), 6000.0 * a.sin())
+        };
+        let mut sim = Sim::new(cfg());
+        sim.good_rest();
+        lossy_stream(&mut sim, 12.5, 100.0, circle, |_| false, 255);
+        assert_eq!(sim.at.metrics.clip_limit_counts, Some(255));
+        let told = detail_of(&sim, "Movement clipped at high speed");
+        assert!(told.contains("Lower the DPI"), "{}", told);
+        assert!(!told.contains("raise"), "{}", told);
+    }
+
+    fn detail_of(sim: &Sim, title: &str) -> String {
+        let findings = sim.at.findings_so_far();
+        match findings.iter().find(|f| f.title == title) {
+            Some(f) => f.detail.clone(),
+            None => panic!("no {:?} in {:?}", title, movement_findings(sim)),
+        }
     }
 
     fn movement_findings(sim: &Sim) -> Vec<(Severity, String)> {
@@ -2631,15 +3630,77 @@ mod tests {
         assert_eq!(r.metrics.polling_hz, Some(1000));
         assert_eq!(r.metrics.polling_nominal_hz, Some(1000));
         assert_eq!(r.metrics.left_clicks, 20);
-        assert_eq!(r.metrics.right_clicks, 5);
+        assert_eq!(r.metrics.right_clicks, 10);
         assert_eq!(r.metrics.scroll_up, 10);
         assert_eq!(r.metrics.scroll_down, 10);
         assert_eq!(r.metrics.scroll_reversals, 0);
         assert_eq!(r.metrics.lift_jumps, 0);
         assert_eq!(r.metrics.rest_move_events, 0);
         assert!(r.duration_secs > 20.0);
+        // What is printed around the findings
+        assert_eq!(r.headline(), "Healthy");
+        assert!(r.steps_line().starts_with("5 of 5 steps gave a result in "));
+        assert!(r.undecided_lines().is_empty());
+        assert_eq!(r.left_out_line(), None);
+        assert_eq!(
+            r.not_covered_line(),
+            "Not covered: DPI accuracy, angle snapping and acceleration (each has its own test), click latency, and every button except left and right."
+        );
         // Findings are sorted most severe first; all Info here
         assert!(r.findings.iter().all(|f| f.severity == Severity::Info));
+    }
+
+    #[test]
+    fn test_report_names_the_mouse_it_measured() {
+        let device = DeviceInfo::from_evdev("G305", crate::device::Connection::Usb, 0x046d, 0xc53f);
+        let mut sim = Sim::new(Config {
+            device: Some(device.clone()),
+            ..cfg()
+        });
+        sim.good_rest();
+        sim.at.abort();
+        let r = sim.at.report().unwrap();
+        assert_eq!(r.device, Some(device));
+        assert_eq!(
+            r.device_line().as_deref(),
+            Some("Mouse: G305 (046D:C53F, USB)")
+        );
+    }
+
+    #[test]
+    fn test_not_covered_line_follows_the_clicks() {
+        let mut sim = Sim::new(cfg());
+        sim.good_rest();
+        sim.at.abort();
+        let mut r = sim.at.report().unwrap().clone();
+        assert!(r.not_covered_line().ends_with("and every button."));
+        r.metrics.left_clicks = 12;
+        assert!(r
+            .not_covered_line()
+            .ends_with("and every button except left."));
+        // Which of the other buttons were clicked is not counted
+        r.metrics.other_clicks = 2;
+        assert!(r
+            .not_covered_line()
+            .ends_with("and any button you did not click."));
+    }
+
+    #[test]
+    fn test_left_out_steps_are_named() {
+        let mut sim = Sim::new(Config {
+            include_scroll: false,
+            include_lift: false,
+            ..cfg()
+        });
+        sim.good_rest();
+        sim.good_movement();
+        sim.good_clicks();
+        let r = sim.at.report().unwrap();
+        assert_eq!(r.verdict, Verdict::Healthy, "{:?}", titles(r));
+        let line = r.left_out_line().expect("left-out steps");
+        assert!(line.starts_with("Left out: Scroll wheel (you said this device has none)"));
+        assert!(line.ends_with("(you said this device cannot be lifted)"));
+        assert!(r.steps_line().starts_with("3 of 3 steps"));
     }
 
     #[test]
@@ -2652,30 +3713,176 @@ mod tests {
             .feed(sim.t, &MouseEvent::ButtonRelease(MouseButton::Left));
         sim.t = 1.9;
         sim.at.feed(sim.t, &MouseEvent::Move { dx: -40, dy: 5 });
-        // After settle: single-count jitter throughout the rest window
+        // After settle: single counts one way throughout the rest window
         sim.t = 2.2;
         for _ in 0..10 {
             sim.at.feed(sim.t, &MouseEvent::Move { dx: 1, dy: 0 });
-            sim.t += 0.45;
+            sim.t += 0.5;
         }
         sim.idle(3.0);
         assert_eq!(sim.phase(), Some(Phase::Movement));
         let f = sim.at.findings_so_far();
         assert!(f
             .iter()
-            .any(|f| f.title == "Sensor jitter at rest" && f.severity == Severity::Warning));
+            .any(|f| f.title == "Cursor drifts slowly at rest" && f.severity == Severity::Warning));
         assert_eq!(sim.at.metrics.rest_move_events, 10);
         assert_eq!(sim.at.metrics.rest_motion_seconds, 5);
+        assert_eq!(sim.at.metrics.rest_reach_counts, 10.0);
+        assert_eq!(sim.at.metrics.rest_drift_per_minute, Some(120.0));
+        // No distance without the DPI
+        assert_eq!(sim.at.metrics.rest_reach_mm, None);
     }
 
     #[test]
-    fn test_rest_phantom_click_and_drift_are_critical() {
+    fn test_a_trackball_gets_instructions_and_advice_that_fit() {
+        let trackball = Config {
+            include_lift: false,
+            ..cfg()
+        };
+        for phase in AutoTest::new(trackball.clone()).phases() {
+            let text = trackball.instruction(*phase);
+            assert!(!text.contains("mouse"), "{}", text);
+        }
+        assert!(trackball.instruction(Phase::Movement).contains("ball"));
+        assert_eq!(
+            cfg().instruction(Phase::Movement),
+            Phase::Movement.instruction()
+        );
+        // A pointing stick creeping back after use
+        let rest_text = |cfg: Config| {
+            let mut sim = Sim::new(cfg);
+            for i in 0..40 {
+                sim.at
+                    .feed(2.05 + 0.12 * i as f64, &MouseEvent::Move { dx: 1, dy: 0 });
+            }
+            sim.t = 7.0;
+            sim.idle(0.5);
+            sim.at.findings_so_far()[0].detail.clone()
+        };
+        let text = rest_text(trackball);
+        assert!(text.contains("pointing stick"), "{}", text);
+        assert!(!text.contains("surface"), "{}", text);
+        assert!(rest_text(cfg()).contains("surface"));
+    }
+
+    #[test]
+    fn test_flicker_at_rest_is_not_a_warning() {
+        // One count out and back, five times a second: a path of 24 counts
+        // that goes nowhere
+        for dpi in [None, Some(400.0), Some(26_000.0)] {
+            let mut sim = Sim::new(Config { dpi, ..cfg() });
+            for i in 0..24 {
+                sim.at.feed(
+                    2.1 + 0.2 * i as f64,
+                    &MouseEvent::Move {
+                        dx: 1 - 2 * (i % 2),
+                        dy: 0,
+                    },
+                );
+            }
+            sim.t = 7.0;
+            sim.idle(0.5);
+            assert_eq!(
+                rest_findings(&sim),
+                vec![(Severity::Info, "Slight sensor noise at rest".to_string())]
+            );
+            assert_eq!(sim.at.metrics.rest_distance_counts, 24.0);
+            assert_eq!(sim.at.metrics.rest_reach_counts, 1.0);
+            assert!(sim.at.untested.is_empty());
+        }
+    }
+
+    #[test]
+    fn test_trembling_at_rest_is_judged_by_the_dpi() {
+        // Up to 8 counts from where it was, all through the step
+        let places = [0, 8, -8, 0, 8, 0, -8, 8, 0, -8];
+        let run = |dpi: Option<f64>| {
+            let mut sim = Sim::new(Config { dpi, ..cfg() });
+            for i in 0..40usize {
+                sim.at.feed(
+                    2.05 + 0.12 * i as f64,
+                    &MouseEvent::Move {
+                        dx: places[i % 10] - if i > 0 { places[(i - 1) % 10] } else { 0 },
+                        dy: 0,
+                    },
+                );
+            }
+            sim.t = 7.0;
+            sim.idle(0.5);
+            (rest_findings(&sim), sim.at.untested.clone())
+        };
+        assert_eq!(
+            run(Some(800.0)),
+            (
+                vec![(Severity::Warning, "Sensor jitter at rest".to_string())],
+                vec![]
+            )
+        );
+        assert_eq!(
+            run(Some(12_000.0)),
+            (
+                vec![(Severity::Info, "Slight sensor noise at rest".to_string())],
+                vec![]
+            )
+        );
+        // Not known: the step is inconclusive, not a warning and not a pass
+        assert_eq!(
+            run(None),
+            (
+                vec![(Severity::Info, "Possible sensor jitter at rest".to_string())],
+                vec![Phase::Rest]
+            )
+        );
+    }
+
+    #[test]
+    fn test_one_click_at_rest_asks_for_a_rerun() {
+        let run = |presses: &[f64], moves: &[f64]| {
+            let mut sim = Sim::new(cfg());
+            for i in 0..5000 {
+                let t = 2.0 + 0.001 * i as f64;
+                let at = |times: &[f64]| times.iter().any(|&p| (p - t).abs() < 0.0005);
+                if at(moves) {
+                    sim.at.feed(t, &MouseEvent::Move { dx: 9, dy: 4 });
+                }
+                if at(presses) {
+                    sim.at.feed(t, &MouseEvent::ButtonPress(MouseButton::Right));
+                    sim.at
+                        .feed(t + 0.0002, &MouseEvent::ButtonRelease(MouseButton::Right));
+                }
+            }
+            sim.t = 7.0;
+            sim.idle(0.5);
+            (rest_findings(&sim), sim.at.untested.clone())
+        };
+        let with = |f: &[(Severity, String)], severity, title: &str| {
+            f.contains(&(severity, title.to_string()))
+        };
+        let (f, untested) = run(&[4.0], &[]);
+        assert!(with(&f, Severity::Warning, "Click during the rest step"));
+        assert!(untested.is_empty());
+        // Two separate ones are the switch
+        let (f, _) = run(&[3.0, 4.8], &[]);
+        assert!(with(&f, Severity::Critical, "Phantom clicks"));
+        // The hand still on the mouse: nothing was learnt about the switch
+        let (f, untested) = run(&[2.8], &[2.5, 2.7, 2.9, 2.91]);
+        assert!(with(&f, Severity::Info, "Click before the hand had left"));
+        assert!(f.iter().all(|(s, _)| *s == Severity::Info), "{:?}", f);
+        assert_eq!(untested, vec![Phase::Rest]);
+    }
+
+    #[test]
+    fn test_rest_phantom_clicks_and_drift_are_critical() {
         let mut sim = Sim::new(cfg());
         sim.t = 2.5;
-        sim.at
-            .feed(sim.t, &MouseEvent::ButtonPress(MouseButton::Left));
-        sim.at
-            .feed(sim.t + 0.05, &MouseEvent::ButtonRelease(MouseButton::Left));
+        for at in [0.0, 1.5] {
+            sim.at
+                .feed(sim.t + at, &MouseEvent::ButtonPress(MouseButton::Left));
+            sim.at.feed(
+                sim.t + at + 0.05,
+                &MouseEvent::ButtonRelease(MouseButton::Left),
+            );
+        }
         for i in 0..40 {
             sim.at
                 .feed(sim.t + 0.1 * i as f64, &MouseEvent::Move { dx: 1, dy: 1 });
@@ -2718,10 +3925,113 @@ mod tests {
     }
 
     #[test]
+    fn test_one_late_report_is_named_not_flagged() {
+        // One 20 ms hitch in the whole step
+        let mut sim = Sim::new(cfg());
+        sim.good_rest();
+        sim.move_for(4.0, 1.0);
+        sim.t += 0.020;
+        sim.move_for(6.5, 1.0);
+        sim.at.tick(sim.t);
+        let f = movement_findings(&sim);
+        assert!(f.iter().all(|(s, _)| *s == Severity::Info), "{:?}", f);
+        let told = detail_of(&sim, "Few late reports");
+        assert!(told.starts_with("1 of "), "{}", told);
+        assert!(told.contains("worst gap 21.0 ms"), "{}", told);
+        sim.good_clicks();
+        sim.good_scroll();
+        sim.good_lift();
+        assert_eq!(sim.at.report().unwrap().verdict, Verdict::Healthy);
+    }
+
+    #[test]
+    fn test_clean_movement_says_how_much_was_judged() {
+        let mut sim = Sim::new(cfg());
+        sim.good_rest();
+        sim.good_movement();
+        let told = detail_of(&sim, "Steady movement");
+        assert!(
+            told.starts_with("No stutters or freezes in 10 s of fast movement"),
+            "{}",
+            told
+        );
+        // 1000 Hz shows every hard stop of a hand, 125 Hz does not
+        assert!(!told.contains("would not show"), "{}", told);
+        let mut sim = Sim::new(cfg());
+        sim.good_rest();
+        sim.move_for(12.5, 8.0);
+        sim.at.tick(sim.t);
+        let told = detail_of(&sim, "Steady movement");
+        assert!(told.contains("would not show"), "{}", told);
+    }
+
+    /// `secs` of fast movement on a mouse polled at `hz`; polls for which
+    /// `misses(k)` bring nothing, and their movement comes with the next
+    /// report when `summed`.
+    fn polls(sim: &mut Sim, secs: f64, hz: f64, summed: bool, mut misses: impl FnMut(u64) -> bool) {
+        let t0 = sim.t;
+        let mut owed = 1;
+        for k in 1..=(secs * hz) as u64 {
+            if misses(k) {
+                owed += i32::from(summed);
+                continue;
+            }
+            sim.t = t0 + k as f64 / hz;
+            let (dx, dy) = (8 * owed, -3 * owed);
+            sim.at.feed(sim.t, &MouseEvent::Move { dx, dy });
+            owed = 1;
+        }
+        sim.at.tick(sim.t);
+    }
+
+    #[test]
+    fn test_a_mouse_at_its_own_pace_is_not_unstable() {
+        // 600 and 750 reports a second on a 1000 Hz port
+        for own in [600, 750] {
+            let mut sim = Sim::new(cfg());
+            sim.good_rest();
+            polls(&mut sim, 12.0, 1000.0, false, |k| {
+                k * own / 1000 == (k - 1) * own / 1000
+            });
+            let f = movement_findings(&sim);
+            assert!(f.iter().all(|(s, _)| *s == Severity::Info), "{:?}", f);
+            detail_of(&sim, "The mouse reports at its own pace");
+            assert!(sim.at.metrics.own_pace);
+            let arriving = sim.at.metrics.delivered_hz.unwrap();
+            assert!(arriving.abs_diff(own as u32) < 10, "{}", arriving);
+            let told = detail_of(&sim, "Polling rate measured");
+            assert!(
+                told.starts_with(&format!("About {} reports a second arrive.", arriving)),
+                "{}",
+                told
+            );
+        }
+    }
+
+    #[test]
+    fn test_lost_reports_are_flagged_at_8khz() {
+        // Two in five reports never leave the mouse's radio; the next one
+        // carries their movement
+        let mut seed = 5u64;
+        let mut sim = Sim::new(cfg());
+        sim.good_rest();
+        polls(&mut sim, 12.0, 8000.0, true, |_| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (seed >> 33) % 5 < 2
+        });
+        assert!(!sim.at.metrics.own_pace);
+        let arriving = sim.at.metrics.delivered_hz.unwrap();
+        assert!((4600..5000).contains(&arriving), "{}", arriving);
+        let f = movement_findings(&sim);
+        assert!(f.iter().any(|(s, _)| *s == Severity::Warning), "{:?}", f);
+    }
+
+    #[test]
     fn test_movement_low_rate_and_pauses() {
         let mut sim = Sim::new(cfg());
         sim.good_rest();
-        // 40 Hz mouse with a 2 s dropout in the middle
+        // 40 Hz mouse with a 2 s dropout in the middle, and silent from 8 s
+        // to the end of the step
         sim.move_for(3.0, 25.0);
         sim.t += 2.0;
         sim.move_for(3.0, 25.0);
@@ -2731,7 +4041,33 @@ mod tests {
             .contains(&(Severity::Warning, "Very low polling rate".to_string())));
         let f = sim.at.findings_so_far();
         assert!(f.iter().any(|f| f.title == "Pauses during movement"));
+        assert_eq!(sim.at.metrics.movement_pauses, 2);
+    }
+
+    #[test]
+    fn test_silence_until_the_step_ends_is_a_pause() {
+        // The mouse stops reporting for good after 5 s: no report comes to
+        // end the gap
+        let mut sim = Sim::new(cfg());
+        sim.good_rest();
+        sim.move_for(5.0, 1.0);
+        sim.idle(12.0);
+        assert_ne!(sim.phase(), Some(Phase::Movement));
         assert_eq!(sim.at.metrics.movement_pauses, 1);
+        detail_of(&sim, "Pauses during movement");
+
+        // Moved to the end of the step there is none, nor when the reports
+        // stopped because the computer lost them: that has its own finding
+        let mut sim = Sim::new(cfg());
+        sim.good_rest();
+        sim.good_movement();
+        assert_eq!(sim.at.metrics.movement_pauses, 0);
+        let mut sim = Sim::new(cfg());
+        sim.good_rest();
+        sim.move_for(5.0, 1.0);
+        sim.at.input_lost();
+        sim.idle(12.0);
+        assert_eq!(sim.at.metrics.movement_pauses, 0);
     }
 
     #[test]
@@ -2751,9 +4087,9 @@ mod tests {
             "{:?}",
             movement
         );
-        assert!(movement
-            .iter()
-            .any(|(_, t)| t == "Low polling rate (normal for Bluetooth)"));
+        // The title says no more than is known: the detail names Bluetooth
+        // and PS/2 as normal, and a USB mouse as slow
+        assert!(movement.iter().any(|(_, t)| t == "Low polling rate"));
         // No USB rate fits 89 Hz, so none is named: "looks like a 125 Hz
         // mouse" would read as a USB mouse running slow
         assert_eq!(sim.at.metrics.polling_nominal_hz, None);
@@ -2771,6 +4107,25 @@ mod tests {
         sim.good_lift();
         let r = sim.at.report().unwrap();
         assert_eq!(r.verdict, Verdict::Healthy, "findings: {:?}", titles(r));
+    }
+
+    #[test]
+    fn test_reports_sent_in_a_burst_after_an_outage_are_a_freeze() {
+        // One report per 7.5 ms connection event; for 0.4 s every 2 s the
+        // link is down, and then all the reports made meanwhile arrive
+        let mut sim = Sim::new(cfg());
+        sim.good_rest();
+        bluetooth_stream(&mut sim, 12.0, 7.5, 7.5, |k| {
+            k as f64 * 7.5 % 2000.0 > 1600.0
+        });
+        let f = movement_findings(&sim);
+        let warnings: Vec<_> = f.iter().filter(|(s, _)| *s != Severity::Info).collect();
+        assert_eq!(
+            warnings,
+            [&(Severity::Warning, "Movement froze".to_string())]
+        );
+        assert_eq!(sim.at.metrics.polling_hz, Some(133));
+        assert_eq!(sim.at.metrics.stutter_count, 0);
     }
 
     /// Feeds `secs` of brisk movement from a Bluetooth mouse that makes a
@@ -2890,13 +4245,13 @@ mod tests {
         assert_eq!(sim.at.metrics.polling_nominal_hz, Some(125));
 
         // The link misses one connection event in four: per delivery that
-        // is still an unsteady link
+        // is still a bad link
         let mut sim = Sim::new(cfg());
         sim.good_rest();
         bluetooth_stream(&mut sim, 12.5, 4.0, 11.25, |k| k % 4 == 0);
         let f = movement_findings(&sim);
         assert!(
-            f.contains(&(Severity::Warning, "Unstable polling interval".to_string())),
+            f.contains(&(Severity::Warning, "Reports are being lost".to_string())),
             "{:?}",
             f
         );
@@ -2915,7 +4270,7 @@ mod tests {
 
     #[test]
     fn test_low_polling_rate_thresholds() {
-        let sev = |hz| low_polling_finding(hz).map(|(s, _, _)| s);
+        let sev = |hz| low_polling_finding(hz, false).map(|(s, _, _)| s);
         // Bluetooth connection intervals of 7.5-15 ms: 133-67 Hz
         assert_eq!(sev(133), None);
         assert_eq!(sev(89), Some(Severity::Info));
@@ -2927,8 +4282,54 @@ mod tests {
         assert_eq!(sev(125), None);
         assert_eq!(sev(110), None);
         assert_eq!(sev(109), Some(Severity::Info));
-        let (_, _, detail) = low_polling_finding(100).unwrap();
+        let (_, _, detail) = low_polling_finding(100, false).unwrap();
         assert!(detail.contains("Bluetooth") && detail.contains("125 Hz"));
+    }
+
+    #[test]
+    fn test_the_rate_is_named_with_what_to_do_if_it_should_be_higher() {
+        for (interval_ms, hz, hint) in [(8.0, 125, true), (2.0, 500, true), (1.0, 1000, false)] {
+            let mut sim = Sim::new(cfg());
+            sim.good_rest();
+            sim.move_for(12.5, interval_ms);
+            sim.at.tick(sim.t);
+            let told = detail_of(&sim, "Polling rate measured");
+            assert!(
+                told.contains(&format!("The mouse is running at {} Hz.", hz)),
+                "{}",
+                told
+            );
+            assert_eq!(told.contains("raise the setting"), hint, "{}", told);
+        }
+    }
+
+    #[test]
+    fn test_8khz_moved_too_slowly_is_told_to_raise_the_dpi() {
+        // Mostly one count a poll, now and then two in a row with an empty
+        // poll between them: those pairs alone would read 4000 Hz
+        let run = |dpi: Option<f64>| {
+            let mut sim = Sim::new(Config { dpi, ..cfg() });
+            sim.good_rest();
+            let t0 = sim.t;
+            let mut poll = 0;
+            for i in 0..70_000 {
+                let (dx, polls) = if i % 10 < 3 { (2, 2) } else { (1, 1) };
+                sim.t = t0 + poll as f64 * 0.000125;
+                sim.at.feed(sim.t, &MouseEvent::Move { dx, dy: 0 });
+                poll += polls;
+            }
+            sim.t = t0 + 12.5;
+            sim.at.tick(sim.t);
+            sim
+        };
+        let sim = run(Some(800.0));
+        assert_eq!(sim.at.metrics.polling_hz, None);
+        let told = detail_of(&sim, "Not enough fast movement recorded");
+        assert!(told.contains("1600 or more"), "{}", told);
+        assert!(told.contains("give the new value"), "{}", told);
+        // Raising the DPI is no help when it is high already
+        let told = detail_of(&run(Some(3200.0)), "Not enough fast movement recorded");
+        assert!(!told.contains("DPI"), "{}", told);
     }
 
     #[test]
@@ -2963,7 +4364,7 @@ mod tests {
                 sim.click(MouseButton::Left, 2.0, 200.0);
             }
         }
-        for _ in 0..5 {
+        for _ in 0..10 {
             sim.click(MouseButton::Right, 80.0, 200.0);
         }
         let f = sim.at.findings_so_far();
@@ -2988,8 +4389,188 @@ mod tests {
             sim.click(MouseButton::Left, 1.0, 30.0);
             sim.click(MouseButton::Left, 60.0, 200.0);
         }
-        assert_eq!(sim.at.buttons[0].bounces, 10);
-        assert_eq!(sim.at.buttons[0].micro_presses, 10);
+        assert_eq!(sim.at.clicks.counts(MouseButton::Left).bounces, 10);
+        assert_eq!(sim.at.clicks.clicks(MouseButton::Left), 10);
+        let left = sim
+            .at
+            .clicks
+            .short_presses(MouseButton::Left, cfg().micro_press_ms);
+        assert_eq!(left, (10, 0));
+    }
+
+    /// A run up to the end of the click step, given what happens in it.
+    fn click_step(clicks: impl Fn(&mut Sim)) -> Sim {
+        let mut sim = Sim::new(cfg());
+        sim.good_rest();
+        sim.good_movement();
+        assert_eq!(sim.phase(), Some(Phase::Clicks));
+        clicks(&mut sim);
+        while sim.phase() == Some(Phase::Clicks) {
+            sim.idle(0.5);
+        }
+        sim
+    }
+
+    fn finding<'a>(sim: &'a Sim, title: &str) -> &'a Finding {
+        let f = sim.at.findings_so_far();
+        f.iter()
+            .find(|f| f.title == title)
+            .unwrap_or_else(|| panic!("no {:?} in {:?}", title, f))
+    }
+
+    #[test]
+    fn test_bounces_are_no_clicks_and_the_last_one_is_seen() {
+        // Every right click bounces 8 ms after its release. The step asks
+        // for 10 clicks, not 10 releases, and waits for the last bounce.
+        let sim = click_step(|sim| {
+            for _ in 0..20 {
+                sim.click(MouseButton::Left, 80.0, 200.0);
+            }
+            for _ in 0..10 {
+                sim.click(MouseButton::Right, 80.0, 8.0);
+                sim.click(MouseButton::Right, 4.0, 200.0);
+            }
+        });
+        let m = &sim.at.metrics;
+        assert_eq!(
+            (m.left_clicks, m.right_clicks, m.bounce_events),
+            (20, 10, 10)
+        );
+        assert_eq!(m.buttons.len(), 2);
+        assert_eq!(m.buttons[1].button, "right");
+        assert_eq!((m.buttons[1].clicks, m.buttons[1].bounces), (10, 10));
+        assert_eq!(m.buttons[1].bounced_clicks_percent, 100.0);
+        let f = finding(&sim, "Switch bounce (accidental double clicks)");
+        assert_eq!(f.severity, Severity::Critical);
+        assert!(
+            f.detail.contains("right 10 (100% of 10 clicks)") && !f.detail.contains("left"),
+            "{}",
+            f.detail
+        );
+        assert!(!f.detail.contains("connection"), "{}", f.detail);
+    }
+
+    #[test]
+    fn test_bounce_after_a_stalled_link_names_the_link_too() {
+        let mut sim = Sim::new(cfg());
+        sim.good_rest();
+        sim.good_movement();
+        sim.at.metrics.movement_freezes = 2;
+        for i in 0..20 {
+            sim.click(MouseButton::Left, 80.0, 8.0);
+            sim.click(MouseButton::Left, if i < 3 { 4.0 } else { 80.0 }, 200.0);
+        }
+        sim.idle(5.0);
+        while sim.phase() == Some(Phase::Clicks) {
+            sim.idle(0.5);
+        }
+        let f = finding(&sim, "Switch bounce (accidental double clicks)");
+        assert!(f.detail.contains("connection stall"), "{}", f.detail);
+    }
+
+    #[test]
+    fn test_click_step_waits_for_slow_clickers() {
+        // One click every 0.95 s: 19 s for the left button alone
+        let sim = click_step(|sim| {
+            for _ in 0..20 {
+                sim.click(MouseButton::Left, 120.0, 830.0);
+            }
+            assert!(sim.at.status().unwrap().remaining_secs > 2.0);
+            for _ in 0..10 {
+                sim.click(MouseButton::Right, 120.0, 830.0);
+            }
+        });
+        let m = &sim.at.metrics;
+        assert_eq!((m.left_clicks, m.right_clicks), (20, 10));
+
+        // Somebody who never leaves the left button is stopped after 45 s,
+        // and the right button is not called dead
+        let sim = click_step(|sim| {
+            let start = sim.t;
+            while sim.phase() == Some(Phase::Clicks) {
+                sim.click(MouseButton::Left, 90.0, 400.0);
+            }
+            assert!((sim.t - start - 45.0).abs() < 1.0, "{}", sim.t - start);
+        });
+        let f = finding(&sim, "No right clicks registered");
+        assert!(f.detail.contains("before you reached"), "{}", f.detail);
+        assert!(!f.detail.contains("dead"), "{}", f.detail);
+    }
+
+    #[test]
+    fn test_click_findings_say_what_was_and_was_not_checked() {
+        let healthy = |others: &[MouseButton]| {
+            let sim = click_step(|sim| {
+                for _ in 0..20 {
+                    sim.click(MouseButton::Left, 80.0, 200.0);
+                }
+                for &b in others {
+                    for _ in 0..3 {
+                        sim.click(b, 80.0, 200.0);
+                    }
+                }
+                for _ in 0..10 {
+                    sim.click(MouseButton::Right, 80.0, 200.0);
+                }
+            });
+            finding(&sim, "Clicks recorded").detail.clone()
+        };
+        let detail = healthy(&[]);
+        assert!(detail.starts_with("Left 20, right 10. "), "{}", detail);
+        assert!(detail.contains("Not checked: the wheel button, side buttons and wheel tilt"));
+        assert!(detail.contains(LOST_CLICKS));
+        let detail = healthy(&[MouseButton::Middle, MouseButton::Other(6)]);
+        assert!(
+            detail.starts_with("Left 20, right 10, middle 3, forward 3. "),
+            "{}",
+            detail
+        );
+        assert!(detail.contains("Not checked: wheel tilt"), "{}", detail);
+    }
+
+    #[test]
+    fn test_fewer_clicks_than_asked_for_are_questioned() {
+        let sim = click_step(|sim| {
+            for _ in 0..11 {
+                sim.click(MouseButton::Left, 80.0, 300.0);
+            }
+            for _ in 0..10 {
+                sim.click(MouseButton::Right, 80.0, 300.0);
+            }
+        });
+        let f = finding(&sim, "Clicks recorded");
+        assert!(
+            f.detail
+                .contains("asked for 20 left clicks and 11 were registered"),
+            "{}",
+            f.detail
+        );
+        assert!(!f.detail.contains("right clicks"), "{}", f.detail);
+        assert!(sim.at.untested.is_empty());
+
+        // The buttons swapped in the system settings: the user clicks what
+        // they call left
+        let sim = click_step(|sim| {
+            for _ in 0..20 {
+                sim.click(MouseButton::Right, 80.0, 200.0);
+            }
+            for _ in 0..3 {
+                sim.click(MouseButton::Left, 80.0, 200.0);
+            }
+        });
+        let f = finding(&sim, "Not enough clicks recorded");
+        assert!(f.detail.contains("swapped"), "{}", f.detail);
+        assert!(!sim.at.untested.is_empty());
+
+        // One right click is no test of it
+        let sim = click_step(|sim| {
+            for _ in 0..20 {
+                sim.click(MouseButton::Left, 80.0, 200.0);
+            }
+            sim.click(MouseButton::Right, 80.0, 200.0);
+        });
+        finding(&sim, "Not enough right clicks recorded");
+        assert!(!sim.at.untested.is_empty());
     }
 
     #[test]
@@ -3001,9 +4582,12 @@ mod tests {
         for _ in 0..20 {
             sim.click(MouseButton::Left, 60.0, 65.0);
         }
-        for _ in 0..5 {
+        for _ in 0..10 {
             sim.click(MouseButton::Right, 60.0, 65.0);
         }
+        sim.idle(0.1);
+        assert_eq!(sim.phase(), Some(Phase::Scroll));
+        assert_eq!(sim.at.metrics.left_clicks, 20);
         assert_eq!(sim.at.metrics.bounce_events, 0);
         assert_eq!(sim.at.metrics.micro_presses, 0);
     }
@@ -3032,6 +4616,36 @@ mod tests {
         assert!(f.iter().any(|f| f.title == "No right clicks registered"));
         assert_eq!(sim.at.metrics.sticky_releases, 3);
         assert_eq!(sim.at.metrics.stuck_buttons, 1);
+        assert!(finding(&sim, "Button stuck down").detail.contains("left"));
+        assert!(finding(&sim, "Slow or sticky releases")
+            .detail
+            .contains("left 3 of 19"));
+    }
+
+    #[test]
+    fn test_long_holds_in_line_with_the_others_are_the_hand() {
+        let run = |left: f64, right: f64| {
+            click_step(|sim| {
+                for i in 0..20 {
+                    sim.click(MouseButton::Left, left + (i % 4) as f64 * 15.0, 250.0);
+                }
+                for i in 0..10 {
+                    sim.click(MouseButton::Right, right + (i % 4) as f64 * 15.0, 250.0);
+                }
+            })
+        };
+        // Both buttons held about 300 ms: how this person clicks
+        let sim = run(280.0, 280.0);
+        let f = finding(&sim, "Long clicks");
+        assert_eq!(f.severity, Severity::Info);
+        assert!(f.detail.contains("left 20 of 20") && f.detail.contains("right 10 of 10"));
+        assert!(sim.at.untested.is_empty());
+        assert_eq!(sim.at.metrics.sticky_releases, 30);
+        // Only the right one: the switch or the finger, so no verdict
+        let sim = run(90.0, 380.0);
+        let f = finding(&sim, "One button held longer than the other");
+        assert_eq!(f.severity, Severity::Info);
+        assert_eq!(sim.at.untested, [Phase::Clicks]);
     }
 
     #[test]
@@ -3114,6 +4728,102 @@ mod tests {
             .findings_so_far()
             .iter()
             .any(|f| f.severity == Severity::Critical));
+    }
+
+    /// A run up to the end of the scroll step, given what happens in it.
+    fn scroll_step(scroll: impl Fn(&mut Sim)) -> Sim {
+        let mut sim = click_step(Sim::good_clicks);
+        assert_eq!(sim.phase(), Some(Phase::Scroll));
+        scroll(&mut sim);
+        while sim.phase() == Some(Phase::Scroll) {
+            sim.idle(0.5);
+        }
+        sim
+    }
+
+    #[test]
+    fn test_wrong_notches_at_a_slow_pace_ask_for_a_retest() {
+        // A notch every 200 ms, three of them read the wrong way round
+        let sim = scroll_step(|sim| {
+            for i in 0..20 {
+                sim.scroll(if i % 6 == 4 { 1 } else { -1 }, 200.0);
+            }
+            for _ in 0..7 {
+                sim.scroll(1, 200.0);
+            }
+        });
+        let m = &sim.at.metrics;
+        assert_eq!((m.scroll_reversals, m.scroll_lone_reversals), (0, 3));
+        assert_eq!(m.scroll_direction_changes, 7);
+        let f = finding(&sim, "Possible scroll wheel skip");
+        assert_eq!(f.severity, Severity::Warning);
+        assert!(
+            f.detail.starts_with("3 notch(es) came alone"),
+            "{}",
+            f.detail
+        );
+    }
+
+    #[test]
+    fn test_wheel_springing_back_at_each_stop_is_not_a_fault() {
+        // Turned a notch at a time: each time the wheel falls back one
+        let springing = |times: usize| {
+            scroll_step(|sim| {
+                for i in 0..24 {
+                    let dir = if i < 12 { -1 } else { 1 };
+                    if i < times {
+                        sim.scroll(dir, 20.0);
+                        sim.scroll(-dir, 330.0);
+                    } else {
+                        sim.scroll(dir, 250.0);
+                    }
+                }
+            })
+        };
+        let sim = springing(2);
+        let m = &sim.at.metrics;
+        assert_eq!((m.scroll_reversals, m.scroll_came_back), (0, 2));
+        assert!(sim.at.untested.is_empty());
+        // Often: a worn encoder looks the same, so the step has no verdict
+        let sim = springing(8);
+        assert_eq!(sim.at.metrics.scroll_reversals, 0);
+        assert_eq!(sim.at.untested, [Phase::Scroll]);
+        assert_eq!(
+            finding(&sim, "Notches that came back").severity,
+            Severity::Info
+        );
+    }
+
+    #[test]
+    fn test_few_notches_are_questioned() {
+        let turned = |down: usize, up: usize| {
+            scroll_step(|sim| {
+                for _ in 0..down {
+                    sim.scroll(-1, 80.0);
+                }
+                sim.idle(0.4);
+                for _ in 0..up {
+                    sim.scroll(1, 80.0);
+                }
+            })
+        };
+        // Half of the notches lost both ways, or turned only half as far
+        let sim = turned(6, 7);
+        assert!(sim.at.untested.is_empty());
+        let f = finding(&sim, "Scroll wheel recorded");
+        assert!(f
+            .detail
+            .starts_with("6 notches down, 7 notches up. You were asked for about 10"));
+        // Too few one way to say anything about it
+        let sim = turned(12, 3);
+        assert_eq!(sim.at.untested, [Phase::Scroll]);
+        let f = finding(&sim, "Few notches in one direction");
+        assert!(f.detail.starts_with("Only 3 notch(es) up"), "{}", f.detail);
+        // Enough: the counts still cannot show lost notches
+        let sim = turned(12, 12);
+        assert!(finding(&sim, "Scroll wheel recorded")
+            .detail
+            .contains(LOST_NOTCHES));
     }
 
     #[test]
@@ -3236,7 +4946,7 @@ mod tests {
             (Severity::Info, "Possible cursor jumps on lift")
         );
         assert!(
-            f.detail.contains("gently enough to be the hand"),
+            f.detail.contains("3 came in one or two reports"),
             "{}",
             f.detail
         );
@@ -3483,6 +5193,15 @@ mod tests {
         assert!(r.aborted);
         assert_eq!(r.phases_completed, vec![Phase::Rest, Phase::Movement]);
         assert_eq!(r.verdict, Verdict::Inconclusive);
+        // The steps that never ended are named, not counted as passed
+        assert_eq!(r.step_state(Phase::Movement), StepState::Judged);
+        assert_eq!(r.step_state(Phase::Clicks), StepState::NotFinished);
+        assert!(r.steps_line().starts_with("2 of 5 steps"));
+        assert!(r.steps_line().ends_with("(stopped early)"));
+        let lines = r.undecided_lines();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].starts_with("Not decided: Button clicks, Scroll wheel, "));
+        assert!(lines[0].ends_with(" - not finished, the run was stopped."));
         // Aborting twice or feeding after finish is harmless
         sim.at.abort();
         sim.at.feed(sim.t + 1.0, &MouseEvent::Move { dx: 1, dy: 0 });
@@ -3503,13 +5222,13 @@ mod tests {
         assert!(s.progress > 0.4 && s.progress < 0.6);
         assert!(s.remaining_secs > 3.0 && s.remaining_secs < 4.0);
         sim.idle(3.7);
-        sim.move_for(1.6, 1.0);
+        sim.move_for(8.0, 1.0);
         let s = sim.at.status().unwrap();
         assert_eq!(s.phase, Phase::Movement);
         assert!(s.detail.contains("Hz"));
         assert!(!s.detail.contains("move faster"));
-        // data progress (1600/3000 reports, 1.6/3 s) beats time progress (1.6/12)
-        assert!(s.progress > 0.5, "{}", s.progress);
+        // data progress (8/10 s) beats time progress (8/12)
+        assert!(s.progress > 0.75, "{}", s.progress);
     }
 
     #[test]
@@ -3626,7 +5345,7 @@ mod tests {
                 sim.t = sim.t.max(t);
                 sim.at.feed(sim.t, &MouseEvent::Move { dx: 5, dy: -3 });
             }
-            sim.idle(12.5);
+            sim.idle(20.5);
             assert_eq!(sim.phase(), Some(Phase::Scroll), "{} Hz", hz);
             let f = movement_findings(&sim);
             assert!(
@@ -3737,15 +5456,15 @@ mod tests {
             sim.idle(2.5);
             assert_eq!(sim.phase(), Some(Phase::Movement));
             let f = rest_findings(&sim);
+            // Not "at the start": the first second was still
             assert_eq!(
                 f,
-                vec![(
-                    Severity::Info,
-                    "Movement at the start of the rest step".to_string()
-                )],
+                vec![(Severity::Info, "Brief movement at rest".to_string())],
                 "tremor {}",
                 tremor
             );
+            let detail = &sim.at.findings_so_far()[0].detail;
+            assert!(detail.contains("between 1 and 4 s"), "{}", detail);
         }
     }
 
@@ -3814,9 +5533,113 @@ mod tests {
             .filter(|f| f.title == INPUT_LOST_TITLE)
             .count();
         assert_eq!(lost, 1);
+        // "Perfectly still" is not said of a sensor that was away
+        let mut rest = r.findings.iter().filter(|f| f.phase == Phase::Rest);
+        assert_eq!(rest.next().unwrap().title, INPUT_LOST_TITLE);
+        assert_eq!(rest.next(), None);
+        let lines = r.undecided_lines();
+        assert_eq!(lines.len(), 1);
+        assert!(
+            lines[0].contains("input from the mouse stopped"),
+            "{lines:?}"
+        );
         // Not running: nothing to note
         sim.at.input_lost();
         assert_eq!(sim.at.report().unwrap().untested, vec![Phase::Rest]);
+    }
+
+    #[test]
+    fn test_a_release_lost_with_the_connection_is_not_a_stuck_button() {
+        // The link drops while the left button is down, on the first click
+        // or after enough good ones, and once more later on
+        for good_clicks in [0, 12] {
+            let mut sim = Sim::new(cfg());
+            sim.good_rest();
+            sim.good_movement();
+            assert_eq!(sim.phase(), Some(Phase::Clicks));
+            for _ in 0..good_clicks {
+                sim.click(MouseButton::Left, 90.0, 200.0);
+            }
+            for _ in 0..2 {
+                sim.at
+                    .feed(sim.t, &MouseEvent::ButtonPress(MouseButton::Left));
+                sim.idle(0.05);
+                sim.at.input_lost();
+                sim.idle(0.05);
+            }
+            while sim.phase() == Some(Phase::Clicks) {
+                sim.idle(1.0);
+            }
+            let f = sim.at.findings_so_far();
+            assert!(f.iter().any(|f| f.title == INPUT_LOST_TITLE));
+            assert!(
+                f.iter().all(|f| f.title != "Button stuck down"),
+                "{:?}",
+                f.iter().map(|f| &f.title).collect::<Vec<_>>()
+            );
+            assert_eq!(sim.at.metrics.stuck_buttons, 0);
+        }
+    }
+
+    #[test]
+    fn test_a_moving_mouse_whose_connection_returns_is_no_jump() {
+        // Circled without a pause while the link drops out again and again:
+        // the mouse did not start or stop in between, it was only not seen
+        let mut sim = Sim::new(Config {
+            dpi: Some(1600.0),
+            ..cfg()
+        });
+        sim.good_rest();
+        sim.good_movement();
+        sim.good_clicks();
+        sim.good_scroll();
+        assert_eq!(sim.phase(), Some(Phase::Lift));
+        while sim.phase() == Some(Phase::Lift) {
+            for _ in 0..50 {
+                sim.at.feed(sim.t, &MouseEvent::Move { dx: 15, dy: 3 });
+                sim.t += 0.001;
+            }
+            for _ in 0..18 {
+                sim.at.input_lost();
+                sim.idle(0.016);
+            }
+        }
+        let r = sim.at.report().unwrap();
+        assert_eq!(r.metrics.lift_jumps, 0);
+        assert_eq!(r.untested, vec![Phase::Lift]);
+        assert_eq!(r.verdict, Verdict::Inconclusive);
+    }
+
+    #[test]
+    fn test_a_cursor_jumping_by_itself_is_not_healthy() {
+        // 5 mm in 10 ms at 1600 DPI, and nothing in the last second
+        let run = |jumps: &[f64]| {
+            let mut sim = Sim::new(Config {
+                dpi: Some(1600.0),
+                ..cfg()
+            });
+            for at in jumps {
+                for ms in 0..10 {
+                    sim.at
+                        .feed(at + 0.001 * ms as f64, &MouseEvent::Move { dx: 30, dy: 9 });
+                }
+            }
+            sim.t = 7.0;
+            sim.idle(0.5);
+            sim.good_movement();
+            sim.good_clicks();
+            sim.good_scroll();
+            sim.good_lift();
+            sim.at.report().unwrap().clone()
+        };
+        let r = run(&[2.5, 3.5, 4.5]);
+        assert_eq!(r.verdict, Verdict::Faulty);
+        assert_eq!(r.findings[0].title, "Cursor jumps by itself at rest");
+        let r = run(&[5.5]);
+        assert_eq!(r.verdict, Verdict::Inconclusive);
+        assert_eq!(r.untested, vec![Phase::Rest]);
+        let lines = r.undecided_lines();
+        assert!(lines[0].contains("the cursor jumped once"), "{:?}", lines);
     }
 
     #[test]
@@ -3825,19 +5648,32 @@ mod tests {
         // the step, two or three a second, fewer in the last two seconds
         // by chance. Its busiest second is no lift-off: it is no larger
         // than the noise before it.
-        let mut sim = Sim::new(cfg());
-        for t in [2.3, 2.7, 3.2, 3.6, 4.1, 4.4, 4.8, 5.5, 6.5] {
-            sim.at.feed(t, &MouseEvent::Move { dx: 1, dy: 0 });
-        }
-        sim.t = 7.0;
-        sim.idle(0.5);
-        assert_eq!(sim.phase(), Some(Phase::Movement));
-        let f = rest_findings(&sim);
-        assert!(
-            f.contains(&(Severity::Warning, "Sensor jitter at rest".to_string())),
-            "{:?}",
-            f
+        let run = |dpi: Option<f64>| {
+            let mut sim = Sim::new(Config { dpi, ..cfg() });
+            for t in [2.3, 2.7, 3.2, 3.6, 4.1, 4.4, 4.8, 5.5, 6.5] {
+                sim.at.feed(t, &MouseEvent::Move { dx: 1, dy: 0 });
+            }
+            sim.t = 7.0;
+            sim.idle(0.5);
+            assert_eq!(sim.phase(), Some(Phase::Movement));
+            (rest_findings(&sim), sim.at.untested.clone())
+        };
+        let (f, _) = run(Some(800.0));
+        assert_eq!(
+            f,
+            vec![(
+                Severity::Warning,
+                "Cursor drifts slowly at rest".to_string()
+            )]
         );
+        // At an unknown DPI, creep that dies away may also be the mouse pad
+        // springing back under a mouse at a very high one: no pass either
+        let (f, untested) = run(None);
+        assert_eq!(
+            f,
+            vec![(Severity::Info, "Possible cursor drift at rest".to_string())]
+        );
+        assert_eq!(untested, vec![Phase::Rest]);
     }
 
     #[test]
@@ -3881,6 +5717,30 @@ mod tests {
     }
 
     #[test]
+    fn test_step_with_a_fault_that_was_cut_short_says_so() {
+        // The third left press never ends, the right button works
+        let mut sim = Sim::new(cfg());
+        sim.good_rest();
+        sim.good_movement();
+        for _ in 0..2 {
+            sim.click(MouseButton::Left, 70.0, 200.0);
+        }
+        sim.at
+            .feed(sim.t, &MouseEvent::ButtonPress(MouseButton::Left));
+        for _ in 0..5 {
+            sim.click(MouseButton::Right, 80.0, 250.0);
+        }
+        sim.idle(21.0);
+        sim.good_scroll();
+        sim.good_lift();
+        let r = sim.at.report().unwrap();
+        assert_eq!(r.verdict, Verdict::Faulty, "{:?}", titles(r));
+        let lines = r.undecided_lines();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].contains("a problem was found, but"), "{lines:?}");
+    }
+
+    #[test]
     fn test_dead_right_button_or_wheel_is_never_healthy() {
         // No right clicks at all
         let mut sim = Sim::new(cfg());
@@ -3894,6 +5754,17 @@ mod tests {
         sim.good_lift();
         let r = sim.at.report().unwrap();
         assert_eq!(r.verdict, Verdict::Inconclusive, "{:?}", titles(r));
+        // The reason stands under the verdict and first among the notes
+        let lines = r.undecided_lines();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(
+            lines[0].starts_with("Not decided: Button clicks - no right"),
+            "{lines:?}"
+        );
+        assert_eq!(r.findings[0].title, "No right clicks registered");
+        assert_eq!(r.finding_groups()[0].0, "Not decided");
+        assert_eq!(r.step_state(Phase::Clicks), StepState::Undecided);
+        assert!(r.steps_line().starts_with("4 of 5 steps"));
 
         // No scrolling at all
         let mut sim = Sim::new(cfg());
@@ -3904,6 +5775,64 @@ mod tests {
         sim.good_lift();
         let r = sim.at.report().unwrap();
         assert_eq!(r.verdict, Verdict::Inconclusive, "{:?}", titles(r));
+    }
+
+    #[test]
+    fn test_silent_device_is_one_finding_not_dead_parts() {
+        let silent = |timing_reliable: bool, touch_at_rest: bool| {
+            let mut sim = Sim::new(Config {
+                timing_reliable,
+                ..cfg()
+            });
+            if touch_at_rest {
+                sim.t = 0.5;
+                sim.at.feed(sim.t, &MouseEvent::Move { dx: 9, dy: 4 });
+            }
+            sim.idle(120.0);
+            assert!(sim.at.is_finished());
+            sim.at.report().unwrap().clone()
+        };
+        let r = silent(true, false);
+        assert_eq!(r.verdict, Verdict::Inconclusive);
+        assert_eq!(titles(&r), ["No input received"]);
+        assert_eq!(r.untested, r.phases);
+        assert_eq!(r.finding_steps(&r.findings[0]), "every step");
+        assert!(r.steps_line().starts_with("0 of 5 steps"));
+        let lines = r.undecided_lines();
+        assert_eq!(lines.len(), 1);
+        assert!(
+            lines[0].starts_with("Not decided: every step - nothing was received from this device"),
+            "{lines:?}"
+        );
+
+        // It did send something before falling silent: the rest step counts
+        let r = silent(true, true);
+        assert_eq!(r.count(Severity::Info), 2, "{:?}", titles(&r));
+        assert_eq!(r.step_state(Phase::Rest), StepState::Judged);
+        assert_eq!(r.untested.len(), 4);
+        assert!(!titles(&r).iter().any(|t| t.contains("clicks")));
+
+        // Without raw input the reason is another one
+        let r = silent(false, false);
+        assert_eq!(titles(&r), ["No input received", "Timing checks skipped"]);
+        assert!(r.findings[0].detail.contains("outside this window"));
+    }
+
+    #[test]
+    fn test_clicks_without_any_movement_point_at_the_sensor() {
+        let mut sim = Sim::new(cfg());
+        sim.good_rest();
+        sim.idle(12.5);
+        sim.good_clicks();
+        sim.good_scroll();
+        sim.idle(10.5);
+        let r = sim.at.report().unwrap();
+        assert_eq!(r.verdict, Verdict::Inconclusive);
+        assert_eq!(r.untested, vec![Phase::Movement, Phase::Lift]);
+        assert_eq!(r.findings[0].title, "No movement received");
+        assert_eq!(r.undecided_lines().len(), 1, "{:?}", r.undecided_lines());
+        assert!(!titles(r).contains(&"Not enough fast movement recorded"));
+        assert!(!titles(r).contains(&"Lift-off not tested"));
     }
 
     #[test]
@@ -3984,7 +5913,7 @@ mod tests {
                     sim.click(MouseButton::Left, 30.0, 150.0);
                 }
             }
-            for _ in 0..5 {
+            for _ in 0..10 {
                 sim.click(MouseButton::Right, 80.0, 200.0);
             }
             let f = sim.at.findings_so_far();
@@ -4075,7 +6004,7 @@ mod tests {
         for _ in 0..20 {
             sim.click(MouseButton::Left, 0.0, 200.0);
         }
-        for _ in 0..5 {
+        for _ in 0..10 {
             sim.click(MouseButton::Right, 0.0, 16.0);
         }
         assert_eq!(sim.phase(), Some(Phase::Scroll));
@@ -4097,5 +6026,42 @@ mod tests {
         );
         assert_eq!(r.verdict, Verdict::Healthy, "{:?}", titles(r));
         assert!(!r.timing_reliable);
+        // Half of the checks were not made: that is not called healthy
+        assert!(r.is_limited());
+        assert_eq!(r.headline(), "No fault found (limited check)");
+    }
+
+    #[test]
+    fn test_raw_input_advice_fits_the_system() {
+        for os in ["linux", "windows"] {
+            assert!(raw_input_advice(os).contains("Measure on the Dashboard"));
+        }
+        // macOS has no other input to choose
+        let advice = raw_input_advice("macos");
+        assert!(!advice.contains("Dashboard"), "{advice}");
+        assert!(advice.contains("Linux or Windows"), "{advice}");
+    }
+
+    #[test]
+    fn test_short_reason_keeps_whole_sentences() {
+        let short = |detail: &str| {
+            short_reason(&Finding {
+                severity: Severity::Info,
+                phase: Phase::Clicks,
+                title: "Too few clicks".to_string(),
+                detail: detail.to_string(),
+                undecided: true,
+            })
+        };
+        assert_eq!(
+            short("Only 1.5 s seen. Try again."),
+            "only 1.5 s seen. Try again."
+        );
+        // Later sentences are dropped, a long first one gives way to the title
+        let long = format!("Only 2 clicks. {} end.", "word ".repeat(40));
+        assert_eq!(short(&long), "only 2 clicks.");
+        let long = format!("Only {} end.", "word ".repeat(40));
+        assert_eq!(short(&long), "too few clicks (see below).");
+        assert_eq!(uncapitalised("DPI unknown"), "DPI unknown");
     }
 }

@@ -2,13 +2,16 @@
 //! Measures micro-movements when mouse is stationary
 //!
 //! As in the GUI panel, recording starts a moment after SPACE so the hand
-//! and the key press do not count. As in Auto Diagnostics, movement confined
-//! to one or two seconds of a sample (a bump of the desk, the hand leaving
-//! late) is not sensor noise: such a sample is set aside and taken again.
+//! and the key press do not count. Samples are judged by
+//! `mouse_testkit::analysis::rest`, as in Auto Diagnostics and the GUI page:
+//! one that shows a bump of the desk or the hand leaving late is not sensor
+//! noise, is set aside with the reason and can be taken again.
 
+use super::standard::{after_device_lost, TestOutcome};
 use crate::terminal;
 use crossterm::event::{self, Event, KeyCode, KeyEventKind};
 use mouse_testkit::analysis::diagnostics::Config;
+use mouse_testkit::analysis::rest::{self, RestJudgement, RestKind, RestRecording, Scale};
 use std::io::{self, Write};
 use std::time::{Duration, Instant};
 
@@ -18,9 +21,6 @@ use crate::input::{self, MouseEvent};
 use crate::input_windows::{self as input, MouseEvent};
 
 const SAMPLE_DURATION_SECS: u64 = 5;
-/// Movement (counts) a sample may hold anywhere before it is judged at all:
-/// ordinary sensor noise.
-const NOISE_COUNTS: f64 = 3.0;
 
 /// Seconds after SPACE before recording starts (Auto Diagnostics' settle
 /// time): pressing the key and the hand leaving the desk do not count.
@@ -28,23 +28,27 @@ fn settle() -> Duration {
     Duration::from_secs_f64(Config::default().rest_settle_secs)
 }
 
-/// Whether a sample's movement is a disturbance rather than sensor noise:
-/// more than noise, but confined to fewer separate seconds than a noisy or
-/// drifting sensor fills (`Config::rest_spread_windows`). `moves` are
-/// (seconds into the sample, dx, dy).
-fn disturbed(moves: &[(f64, i32, i32)]) -> bool {
-    let total: f64 = moves
-        .iter()
-        .map(|&(_, dx, dy)| (dx as f64).hypot(dy as f64))
-        .sum();
-    let mut seconds: Vec<u64> = moves.iter().map(|&(t, ..)| t.max(0.0) as u64).collect();
-    seconds.dedup();
-    total >= NOISE_COUNTS && seconds.len() < Config::default().rest_spread_windows
+fn judge(recording: &RestRecording, dpi: Option<f64>) -> RestJudgement {
+    rest::judge(
+        recording,
+        SAMPLE_DURATION_SECS as usize,
+        Config::default().rest_spread_windows,
+        Scale::new(true, dpi),
+    )
 }
 
-/// Returns false when no mouse was measured (none selected, or it sent
-/// nothing), so the test suite does not count the test as run.
-pub fn run() -> bool {
+/// What the rating of the samples means for the suite's summary.
+fn outcome_of(kind: RestKind) -> TestOutcome {
+    match kind.rank() {
+        0 => TestOutcome::NoIssues,
+        1 => TestOutcome::Inconclusive,
+        2 => TestOutcome::PossibleIssue,
+        _ => TestOutcome::IssueFound,
+    }
+}
+
+/// Returns what the test found, for the test suite's summary.
+pub fn run() -> TestOutcome {
     println!("\n=== Jitter Test ===");
     println!("This test measures sensor noise when the mouse is stationary.");
     println!("\nInstructions:");
@@ -56,16 +60,20 @@ pub fn run() -> bool {
     );
     println!("  4. The test will measure any phantom movements\n");
 
+    let dpi = super::liftoff::ask_dpi("so movement can be judged in mm");
+
     let mut device = match input::select_mouse() {
         Some(d) => d,
         None => {
             println!("\nNo mouse selected. Returning to menu...");
             terminal::wait_for_enter();
-            return false;
+            return TestOutcome::NoDevice;
         }
     };
 
-    terminal::grab_device(&mut device);
+    if !terminal::grab_device(&mut device) {
+        return TestOutcome::NoDevice;
+    }
 
     // A healthy sensor at rest sends nothing, so "no jitter" needs proof
     // that this device is the mouse and is connected.
@@ -76,13 +84,16 @@ pub fn run() -> bool {
         println!("No movement came from the selected device: it may be the wrong one of");
         println!("several entries, in use by another program, or disconnected.");
         terminal::wait_for_enter();
-        return false;
+        return TestOutcome::NoDevice;
     }
     println!("Now let go of the mouse and leave it still.");
 
     let mut samples: Vec<JitterSample> = Vec::new();
-    let mut disturbed_samples = 0usize;
-    let mut current_movements: Vec<(f64, i32, i32)> = Vec::new();
+    let mut judged: Vec<RestJudgement> = Vec::new();
+    let mut set_aside = 0usize;
+    let mut set_aside_in_a_row = 0usize;
+    let mut current_movements: Vec<(i32, i32)> = Vec::new();
+    let mut recording = RestRecording::default();
     let mut sampling = false;
     let mut sample_start: Option<Instant> = None;
     let mut last_print = Instant::now();
@@ -105,6 +116,7 @@ pub fn run() -> bool {
                         // Recording starts once the hand has left
                         sample_start = Some(Instant::now() + settle());
                         current_movements.clear();
+                        recording = RestRecording::default();
                         println!("\r\x1B[KSampling... DO NOT TOUCH THE MOUSE OR THE DESK!");
                     }
                     _ => {}
@@ -128,11 +140,13 @@ pub fn run() -> bool {
             println!("\r\x1B[KSample set aside: some movement was lost (the computer fell behind reading the mouse). Press SPACE to take it again.");
         }
         for timed in batch.events {
-            if let (MouseEvent::Move { dx, dy }, Some(start)) = (timed.event, sample_start) {
-                if sampling && timed.time >= start {
-                    let t = timed.time.duration_since(start).as_secs_f64();
-                    current_movements.push((t, dx, dy));
-                }
+            let Some(start) = sample_start.filter(|&s| sampling && timed.time >= s) else {
+                continue;
+            };
+            let t = timed.time.duration_since(start).as_secs_f64();
+            recording.event(t, &timed.event);
+            if let MouseEvent::Move { dx, dy } = timed.event {
+                current_movements.push((dx, dy));
             }
         }
 
@@ -140,25 +154,24 @@ pub fn run() -> bool {
         if sampling {
             if let Some(start) = sample_start {
                 if start.elapsed() >= Duration::from_secs(SAMPLE_DURATION_SECS) {
-                    let moves: Vec<(i32, i32)> = current_movements
-                        .iter()
-                        .map(|&(_, dx, dy)| (dx, dy))
-                        .collect();
-                    let sample = analyze_jitter(&moves);
-                    if disturbed(&current_movements) {
-                        disturbed_samples += 1;
+                    let this = judge(&recording, dpi);
+                    if let Some(reason) = this.set_aside() {
+                        set_aside += 1;
+                        set_aside_in_a_row += 1;
                         println!(
-                            "\r\x1B[KSample set aside: {:.0} counts of movement in one burst (a bump or the hand), not steady sensor noise. Press SPACE to take it again.",
-                            sample.total_distance
+                            "\r\x1B[KSample set aside: {}. {}",
+                            reason,
+                            if set_aside_in_a_row < rest::MAX_SET_ASIDE {
+                                "Press SPACE to take it again.".to_string()
+                            } else {
+                                rest::set_aside_statement(set_aside_in_a_row)
+                            }
                         );
                     } else {
-                        samples.push(sample.clone());
-                        println!("\r\x1B[KSample {}: {} events, {:.2} counts total jitter, {:.3} avg magnitude",
-                            samples.len(),
-                            sample.event_count,
-                            sample.total_distance,
-                            sample.avg_magnitude
-                        );
+                        set_aside_in_a_row = 0;
+                        samples.push(analyze_jitter(&current_movements));
+                        println!("\r\x1B[KSample {}: {}", samples.len(), sample_line(&this));
+                        judged.push(this);
                     }
 
                     sampling = false;
@@ -194,16 +207,20 @@ pub fn run() -> bool {
     drop(_guard);
 
     println!("\n\n=== Jitter Test Complete ===\n");
-    if disturbed_samples > 0 {
+    if set_aside > 0 {
         println!(
-            "{} sample(s) set aside as disturbed (one burst of movement).\n",
-            disturbed_samples
+            "{} sample(s) set aside: touched or bumped while recording.\n",
+            set_aside
         );
+        if set_aside_in_a_row >= rest::MAX_SET_ASIDE {
+            println!("{}\n", rest::set_aside_statement(set_aside_in_a_row));
+        }
     }
 
     // Not a single report in any sample: a still sensor, or a mouse that
     // stopped sending input (unplugged, link lost). Only the mouse can say.
     let silent = !samples.is_empty() && samples.iter().all(|s| s.event_count == 0);
+    let mut outcome = TestOutcome::Inconclusive;
     if silent
         && (device_lost
             || !terminal::confirm_device_moves(
@@ -213,13 +230,11 @@ pub fn run() -> bool {
     {
         println!("The mouse stopped sending input, so the samples measured nothing.");
         println!("Check the connection and run the test again.");
-    } else if !samples.is_empty() {
+    } else if let Some(overall) = rest::overall(&judged) {
         let avg_events: f64 =
             samples.iter().map(|s| s.event_count as f64).sum::<f64>() / samples.len() as f64;
         let avg_distance: f64 =
             samples.iter().map(|s| s.total_distance).sum::<f64>() / samples.len() as f64;
-        let avg_magnitude: f64 =
-            samples.iter().map(|s| s.avg_magnitude).sum::<f64>() / samples.len() as f64;
         let max_single: f64 = samples
             .iter()
             .map(|s| s.max_single_move)
@@ -228,49 +243,54 @@ pub fn run() -> bool {
         println!("Samples taken: {}", samples.len());
         println!("Sample duration: {}s each\n", SAMPLE_DURATION_SECS);
 
+        let furthest = judged.iter().map(|j| j.reach).fold(0.0, f64::max);
         println!("Results:");
-        println!("  Average jitter events:    {:.1} per sample", avg_events);
-        println!("  Average total distance:   {:.2} counts", avg_distance);
-        println!("  Average event magnitude:  {:.3} counts", avg_magnitude);
-        println!("  Maximum single movement:  {:.1} counts", max_single);
+        println!("  Average movement reports:  {:.1} per sample", avg_events);
+        println!(
+            "  Furthest from the start:   {}",
+            overall.scale.amount(furthest)
+        );
+        println!("  Average path length:       {:.2} counts", avg_distance);
+        println!("  Largest single report:     {:.1} counts", max_single);
 
         println!("\nSample details:");
-        for (i, sample) in samples.iter().enumerate() {
-            println!(
-                "  #{}: {} events, {:.2} total, max {:.1}",
-                i + 1,
-                sample.event_count,
-                sample.total_distance,
-                sample.max_single_move
-            );
+        for (i, this) in judged.iter().enumerate() {
+            println!("  #{}: {}", i + 1, sample_line(this));
         }
 
-        // Jitter rating
-        if avg_events < 1.0 && avg_distance < 1.0 {
-            println!("\n✓ EXCELLENT - Virtually no jitter");
-            println!("  Your sensor is extremely stable.");
-        } else if avg_events < 5.0 && avg_distance < 5.0 {
-            println!("\n✓ GOOD - Minimal jitter");
-            println!("  Normal sensor noise, not noticeable in use.");
-        } else if avg_events < 20.0 && avg_distance < 20.0 {
-            println!("\n⚠ MODERATE - Some jitter detected");
-            println!("  May be noticeable at high sensitivity settings.");
+        outcome = outcome_of(overall.kind);
+        let mark = if outcome == TestOutcome::NoIssues {
+            "✓"
         } else {
-            println!("\n⚠ HIGH JITTER");
-            println!("  Your sensor shows significant noise.");
-            println!("  This may affect precision, especially at high DPI.");
-            println!("  Try a different mousepad surface.");
-        }
+            "⚠"
+        };
+        println!("\n{} {}", mark, overall.kind.rating().to_uppercase());
+        println!("  {}", overall.movement_text(false));
     } else {
-        println!("No samples recorded.");
+        println!("No sample to rate.");
     }
 
     terminal::print_lost_data_note(gaps);
     if device_lost {
         terminal::print_device_lost();
+        outcome = after_device_lost(outcome);
     }
     terminal::wait_for_enter();
-    true
+    outcome
+}
+
+/// "Good - 12 report(s), up to 1 count (0.032 mm) from the start".
+fn sample_line(judged: &RestJudgement) -> String {
+    let mut line = format!(
+        "{} - {} report(s), up to {} from the start",
+        judged.kind.rating(),
+        judged.reports,
+        judged.scale.amount(judged.reach)
+    );
+    if let Some(speed) = judged.drift_speed() {
+        line += &format!(", {}", speed);
+    }
+    line
 }
 
 fn analyze_jitter(movements: &[(i32, i32)]) -> JitterSample {
@@ -318,17 +338,79 @@ pub fn analyze_jitter_pub(movements: &[(i32, i32)]) -> JitterSample {
 mod tests {
     use super::*;
 
+    fn judged(moves: &[(f64, i32, i32)], dpi: Option<f64>) -> RestJudgement {
+        let mut recording = RestRecording::default();
+        for &(t, dx, dy) in moves {
+            recording.event(t, &MouseEvent::Move { dx, dy });
+        }
+        judge(&recording, dpi)
+    }
+
     #[test]
     fn one_burst_is_a_disturbance_not_jitter() {
         // The desk is bumped once: 25 reports, 40 counts, within a second
         let bump: Vec<(f64, i32, i32)> = (0..25).map(|i| (1.2 + 0.01 * i as f64, 1, 1)).collect();
-        assert!(disturbed(&bump));
-        // A noisy sensor reports in most seconds of the sample
-        let noise: Vec<(f64, i32, i32)> = (0..25).map(|i| (0.2 * i as f64, 1, 1)).collect();
-        assert!(!disturbed(&noise));
+        assert!(judged(&bump, None).set_aside().is_some());
+        // A drifting sensor reports in most seconds of the sample
+        let drift: Vec<(f64, i32, i32)> = (0..25).map(|i| (0.2 * i as f64, 1, 1)).collect();
+        assert_eq!(judged(&drift, None).set_aside(), None);
         // A count or two of noise is not judged either way
-        assert!(!disturbed(&[(0.5, 1, 0), (0.6, 1, 0)]));
-        assert!(!disturbed(&[]));
+        for quiet in [&[(0.5, 1, 0), (0.6, 1, 0)][..], &[]] {
+            assert_eq!(judged(quiet, None).set_aside(), None);
+        }
+    }
+
+    #[test]
+    fn the_rating_decides_the_outcome() {
+        let drift: Vec<(f64, i32, i32)> = (0..50).map(|i| (0.1 * i as f64, 1, 0)).collect();
+        let slow: Vec<(f64, i32, i32)> = (0..10).map(|i| (0.5 * i as f64, 1, 0)).collect();
+        let flicker: Vec<(f64, i32, i32)> = (0..50)
+            .map(|i| (0.1 * i as f64, 1 - 2 * (i % 2), 0))
+            .collect();
+        // Out and back between places 8 counts apart
+        let trembling: Vec<(f64, i32, i32)> = (0..40)
+            .map(|i| {
+                (
+                    0.12 * i as f64,
+                    [8, -16, 8, 0, 0][i % 5],
+                    [0, 0, 0, 8, -8][i % 5],
+                )
+            })
+            .collect();
+        // Thrown by 5 mm in 10 ms at 1600 DPI, and still again
+        let thrown = |times: &[f64]| -> Vec<(f64, i32, i32)> {
+            let one = |&t: &f64| (0..10).map(move |i| (t + 0.001 * i as f64, 30, 9));
+            times.iter().flat_map(one).collect()
+        };
+        let (often, once) = (thrown(&[0.5, 1.5, 2.5]), thrown(&[2.5]));
+        for (moves, dpi, outcome) in [
+            (&[][..], None, TestOutcome::NoIssues),
+            (&flicker, None, TestOutcome::NoIssues),
+            (&slow, Some(800.0), TestOutcome::PossibleIssue),
+            (&drift, Some(800.0), TestOutcome::IssueFound),
+            (&trembling, Some(800.0), TestOutcome::PossibleIssue),
+            (&trembling, None, TestOutcome::Inconclusive),
+            (&often, Some(1600.0), TestOutcome::IssueFound),
+            (&often, None, TestOutcome::Inconclusive),
+            (&once, Some(1600.0), TestOutcome::Inconclusive),
+        ] {
+            let judged = judged(moves, dpi);
+            assert_eq!(judged.set_aside(), None);
+            assert_eq!(outcome_of(judged.kind), outcome);
+        }
+        // Five samples of a 125 Hz mouse, two of them with a jump too quick
+        // to show clearly: not "no issues", though three were still
+        let quick = judged(&[(2.0, 150, 45), (2.008, 150, 45)], Some(1600.0));
+        let still = judged(&[], Some(1600.0));
+        let samples = [&still, &quick, &still, &quick, &still].map(Clone::clone);
+        let overall = rest::overall(&samples).unwrap();
+        assert_eq!(outcome_of(overall.kind), TestOutcome::Inconclusive);
+        assert_eq!(overall.kind.rating(), "Possible jumps");
+        let line = sample_line(&judged(&slow, Some(800.0)));
+        assert_eq!(
+            line,
+            "Slow drift - 10 report(s), up to 10 counts (0.32 mm) from the start, about 120 counts a minute (0.064 mm/s)"
+        );
     }
 
     #[test]

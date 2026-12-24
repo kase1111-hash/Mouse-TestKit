@@ -15,9 +15,14 @@
 use eframe::egui;
 use std::time::Instant;
 
-use crate::input_bridge::{RawButton, RawInputEvent, RawInputKind};
+use super::accel::take_whole_points;
+use super::dpi_setting::DpiSetting;
+use crate::input_bridge::{RawInputEvent, RawInputKind};
 use crate::theme::ThemeColors;
-use mouse_testkit::analysis::diagnostics::{AutoTest, Config, Phase, Report, Severity, Verdict};
+use mouse_testkit::analysis::diagnostics::{
+    AutoTest, Config, Phase, Report, Severity, StepState, Verdict,
+};
+use mouse_testkit::device::DeviceInfo;
 use mouse_testkit::types::{MouseButton, MouseEvent};
 
 pub struct AutoTestPanel {
@@ -37,8 +42,16 @@ pub struct AutoTestPanel {
     show_metrics: bool,
     /// Framework input: partial wheel movement not yet worth a notch.
     wheel: WheelAccumulator,
-    /// The mouse's DPI for the lift step, if the user set it (`Config::dpi`).
-    dpi: Option<f64>,
+    /// Framework input: pointer movement not yet worth a whole point.
+    pointer_remainder: (f32, f32),
+    /// The mouse's DPI for the rest and lift steps (`Config::dpi`).
+    dpi: DpiSetting,
+    /// Parts the user says the device does not have: their steps are left
+    /// out (`Config::include_scroll`, `Config::include_lift`).
+    no_wheel: bool,
+    no_lift: bool,
+    /// What the next run measures, for its report (`Config::device`).
+    device: Option<DeviceInfo>,
 }
 
 /// Which input feeds the engine this frame.
@@ -122,20 +135,11 @@ impl WheelAccumulator {
     }
 }
 
-fn to_lib_event(kind: &RawInputKind) -> MouseEvent {
-    fn button(b: RawButton) -> MouseButton {
-        match b {
-            RawButton::Left => MouseButton::Left,
-            RawButton::Right => MouseButton::Right,
-            RawButton::Middle => MouseButton::Middle,
-            RawButton::Side => MouseButton::Side,
-            RawButton::Extra => MouseButton::Extra,
-        }
-    }
+pub(super) fn to_lib_event(kind: &RawInputKind) -> MouseEvent {
     match *kind {
         RawInputKind::Move { dx, dy } => MouseEvent::Move { dx, dy },
-        RawInputKind::ButtonPress(b) => MouseEvent::ButtonPress(button(b)),
-        RawInputKind::ButtonRelease(b) => MouseEvent::ButtonRelease(button(b)),
+        RawInputKind::ButtonPress(b) => MouseEvent::ButtonPress(b.into()),
+        RawInputKind::ButtonRelease(b) => MouseEvent::ButtonRelease(b.into()),
         RawInputKind::Scroll { delta } => MouseEvent::Scroll { delta },
     }
 }
@@ -148,8 +152,10 @@ fn severity_color(s: Severity) -> egui::Color32 {
     }
 }
 
-fn verdict_color(v: Verdict) -> egui::Color32 {
-    match v {
+fn verdict_color(report: &Report) -> egui::Color32 {
+    match report.verdict {
+        // Green is for a run that made every check
+        _ if report.is_limited() => ThemeColors::text_secondary(),
         Verdict::Healthy => ThemeColors::success(),
         Verdict::Attention => egui::Color32::YELLOW,
         Verdict::Faulty => egui::Color32::from_rgb(255, 90, 90),
@@ -167,14 +173,41 @@ impl AutoTestPanel {
             run_mouse: None,
             show_metrics: false,
             wheel: WheelAccumulator::for_platform(),
-            dpi: None,
+            pointer_remainder: (0.0, 0.0),
+            dpi: DpiSetting::default(),
+            no_wheel: false,
+            no_lift: false,
+            device: None,
         }
     }
 
-    /// The mouse's DPI for measuring lift-off jumps in mm, or `None` to
-    /// assume 800 (the report then says so). Used from the next run on.
-    pub fn set_dpi(&mut self, dpi: Option<f64>) {
+    /// The mouse's DPI, for judging distances in mm. Until the user has
+    /// confirmed it, 800 is assumed and the report says so. Used from the
+    /// next run on.
+    pub fn set_dpi(&mut self, dpi: DpiSetting) {
         self.dpi = dpi;
+    }
+
+    /// The same, as edited on this page.
+    pub fn dpi(&self) -> DpiSetting {
+        self.dpi
+    }
+
+    /// The mouse the next run measures, named in its report.
+    pub fn set_device(&mut self, device: DeviceInfo) {
+        self.device = Some(device);
+    }
+
+    /// Settings of the next run.
+    fn next_config(&self, has_bridge: bool) -> Config {
+        Config {
+            timing_reliable: has_bridge,
+            dpi: self.dpi.known(),
+            include_scroll: !self.no_wheel,
+            include_lift: !self.no_lift,
+            device: self.device.clone(),
+            ..Config::default()
+        }
     }
 
     pub fn is_running(&self) -> bool {
@@ -240,14 +273,9 @@ impl AutoTestPanel {
             let now = self.secs(Instant::now());
             let (delta, events) = ctx.input(|i| (i.pointer.delta(), i.raw.events.clone()));
             let points_per_line = ctx.options(|o| o.input_options.line_scroll_speed);
-            if delta.x != 0.0 || delta.y != 0.0 {
-                self.engine.feed(
-                    now,
-                    &MouseEvent::Move {
-                        dx: delta.x.round() as i32,
-                        dy: delta.y.round() as i32,
-                    },
-                );
+            let (dx, dy) = take_whole_points(&mut self.pointer_remainder, delta);
+            if dx != 0 || dy != 0 {
+                self.engine.feed(now, &MouseEvent::Move { dx, dy });
             }
             for e in &events {
                 match e {
@@ -283,14 +311,11 @@ impl AutoTestPanel {
     }
 
     fn start(&mut self, has_bridge: bool) {
-        self.engine = AutoTest::new(Config {
-            timing_reliable: has_bridge,
-            dpi: self.dpi,
-            ..Config::default()
-        });
+        self.engine = AutoTest::new(self.next_config(has_bridge));
         self.last_run_raw = has_bridge;
         self.run_mouse = self.measured.clone().filter(|_| has_bridge);
         self.wheel = WheelAccumulator::for_platform();
+        self.pointer_remainder = (0.0, 0.0);
         self.engine.start(self.secs(Instant::now()));
     }
 
@@ -398,6 +423,9 @@ impl AutoTestPanel {
             }
         });
 
+        if !self.engine.is_running() {
+            self.ui_options(ui, has_bridge);
+        }
         ui.add_space(20.0);
 
         if self.engine.is_running() {
@@ -410,12 +438,25 @@ impl AutoTestPanel {
         }
     }
 
+    /// What the next run should know about the device: all optional.
+    fn ui_options(&mut self, ui: &mut egui::Ui, has_bridge: bool) {
+        ui.add_space(8.0);
+        if has_bridge {
+            self.dpi.ui(ui);
+        }
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Leave out:");
+            ui.checkbox(&mut self.no_wheel, "No scroll wheel");
+            ui.checkbox(
+                &mut self.no_lift,
+                "Cannot be lifted (trackball, pointing stick)",
+            );
+        });
+    }
+
     fn ui_idle(&self, ui: &mut egui::Ui, has_bridge: bool) {
         // The steps depend on the input source the run will use.
-        let preview = AutoTest::new(Config {
-            timing_reliable: has_bridge,
-            ..Config::default()
-        });
+        let preview = AutoTest::new(self.next_config(has_bridge));
         egui::Frame::new()
             .fill(ui.visuals().faint_bg_color)
             .inner_margin(15.0)
@@ -424,7 +465,12 @@ impl AutoTestPanel {
                 ui.label(egui::RichText::new("What happens").strong());
                 ui.add_space(5.0);
                 for (i, phase) in preview.phases().iter().enumerate() {
-                    ui.label(format!("{}. {} — {}", i + 1, phase.title(), phase.instruction()));
+                    ui.label(format!(
+                        "{}. {} — {}",
+                        i + 1,
+                        phase.title(),
+                        preview.config().instruction(*phase)
+                    ));
                 }
                 ui.add_space(8.0);
                 ui.label(
@@ -448,7 +494,10 @@ impl AutoTestPanel {
             .show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     for (i, phase) in self.engine.phases().iter().enumerate() {
-                        let (marker, color) = if i < status.index {
+                        let undecided = self.engine.step_undecided(*phase);
+                        let (marker, color) = if i < status.index && undecided {
+                            ("?", ThemeColors::text_secondary())
+                        } else if i < status.index {
                             ("✔", ThemeColors::success())
                         } else if i == status.index {
                             ("▶", ThemeColors::accent())
@@ -483,7 +532,9 @@ impl AutoTestPanel {
                     .color(egui::Color32::GREEN),
                 );
                 ui.add_space(8.0);
-                ui.label(egui::RichText::new(status.phase.instruction()).size(18.0));
+                ui.label(
+                    egui::RichText::new(self.engine.config().instruction(status.phase)).size(18.0),
+                );
                 ui.add_space(12.0);
                 ui.add(
                     egui::ProgressBar::new(status.progress as f32)
@@ -553,10 +604,10 @@ impl AutoTestPanel {
                     ui.vertical(|ui| {
                         ui.label(egui::RichText::new("Verdict").weak().size(12.0));
                         ui.label(
-                            egui::RichText::new(report.verdict.label())
+                            egui::RichText::new(report.headline())
                                 .size(26.0)
                                 .strong()
-                                .color(verdict_color(report.verdict)),
+                                .color(verdict_color(report)),
                         );
                     });
                     ui.add_space(30.0);
@@ -577,19 +628,13 @@ impl AutoTestPanel {
                     }
                 });
                 ui.add_space(6.0);
-                let mut note = format!(
-                    "{} of {} steps completed in {:.0} s",
-                    report.phases_completed.len(),
-                    self.engine.phases().len(),
-                    report.duration_secs
-                );
-                if report.aborted {
-                    note.push_str(" (aborted early)");
+                for line in report.left_out_line().iter().chain(&report.undecided_lines()) {
+                    ui.label(line);
                 }
-                if !self.last_run_raw {
-                    note.push_str(" — framework input");
+                if let Some(mouse) = report.device_line() {
+                    ui.label(egui::RichText::new(mouse).weak());
                 }
-                ui.label(egui::RichText::new(note).weak());
+                ui.label(egui::RichText::new(report.steps_line()).weak());
                 if !report.timing_reliable {
                     ui.label(
                         egui::RichText::new(
@@ -603,20 +648,7 @@ impl AutoTestPanel {
 
         ui.add_space(15.0);
 
-        for sev in [Severity::Critical, Severity::Warning, Severity::Info] {
-            let items: Vec<_> = report
-                .findings
-                .iter()
-                .filter(|f| f.severity == sev)
-                .collect();
-            if items.is_empty() {
-                continue;
-            }
-            let heading = match sev {
-                Severity::Critical => "Faults",
-                Severity::Warning => "Warnings",
-                Severity::Info => "Notes",
-            };
+        for (heading, sev, items) in report.finding_groups() {
             ui.label(
                 egui::RichText::new(heading)
                     .strong()
@@ -637,7 +669,7 @@ impl AutoTestPanel {
                         ui.horizontal(|ui| {
                             ui.label(egui::RichText::new(&f.title).strong());
                             ui.label(
-                                egui::RichText::new(format!("[{}]", f.phase.title()))
+                                egui::RichText::new(format!("[{}]", report.finding_steps(f)))
                                     .weak()
                                     .size(11.0),
                             );
@@ -650,6 +682,9 @@ impl AutoTestPanel {
             }
             ui.add_space(8.0);
         }
+
+        ui.label(egui::RichText::new(report.not_covered_line()).weak());
+        ui.add_space(8.0);
 
         ui.checkbox(&mut self.show_metrics, "Show raw measurements");
         if self.show_metrics {
@@ -694,6 +729,11 @@ impl AutoTestPanel {
                                     },
                                 ),
                                 (
+                                    "Movement: arriving",
+                                    m.delivered_hz
+                                        .map_or("n/a".to_string(), |h| format!("{} a second", h)),
+                                ),
+                                (
                                     "Movement: stutters",
                                     or_not_tested(
                                         report.stutter_rate_percent().map(|rate| {
@@ -718,8 +758,21 @@ impl AutoTestPanel {
                                     ),
                                 ),
                                 (
-                                    "Movement: freezes (0.1-1 s)",
+                                    "Movement: freezes (0.1-3 s)",
                                     or_not_tested(report.movement_freezes().map(|v| v.to_string())),
+                                ),
+                                (
+                                    "Movement: gaps of 0.1-1 s",
+                                    or_not_tested(report.movement_freezes().map(|_| {
+                                        if m.movement_gaps == 0 {
+                                            "0".to_string()
+                                        } else {
+                                            format!(
+                                                "{}, longest {:.0} ms",
+                                                m.movement_gaps, m.longest_gap_ms
+                                            )
+                                        }
+                                    })),
                                 ),
                                 (
                                     "Movement: pauses > 1 s",
@@ -744,7 +797,7 @@ impl AutoTestPanel {
                                     "Clicks: micro presses",
                                     or_not_tested(report.micro_presses().map(|v| v.to_string())),
                                 ),
-                                ("Clicks: sticky releases", m.sticky_releases.to_string()),
+                                ("Clicks: long holds", m.sticky_releases.to_string()),
                                 ("Clicks: stuck buttons", m.stuck_buttons.to_string()),
                                 (
                                     "Clicks: hold avg / max",
@@ -763,6 +816,12 @@ impl AutoTestPanel {
                                 (
                                     "Scroll: reversals",
                                     or_not_tested(report.scroll_reversals().map(|v| v.to_string())),
+                                ),
+                                (
+                                    "Scroll: lone wrong-way notches",
+                                    or_not_tested(
+                                        report.scroll_lone_reversals().map(|v| v.to_string()),
+                                    ),
                                 ),
                                 (
                                     "Lift: jumps",
@@ -804,13 +863,16 @@ impl AutoTestPanel {
         ui.add_space(15.0);
         ui.collapsing("Steps in this check-up", |ui| {
             for (i, phase) in self.engine.phases().iter().enumerate() {
-                let done = report.phases_completed.contains(phase);
                 ui.label(format!(
                     "{} {}. {} — {}",
-                    if done { "✔" } else { "○" },
+                    match report.step_state(*phase) {
+                        StepState::Judged => "✔",
+                        StepState::Undecided => "?",
+                        StepState::NotFinished => "○",
+                    },
                     i + 1,
                     phase.title(),
-                    phase.instruction()
+                    self.engine.config().instruction(*phase)
                 ));
             }
         });
@@ -820,7 +882,26 @@ impl AutoTestPanel {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::input_bridge::RawButton;
     use std::time::Duration;
+
+    #[test]
+    fn the_start_page_choices_reach_the_run() {
+        let mut p = AutoTestPanel::new();
+        p.start(true);
+        assert_eq!(p.engine.phases().len(), 5);
+        assert_eq!(p.engine.config().dpi, None);
+        // A wheel-less trackball at a confirmed 800 DPI
+        p.no_wheel = true;
+        p.no_lift = true;
+        p.set_dpi(DpiSetting::given(800));
+        p.start(true);
+        assert_eq!(
+            p.engine.phases(),
+            [Phase::Rest, Phase::Movement, Phase::Clicks]
+        );
+        assert_eq!(p.engine.config().dpi, Some(800.0));
+    }
 
     #[test]
     fn a_run_keeps_the_input_it_started_with() {
@@ -889,6 +970,36 @@ mod tests {
             panel.process_input(&ctx, &[], false);
             panel.ui(ui, &ctx, false);
         })
+    }
+
+    #[test]
+    fn a_slow_creep_shows_without_raw_input() {
+        // Under half a point a frame each frame rounds to nothing, over half
+        // a point to too much; the creep is the same
+        for per_frame in [0.4f32, 0.6] {
+            let ctx = egui::Context::default();
+            let mut panel = AutoTestPanel::new();
+            panel.start(false);
+            let mut x = 300.0f32;
+            while panel.engine.current_phase() == Some(Phase::Rest) {
+                x += per_frame;
+                let moved = egui::Event::PointerMoved(egui::pos2(x, 400.0));
+                run_frame(&ctx, &mut panel, vec![moved]);
+                // The next frame, 16 ms later
+                panel.epoch -= Duration::from_millis(16);
+            }
+            panel.engine.abort();
+            let report = panel.report().unwrap();
+            assert_eq!(report.findings[0].title, "Sensor moves on its own");
+            let per_minute = report.metrics.rest_drift_per_minute.unwrap();
+            let sent = f64::from(x - 300.0) / report.duration_secs * 60.0;
+            assert!(
+                (0.9 * sent..1.1 * sent).contains(&per_minute),
+                "{} of {}",
+                per_minute,
+                sent
+            );
+        }
     }
 
     fn button_at(pos: egui::Pos2, button: egui::PointerButton, pressed: bool) -> egui::Event {
@@ -1038,11 +1149,12 @@ mod tests {
 
         // Without raw input the click step follows the rest step directly,
         // with the pointer still where Run Again was.
-        panel.tick_for_test(7.5);
+        // (well past the 7 s: the clock ran while the page was drawn)
+        panel.tick_for_test(15.0);
         assert_eq!(panel.engine.current_phase(), Some(Phase::Clicks));
         for b in [egui::PointerButton::Primary; 20]
             .into_iter()
-            .chain([egui::PointerButton::Secondary; 5])
+            .chain([egui::PointerButton::Secondary; 10])
         {
             click_at(&ctx, &mut panel, again, b);
             assert!(
@@ -1074,12 +1186,12 @@ mod tests {
             &[Phase::Rest, Phase::Clicks, Phase::Scroll]
         );
         // Skip the rest step on the engine's clock
-        panel.tick_for_test(7.5);
+        panel.tick_for_test(15.0);
         assert_eq!(panel.engine.current_phase(), Some(Phase::Clicks));
         // Quick clicks: press and release arrive in the same frame
         for b in [egui::PointerButton::Primary; 20]
             .into_iter()
-            .chain([egui::PointerButton::Secondary; 5])
+            .chain([egui::PointerButton::Secondary; 10])
         {
             run_frame(&ctx, &mut panel, vec![button(b, true), button(b, false)]);
         }
@@ -1099,7 +1211,7 @@ mod tests {
         assert!(!panel.is_running());
         let r = panel.report().expect("report");
         assert_eq!(r.metrics.left_clicks, 20);
-        assert_eq!(r.metrics.right_clicks, 5);
+        assert_eq!(r.metrics.right_clicks, 10);
         assert_eq!(r.metrics.scroll_down, 10);
         assert_eq!(r.metrics.scroll_up, 10);
         assert_eq!(r.metrics.scroll_reversals, 0);
@@ -1107,8 +1219,41 @@ mod tests {
         assert_eq!(r.metrics.bounce_events, 0);
         assert!(!r.timing_reliable);
         assert_eq!(r.verdict, Verdict::Healthy, "{:?}", r.findings);
-        // The report view renders, including the limited-check note
-        run_frame(&ctx, &mut panel, Vec::new());
+        // The report view does not call half a check-up healthy
+        let out = run_frame(&ctx, &mut panel, Vec::new());
+        assert!(text_center(&out, "No fault found (limited check)").is_some());
+        assert!(text_center(&out, "Healthy").is_none());
+    }
+
+    #[test]
+    fn the_report_names_the_mouse_and_the_steps_without_a_result() {
+        let ctx = egui::Context::default();
+        ctx.set_fonts(egui::FontDefinitions::default());
+        let mut panel = AutoTestPanel::new();
+        panel.set_device(DeviceInfo::system_pointer());
+        panel.start_for_test(false);
+        panel.tick_for_test(15.0);
+        assert_eq!(panel.engine.current_phase(), Some(Phase::Clicks));
+        run_frame(
+            &ctx,
+            &mut panel,
+            vec![
+                button(egui::PointerButton::Primary, true),
+                button(egui::PointerButton::Primary, false),
+            ],
+        );
+        panel.engine.abort();
+        let out = run_frame(&ctx, &mut panel, Vec::new());
+        let report = panel.report().unwrap().clone();
+        for text in [
+            report.headline().to_string(),
+            report.device_line().unwrap(),
+            report.steps_line(),
+            report.undecided_lines()[0].clone(),
+            report.not_covered_line(),
+        ] {
+            assert!(text_center(&out, &text).is_some(), "not shown: {text}");
+        }
     }
 
     #[test]

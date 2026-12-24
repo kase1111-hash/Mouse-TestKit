@@ -6,14 +6,15 @@
 use eframe::egui;
 use std::time::{Duration, Instant};
 
-use crate::config::Config;
-use crate::export::{ExportInfo, TestResultsExport};
-use crate::input_bridge::{DeviceChoice, DeviceId, InputBridge, RawInputEvent};
+use crate::config::{mouse_key, Config};
+use crate::export::{ExportInfo, TestResultsExport, TestRun};
+use crate::input_bridge::{DeviceChoice, InputBridge, InputDevice, RawInputEvent};
 use crate::panels::{
-    AccelPanel, AutoTestPanel, ClickPanel, DoubleClickPanel, DpiPanel, JitterPanel, PollingPanel,
-    ScrollPanel, StutterPanel,
+    forget_typed_text, AccelPanel, AutoTestPanel, ClickPanel, DoubleClickPanel, DpiPanel,
+    DpiSetting, JitterPanel, PollingPanel, ScrollPanel, StutterPanel,
 };
 use crate::theme::{self, ThemeColors};
+use mouse_testkit::device::{DeviceInfo, NoRawInput, INPUT_GROUP_ADVICE};
 
 /// How long after the last settings change the config is written to disk.
 const CONFIG_SAVE_DEBOUNCE: Duration = Duration::from_millis(750);
@@ -72,13 +73,25 @@ pub struct MouseTestKitApp {
     config: Config,
     /// When settings last changed and still need saving (debounced)
     config_dirty_since: Option<Instant>,
-    /// Background raw input thread (None on unsupported platforms)
+    /// Background raw input thread, unless none could be started...
     input_bridge: Option<InputBridge>,
+    /// ... because of this
+    no_raw_input: NoRawInput,
     /// The device measured in the last frame (None: framework input), to
     /// notice when the input under test changes
-    measured: Option<DeviceId>,
+    measured: Option<InputDevice>,
+    /// The DPI setting as last seen, to notice when the user changes it
+    last_dpi: DpiSetting,
+    /// The mouse measured last and its DPI, while the user has given
+    /// another one for the next mouse ([`Self::note_dpi`])
+    dpi_kept: Option<(String, DpiSetting)>,
+    /// The DPI confirmed for the last mouse, while the one measured now has
+    /// none: the setting was put back
+    dpi_put_back: Option<u32>,
     /// Pages whose test run lost some of the mouse's reports
     lost_reports: LostReportsNotice,
+    /// Which mouse each page's results come from
+    run_log: RunLog,
 }
 
 impl MouseTestKitApp {
@@ -88,12 +101,16 @@ impl MouseTestKitApp {
         theme::setup_custom_style(&cc.egui_ctx);
 
         // Start background raw input thread
-        let input_bridge = InputBridge::start();
-        if input_bridge.is_none() {
-            eprintln!("Note: Raw input not available. GUI tests will use framework input.");
+        match InputBridge::start() {
+            Ok(bridge) => Self::with_parts(Config::load(), Some(bridge)),
+            Err(reason) => {
+                eprintln!("Note: Raw input not available. GUI tests will use framework input.");
+                eprintln!("{}", reason.explain());
+                let mut app = Self::with_parts(Config::load(), None);
+                app.no_raw_input = reason;
+                app
+            }
         }
-
-        Self::with_parts(Config::load(), input_bridge)
     }
 
     /// Build the app from a loaded configuration and an (optional) raw input
@@ -104,8 +121,10 @@ impl MouseTestKitApp {
         stutter_panel.set_threshold_multiplier(config.stutter_threshold_multiplier);
 
         let mut dpi_panel = DpiPanel::new();
-        dpi_panel.set_target_dpi(config.dpi_target);
+        dpi_panel.load_dpi_setting(config.dpi());
         dpi_panel.set_target_distance(config.dpi_distance_inches);
+
+        let last_dpi = dpi_panel.dpi_setting();
 
         let mut double_click_panel = DoubleClickPanel::new();
         double_click_panel.set_threshold_ms(config.double_click_threshold_ms);
@@ -126,8 +145,13 @@ impl MouseTestKitApp {
             config,
             config_dirty_since: None,
             input_bridge,
+            no_raw_input: NoRawInput::Unsupported,
             measured: None,
+            last_dpi,
+            dpi_kept: None,
+            dpi_put_back: None,
             lost_reports: LostReportsNotice::default(),
+            run_log: RunLog::default(),
         }
     }
 
@@ -144,12 +168,139 @@ impl MouseTestKitApp {
         bridge.set_selection_frozen(tests_running);
         let events = bridge.poll();
         bridge.cross_check_pointer(Instant::now(), pointer_moved, &events);
-        let measured = bridge.active_device().map(|d| (d.id, d.unit.clone()));
-        if measured.as_ref().map(|m| m.0) != self.measured {
-            self.measured = measured.as_ref().map(|m| m.0);
-            self.input_changed(measured.as_ref().map(|m| m.1.as_str()));
+        let active = bridge.active_device();
+        if active.map(|d| d.id) != self.measured.as_ref().map(|d| d.id) {
+            let measured = active.cloned();
+            let unit = measured.as_ref().map(|d| d.unit.as_str());
+            self.input_changed(unit);
+            if let Some(unit) = unit {
+                self.use_dpi_of(mouse_key(unit));
+            }
+            self.measured = measured;
         }
         events
+    }
+
+    /// `mouse` is measured now: use the DPI the user gave for it. One given
+    /// for another mouse says nothing about it. A DPI given before any mouse
+    /// was seen belongs to this one.
+    fn use_dpi_of(&mut self, mouse: String) {
+        let given = self.dpi_panel.dpi_setting();
+        self.dpi_kept = None;
+        let last = self.config.dpi_mouse.replace(mouse.clone());
+        if last.as_ref() == Some(&mouse) {
+            return;
+        }
+        self.config_dirty_since = Some(Instant::now());
+        self.dpi_put_back = None;
+        if last.is_none() && given.confirmed {
+            return;
+        }
+        if let Some(last) = last {
+            self.config.remember_dpi(last, given);
+        }
+        let own = self.config.other_mice_dpi.remove(&mouse);
+        self.last_dpi = own.unwrap_or_default();
+        self.dpi_panel.set_dpi_setting(self.last_dpi);
+        self.dpi_put_back = (given.confirmed && own.is_none()).then_some(given.value);
+    }
+
+    /// Notice a DPI the user has just given. While no mouse is measured
+    /// (the last one was unplugged) it is for the next one. But it is the
+    /// last one's if it was measured with it, or if it is again what it was:
+    /// the text was cancelled or refused, and 160 on the way to 160x was a
+    /// DPI for a moment.
+    fn note_dpi(&mut self) {
+        let given = self.dpi_panel.dpi_setting();
+        let before = std::mem::replace(&mut self.last_dpi, given);
+        if given == before || self.measured.is_some() {
+            return;
+        }
+        let is_lasts = |(_, dpi): &mut (String, DpiSetting)| given.measured || *dpi == given;
+        if let Some((last, _)) = self.dpi_kept.take_if(is_lasts) {
+            self.config.dpi_mouse = Some(last);
+        } else if given.is_given() {
+            if let Some(last) = self.config.dpi_mouse.take() {
+                self.config.remember_dpi(last.clone(), before);
+                self.dpi_kept = Some((last, before));
+            }
+        }
+    }
+
+    /// Said on the pages that ask for the DPI when the one given does not
+    /// apply to the mouse measured now.
+    fn dpi_notice(&self) -> Option<String> {
+        use ActiveTest::{AutoTest, Dpi, Jitter, LiftOff};
+        let page = self.active_test;
+        let asks = self.measured.is_some()
+            && matches!(page, AutoTest | Dpi | Jitter | LiftOff)
+            && !self.running_pages().contains(&page);
+        let dpi = self
+            .dpi_put_back
+            .filter(|_| asks && !self.dpi_panel.dpi_setting().confirmed)?;
+        Some(format!(
+            "{dpi} DPI was given for another mouse (or for this one in another USB port). The next run does not use it: give this mouse's DPI below if you know it."
+        ))
+    }
+
+    /// What a run started now measures.
+    fn measured_mouse(&self) -> MeasuredMouse {
+        match &self.measured {
+            Some(device) => MeasuredMouse {
+                info: device.info.clone(),
+                unit: Some(device.unit.clone()),
+            },
+            None => MeasuredMouse {
+                info: DeviceInfo::system_pointer(),
+                unit: None,
+            },
+        }
+    }
+
+    /// Note which mouse the runs that have just started measure.
+    fn note_runs(&mut self) {
+        let running = self.running_pages();
+        let mouse = self.measured_mouse();
+        let (dpi, jitter) = (&self.dpi_panel, &self.jitter_panel);
+        self.run_log.update(&running, &mouse, |page| match page {
+            ActiveTest::Dpi => dpi.export().is_some(),
+            ActiveTest::Jitter => jitter.export().is_some(),
+            _ => false,
+        });
+    }
+
+    /// Whether the last run of a page (if any) was on the mouse measured
+    /// now.
+    fn results_are_of_measured_mouse(&self, page: ActiveTest) -> bool {
+        let now = self.measured.as_ref().map(|d| &d.unit);
+        self.run_log
+            .run(page)
+            .is_none_or(|run| run.mice.last().map(|m| m.unit.as_ref()) == Some(now))
+    }
+
+    /// The line on every test page that says which mouse it is about.
+    fn mouse_line(&self, page: ActiveTest) -> String {
+        let now = self.measured_mouse();
+        let Some(run) = self.run_log.run(page) else {
+            return format!("Mouse: {}", now.info.label());
+        };
+        let labels: Vec<String> = run.mice.iter().map(|m| m.info.label()).collect();
+        let measured = match labels.len() {
+            1 => format!("Last run: {}", labels[0]),
+            _ => format!("Samples from: {}", labels.join(" and ")),
+        };
+        if self.results_are_of_measured_mouse(page) {
+            return match &labels[..] {
+                [only] => format!("Mouse: {only}"),
+                _ => measured,
+            };
+        }
+        // With its location: the next mouse can be another unit of the model
+        let next = match &self.measured {
+            Some(device) => device.label(),
+            None => now.info.label(),
+        };
+        format!("{measured}. Next run: {next}")
     }
 
     /// The measured input changed: another device was chosen or claimed,
@@ -163,7 +314,7 @@ impl MouseTestKitApp {
         self.stutter_panel.input_changed();
         self.click_panel.input_changed();
         self.jitter_panel.input_changed();
-        self.dpi_panel.input_changed();
+        self.dpi_panel.input_changed(device);
         self.accel_panel.input_changed();
         self.double_click_panel.input_changed();
         self.scroll_panel.input_changed();
@@ -215,7 +366,7 @@ impl MouseTestKitApp {
     /// Collect current settings and update config
     fn update_config(&mut self) {
         self.config.stutter_threshold_multiplier = self.stutter_panel.get_threshold_multiplier();
-        self.config.dpi_target = self.dpi_panel.get_target_dpi();
+        self.config.set_dpi(self.dpi_panel.dpi_setting());
         self.config.dpi_distance_inches = self.dpi_panel.get_target_distance();
         self.config.double_click_threshold_ms = self.double_click_panel.get_threshold_ms();
     }
@@ -227,7 +378,8 @@ impl MouseTestKitApp {
             Some(since) => force || since.elapsed() >= CONFIG_SAVE_DEBOUNCE,
             None => false,
         };
-        if due {
+        // (unit tests must not write over the user's settings)
+        if due && !cfg!(test) {
             self.update_config();
             if let Err(e) = self.config.save() {
                 eprintln!("Warning: Failed to save config: {}", e);
@@ -238,28 +390,15 @@ impl MouseTestKitApp {
 
     /// The tests (named as in the export) whose results lost reports.
     fn reports_lost(&self) -> Vec<String> {
-        [
-            (ActiveTest::AutoTest, "Auto Diagnostics"),
-            (ActiveTest::PollingRate, "Polling Rate"),
-            (ActiveTest::Stutter, "Stutter"),
-            (ActiveTest::ClickResponse, "Click Response"),
-            (ActiveTest::ClickSticky, "Click Sticky"),
-            (ActiveTest::LiftOff, "Lift-Off"),
-            (ActiveTest::ScrollWheel, "Scroll"),
-            (ActiveTest::Dpi, "DPI"),
-            (ActiveTest::AngleSnap, "Angle Snap"),
-            (ActiveTest::Acceleration, "Acceleration"),
-            (ActiveTest::DoubleClick, "Double-Click"),
-            (ActiveTest::Jitter, "Jitter"),
-        ]
-        .into_iter()
-        .filter(|&(page, _)| self.lost_reports.applies_to(page))
-        .map(|(_, name)| name.to_string())
-        .collect()
+        TEST_PAGES
+            .into_iter()
+            .filter(|&(page, _)| self.lost_reports.applies_to(page))
+            .map(|(_, name)| name.to_string())
+            .collect()
     }
 
     fn collect_results(&self) -> TestResultsExport {
-        TestResultsExport {
+        let mut results = TestResultsExport {
             export_info: ExportInfo::new(),
             polling_rate: self.polling_panel.export(),
             stutter: self.stutter_panel.export(),
@@ -272,9 +411,34 @@ impl MouseTestKitApp {
             acceleration: self.accel_panel.export_accel(),
             angle_snap: self.accel_panel.export_angle(),
             scroll: self.scroll_panel.export(),
-            auto_diagnostics: self.auto_test_panel.report().cloned(),
+            auto_diagnostics: self.auto_test_panel.report().cloned().map(Into::into),
+            test_runs: Vec::new(),
             reports_lost: self.reports_lost(),
+        };
+        let mut mice: Vec<&MeasuredMouse> = Vec::new();
+        for (name, has_results) in results.tests() {
+            if !has_results {
+                results.export_info.tests_not_run.push(name.to_string());
+                continue;
+            }
+            let page = TEST_PAGES.into_iter().find(|&(_, n)| n == name);
+            let Some(run) = page.and_then(|(page, _)| self.run_log.run(page)) else {
+                continue;
+            };
+            for mouse in &run.mice {
+                if !mice.iter().any(|m| m.unit == mouse.unit) {
+                    mice.push(mouse);
+                }
+            }
+            results.test_runs.push(TestRun {
+                test: name.to_string(),
+                started: run.started.clone(),
+                devices: run.mice.iter().map(|m| m.info.clone()).collect(),
+            });
         }
+        let devices = mice.into_iter().map(|m| m.info.clone()).collect();
+        results.export_info.set_devices(devices);
+        results
     }
 
     fn export_json(&mut self) {
@@ -722,7 +886,7 @@ impl MouseTestKitApp {
         ui.label(theme::subheading_style("SYSTEM INFO"));
         ui.add_space(12.0);
 
-        let status = input_source_status(self.input_bridge.as_ref());
+        let status = input_source_status(self.input_bridge.as_ref().ok_or(self.no_raw_input));
 
         theme::glass_frame(ui).show(ui, |ui| {
             ui.horizontal(|ui| {
@@ -983,9 +1147,83 @@ struct InputSourceStatus {
 fn permission_hint(unreadable: usize) -> Option<String> {
     (unreadable > 0).then(|| {
         format!(
-            "{unreadable} mouse device(s) cannot be read: permission denied. If the mouse you are testing is one of them, add your user to the 'input' group (sudo usermod -aG input $USER) and log in again."
+            "{unreadable} mouse device(s) cannot be read: permission denied. If the mouse you are testing is one of them, it needs your permission. {INPUT_GROUP_ADVICE}"
         )
     })
+}
+
+/// The test pages and their names in the export.
+const TEST_PAGES: [(ActiveTest, &str); 12] = [
+    (ActiveTest::AutoTest, "Auto Diagnostics"),
+    (ActiveTest::PollingRate, "Polling Rate"),
+    (ActiveTest::Stutter, "Stutter"),
+    (ActiveTest::ClickResponse, "Click Response"),
+    (ActiveTest::ClickSticky, "Click Sticky"),
+    (ActiveTest::LiftOff, "Lift-Off"),
+    (ActiveTest::ScrollWheel, "Scroll"),
+    (ActiveTest::Dpi, "DPI"),
+    (ActiveTest::AngleSnap, "Angle Snap"),
+    (ActiveTest::Acceleration, "Acceleration"),
+    (ActiveTest::DoubleClick, "Double-Click"),
+    (ActiveTest::Jitter, "Jitter"),
+];
+
+/// A mouse a run measured.
+#[derive(Debug, Clone, PartialEq)]
+struct MeasuredMouse {
+    info: DeviceInfo,
+    /// `InputDevice::unit`, or `None` for the system pointer. Only compared:
+    /// it must not reach the page or an export.
+    unit: Option<String>,
+}
+
+/// The last run of a page.
+#[derive(Debug, Clone, PartialEq)]
+struct PageRun {
+    started: String,
+    /// One, or several where samples of earlier runs are still on the page.
+    mice: Vec<MeasuredMouse>,
+}
+
+/// Remembers which mouse each page's results come from: they stay on the
+/// page, and in the export, after another mouse is chosen.
+#[derive(Default)]
+struct RunLog {
+    /// Pages whose test was running in the last frame.
+    was_running: Vec<ActiveTest>,
+    runs: Vec<(ActiveTest, PageRun)>,
+}
+
+impl RunLog {
+    /// Update once per frame with the pages whose test is running and the
+    /// mouse measured. `keeps_samples` says whether a page still shows
+    /// samples of its earlier runs (DPI Accuracy and Jitter collect them).
+    fn update(
+        &mut self,
+        running: &[ActiveTest],
+        mouse: &MeasuredMouse,
+        keeps_samples: impl Fn(ActiveTest) -> bool,
+    ) {
+        for &page in running {
+            if self.was_running.contains(&page) {
+                continue;
+            }
+            let mut mice = Vec::new();
+            if keeps_samples(page) {
+                mice.extend(self.run(page).into_iter().flat_map(|r| r.mice.clone()));
+            }
+            mice.retain(|m| m.unit != mouse.unit);
+            mice.push(mouse.clone());
+            let started = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+            self.runs.retain(|(p, _)| *p != page);
+            self.runs.push((page, PageRun { started, mice }));
+        }
+        self.was_running = running.to_vec();
+    }
+
+    fn run(&self, page: ActiveTest) -> Option<&PageRun> {
+        self.runs.iter().find(|(p, _)| *p == page).map(|(_, r)| r)
+    }
 }
 
 /// Shown on a test's page when some of the measured mouse's reports were
@@ -1037,22 +1275,19 @@ const FRAMEWORK_HEADLINE: &str = "FRAMEWORK (REDUCED ACCURACY)";
 const FRAMEWORK_EXPLAINED: &str =
     "tests use framework input (frame-rate limited, after OS acceleration)";
 
-fn input_source_status(bridge: Option<&InputBridge>) -> InputSourceStatus {
-    let Some(bridge) = bridge else {
-        let detail = if cfg!(target_os = "linux") {
-            "No readable mouse device was found. Add your user to the 'input' group (sudo usermod -aG input $USER) and log in again for precise timing."
-        } else if cfg!(target_os = "windows") {
-            "Raw Input registration failed; timing tests will use frame-rate-limited input."
-        } else {
-            "Raw input is not implemented on this platform; timing tests use frame-rate-limited input."
-        };
-        return InputSourceStatus {
-            headline: FRAMEWORK_HEADLINE,
-            raw: false,
-            detail: detail.to_string(),
-            warning: None,
-            permission_hint: None,
-        };
+/// `bridge` is why there is none, if so.
+fn input_source_status(bridge: Result<&InputBridge, NoRawInput>) -> InputSourceStatus {
+    let bridge = match bridge {
+        Ok(bridge) => bridge,
+        Err(reason) => {
+            return InputSourceStatus {
+                headline: FRAMEWORK_HEADLINE,
+                raw: false,
+                detail: format!("{}\nFor now {FRAMEWORK_EXPLAINED}.", reason.explain()),
+                warning: None,
+                permission_hint: None,
+            }
+        }
     };
     let hint = permission_hint(bridge.unreadable_mice());
     if let Some(device) = bridge.active_device() {
@@ -1074,9 +1309,14 @@ fn input_source_status(bridge: Option<&InputBridge>) -> InputSourceStatus {
     }
     let detail = if bridge.choice() == DeviceChoice::Pointer {
         format!("Pointer input selected: {FRAMEWORK_EXPLAINED}.")
-    } else if bridge.devices().is_empty() {
+    } else if let Some(reason) = bridge.without_mouse() {
+        // Mice that may not be opened have their own hint below
+        let reason = match reason {
+            NoRawInput::Denied(_) => "No mouse can be read directly.".to_string(),
+            _ => reason.explain(),
+        };
         format!(
-            "No mouse can be read directly, so {FRAMEWORK_EXPLAINED}. A mouse plugged in later is picked up automatically."
+            "{reason} For now {FRAMEWORK_EXPLAINED}. A mouse plugged in later is picked up automatically."
         )
     } else if bridge.pointer_mismatch() {
         format!(
@@ -1095,6 +1335,43 @@ fn input_source_status(bridge: Option<&InputBridge>) -> InputSourceStatus {
         warning: None,
         permission_hint: hint,
     }
+}
+
+/// Why no mouse is measured and what to do, in a line for the test pages:
+/// [`input_source_status`] on the Dashboard has the details. None while one
+/// is measured.
+fn why_no_raw_input(bridge: Result<&InputBridge, NoRawInput>) -> Option<&'static str> {
+    const DENIED: &str =
+        "The mouse cannot be read: permission denied. The Dashboard says how to allow it.";
+    let reason = match bridge {
+        Err(reason) => Some(reason),
+        Ok(bridge) if bridge.is_delivering() => return None,
+        Ok(bridge) if bridge.choice() == DeviceChoice::Pointer => {
+            return Some("Pointer input is chosen on the Dashboard. To test a mouse, set Measure there to Auto.");
+        }
+        Ok(bridge) => bridge.without_mouse(),
+    };
+    Some(match (reason, bridge) {
+        (Some(NoRawInput::Denied(_)), _) => DENIED,
+        (Some(NoRawInput::NoMouse), _) => {
+            "No mouse is connected, or it is switched off, asleep or out of battery."
+        }
+        (Some(NoRawInput::NoInputDevices), _) => {
+            "Programs cannot read any input device here. The Dashboard says why."
+        }
+        (Some(NoRawInput::RegistrationFailed), _) => {
+            "Windows did not give this program raw mouse input. The Dashboard says what to do."
+        }
+        (Some(NoRawInput::Unsupported), _) => {
+            "Mouse TRAP cannot read a mouse directly on this system."
+        }
+        // The pointer moves, but no mouse that can be read does
+        (None, Ok(bridge)) if bridge.pointer_mismatch() && bridge.unreadable_mice() > 0 => DENIED,
+        (None, Ok(bridge)) if bridge.pointer_mismatch() => {
+            "What moves the pointer (touchpad, tablet, remote session) cannot be read directly. Use a mouse to test it."
+        }
+        (None, _) => "Move or click the mouse you want to test.",
+    })
 }
 
 /// Warning shown while the pointer moves but the measured device does not.
@@ -1155,7 +1432,15 @@ impl eframe::App for MouseTestKitApp {
         // Poll raw input events from the background thread (once per frame).
         // Use a local variable so the borrow checker doesn't conflict with &mut self in the closure.
         let pointer_moved = ctx.input(|i| i.pointer.delta() != egui::Vec2::ZERO);
+        let dpi_before = self.dpi_panel.dpi_setting();
         let frame_events = self.poll_input(pointer_moved);
+        if self.dpi_panel.dpi_setting() != dpi_before {
+            // Another mouse is measured: a DPI still in its field was typed
+            // for the last one, and would be taken for this one as soon as
+            // the field loses the keyboard
+            ctx.memory_mut(|memory| memory.stop_text_input());
+            forget_typed_text(ctx);
+        }
         let reports_lost = self
             .input_bridge
             .as_ref()
@@ -1170,6 +1455,8 @@ impl eframe::App for MouseTestKitApp {
             .input_bridge
             .as_ref()
             .is_some_and(InputBridge::is_delivering);
+        let why_no_raw_input =
+            why_no_raw_input(self.input_bridge.as_ref().ok_or(self.no_raw_input));
         let mismatch_warning = self
             .input_bridge
             .as_ref()
@@ -1197,11 +1484,11 @@ impl eframe::App for MouseTestKitApp {
         self.render_sidebar(ui);
 
         let raw_events = &frame_events;
-        // Lift-off checks measure in mm with the DPI from the DPI Accuracy
-        // page. That page starts at 800, so 800 counts as not set and the
-        // checks say they assumed it.
-        let lift_dpi = Some(f64::from(self.dpi_panel.get_target_dpi()))
-            .filter(|&d| d != mouse_testkit::analysis::liftoff::DEFAULT_DPI);
+        // Checks that measure in mm use the DPI the user gave on any of
+        // their pages, kept by the DPI Accuracy page. Until the user has
+        // given one they assume 800 and say so.
+        let dpi = self.dpi_panel.dpi_setting();
+        self.jitter_panel.set_dpi(dpi);
 
         // Render main content with styled central panel
         egui::CentralPanel::default()
@@ -1233,16 +1520,47 @@ impl eframe::App for MouseTestKitApp {
                     );
                     ui.add_space(8.0);
                 }
+                if self.active_test != ActiveTest::Dashboard {
+                    ui.label(
+                        egui::RichText::new(self.mouse_line(self.active_test))
+                            .weak()
+                            .size(11.0),
+                    );
+                    // A scope counts as one widget with and without the
+                    // text. A text on its own would, when it comes or goes,
+                    // renumber the fields below and take the keyboard from
+                    // the one being typed in.
+                    let notices = why_no_raw_input.map(str::to_owned);
+                    ui.scope(|ui| {
+                        for text in notices.into_iter().chain(self.dpi_notice()) {
+                            ui.label(
+                                egui::RichText::new(text)
+                                    .size(11.0)
+                                    .color(egui::Color32::YELLOW),
+                            );
+                        }
+                    });
+                    ui.add_space(4.0);
+                }
                 egui::ScrollArea::vertical().show(ui, |ui| match self.active_test {
                     ActiveTest::Dashboard => self.render_dashboard(ui),
                     ActiveTest::AutoTest => {
-                        self.auto_test_panel.set_dpi(lift_dpi);
-                        self.auto_test_panel.ui(ui, ctx, has_bridge)
+                        self.auto_test_panel.set_dpi(dpi);
+                        self.auto_test_panel.set_device(self.measured_mouse().info);
+                        self.auto_test_panel.ui(ui, ctx, has_bridge);
+                        self.dpi_panel.set_dpi_setting(self.auto_test_panel.dpi());
                     }
                     ActiveTest::PollingRate => {
                         self.polling_panel.ui(ui, ctx, raw_events, has_bridge)
                     }
-                    ActiveTest::Stutter => self.stutter_panel.ui(ui, ctx, raw_events, has_bridge),
+                    ActiveTest::Stutter => {
+                        // Results of another mouse keep being judged by
+                        // that mouse's DPI
+                        if self.results_are_of_measured_mouse(ActiveTest::Stutter) {
+                            self.stutter_panel.set_dpi(dpi.known());
+                        }
+                        self.stutter_panel.ui(ui, ctx, raw_events, has_bridge)
+                    }
                     ActiveTest::ClickResponse => self
                         .click_panel
                         .ui_response(ui, ctx, raw_events, has_bridge),
@@ -1250,8 +1568,10 @@ impl eframe::App for MouseTestKitApp {
                         self.click_panel.ui_sticky(ui, ctx, raw_events, has_bridge)
                     }
                     ActiveTest::LiftOff => {
-                        self.click_panel.set_liftoff_dpi(lift_dpi);
-                        self.click_panel.ui_liftoff(ui, ctx, raw_events, has_bridge)
+                        self.click_panel.set_liftoff_dpi(dpi);
+                        self.click_panel.ui_liftoff(ui, ctx, raw_events, has_bridge);
+                        self.dpi_panel
+                            .set_dpi_setting(self.click_panel.liftoff_dpi_setting());
                     }
                     ActiveTest::ScrollWheel => {
                         self.scroll_panel.ui(ui, ctx, raw_events, has_bridge)
@@ -1266,9 +1586,15 @@ impl eframe::App for MouseTestKitApp {
                     ActiveTest::DoubleClick => {
                         self.double_click_panel.ui(ui, ctx, raw_events, has_bridge)
                     }
-                    ActiveTest::Jitter => self.jitter_panel.ui(ui, has_bridge),
+                    ActiveTest::Jitter => {
+                        self.jitter_panel.ui(ui, has_bridge);
+                        self.dpi_panel.set_dpi_setting(self.jitter_panel.dpi());
+                    }
                 });
             });
+
+        self.note_runs();
+        self.note_dpi();
 
         // About window
         if self.show_about {
@@ -1294,7 +1620,8 @@ impl eframe::App for MouseTestKitApp {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::input_bridge::{BridgeMessage, InputDevice, RawButton, RawInputEvent, RawInputKind};
+    use crate::input_bridge::{BridgeMessage, RawButton, RawInputKind};
+    use mouse_testkit::device::Connection;
 
     fn device(id: u64, name: &str, location: &str) -> BridgeMessage {
         unit_device(id, name, location, &format!("{name} | {location}"))
@@ -1303,7 +1630,7 @@ mod tests {
     fn unit_device(id: u64, name: &str, location: &str, unit: &str) -> BridgeMessage {
         BridgeMessage::Added(InputDevice {
             id,
-            name: name.to_string(),
+            info: DeviceInfo::from_evdev(name, Connection::Unknown, 0, 0),
             location: location.to_string(),
             unit: unit.to_string(),
         })
@@ -1345,7 +1672,7 @@ mod tests {
             .unwrap();
         sender.send(device(2, "Gaming Mouse", "event2")).unwrap();
         bridge.poll();
-        let status = input_source_status(Some(&bridge));
+        let status = input_source_status(Ok(&bridge));
         assert!(!status.raw);
         assert_eq!(status.headline, FRAMEWORK_HEADLINE);
         assert!(status.detail.contains("Move or click"), "{}", status.detail);
@@ -1353,7 +1680,7 @@ mod tests {
         // The user clicks with the external mouse
         sender.send(press(2)).unwrap();
         assert_eq!(bridge.poll().len(), 1);
-        let status = input_source_status(Some(&bridge));
+        let status = input_source_status(Ok(&bridge));
         assert!(status.raw);
         assert!(status.detail.contains("Gaming Mouse (event2)"));
         assert!(status.warning.is_none());
@@ -1364,7 +1691,7 @@ mod tests {
         // Pointer input chosen in the picker
         let bridge = app.input_bridge.as_mut().unwrap();
         bridge.set_choice(DeviceChoice::Pointer);
-        let status = input_source_status(Some(bridge));
+        let status = input_source_status(Ok(bridge));
         assert!(!status.raw);
         assert!(status.detail.starts_with("Pointer input selected"));
         render_dashboard(&mut app);
@@ -1376,11 +1703,11 @@ mod tests {
         sender.send(device(5, "USB Mouse", "event5")).unwrap();
         sender.send(press(5)).unwrap();
         bridge.poll();
-        assert!(input_source_status(Some(&bridge)).raw);
+        assert!(input_source_status(Ok(&bridge)).raw);
 
         sender.send(BridgeMessage::Removed(5)).unwrap();
         bridge.poll();
-        let status = input_source_status(Some(&bridge));
+        let status = input_source_status(Ok(&bridge));
         assert!(!status.raw);
         assert!(
             status.detail.contains("plugged in later"),
@@ -1399,13 +1726,13 @@ mod tests {
             .unwrap();
         sender.send(BridgeMessage::Unreadable(1)).unwrap();
         bridge.poll();
-        let status = input_source_status(Some(&bridge));
+        let status = input_source_status(Ok(&bridge));
         let hint = status.permission_hint.expect("hint shown");
         assert!(hint.contains("usermod -aG input"), "{}", hint);
         // Still shown once that device is being measured
         sender.send(press(1)).unwrap();
         bridge.poll();
-        assert!(input_source_status(Some(&bridge)).permission_hint.is_some());
+        assert!(input_source_status(Ok(&bridge)).permission_hint.is_some());
         let mut app = MouseTestKitApp::with_parts(Config::default(), Some(bridge));
         render_dashboard(&mut app);
 
@@ -1414,7 +1741,7 @@ mod tests {
         sender.send(device(2, "USB Mouse", "event5")).unwrap();
         sender.send(BridgeMessage::Unreadable(0)).unwrap();
         bridge.poll();
-        assert!(input_source_status(Some(&bridge)).permission_hint.is_none());
+        assert!(input_source_status(Ok(&bridge)).permission_hint.is_none());
     }
 
     #[test]
@@ -1486,7 +1813,7 @@ mod tests {
         sender.send(press(1)).unwrap();
         let mut app = MouseTestKitApp::with_parts(Config::default(), Some(bridge));
         app.poll_input(false);
-        assert_eq!(app.measured, Some(1));
+        assert_eq!(app.measured.as_ref().map(|d| d.id), Some(1));
         app.polling_panel.start_for_test();
         app.stutter_panel.start_for_test();
         app.double_click_panel.start_for_test();
@@ -1533,7 +1860,7 @@ mod tests {
         sender.send(BridgeMessage::Removed(1)).unwrap();
         sender.send(press(2)).unwrap();
         app.poll_input(false);
-        assert_eq!(app.measured, Some(2));
+        assert_eq!(app.measured.as_ref().map(|d| d.id), Some(2));
         assert!(!app.polling_panel.is_running());
         assert!(!app.stutter_panel.is_running());
     }
@@ -1560,7 +1887,7 @@ mod tests {
         sender.send(BridgeMessage::Removed(1)).unwrap();
         sender.send(press(2)).unwrap();
         app.poll_input(false);
-        assert_eq!(app.measured, Some(2));
+        assert_eq!(app.measured.as_ref().map(|d| d.id), Some(2));
         assert!(!app.auto_test_panel.on_run_mouse_for_test());
         // Unit A back: pinned on the Dashboard, as the Auto choice keeps B
         sender
@@ -1572,7 +1899,7 @@ mod tests {
             .unwrap()
             .set_choice(DeviceChoice::Device(3));
         app.poll_input(false);
-        assert_eq!(app.measured, Some(3));
+        assert_eq!(app.measured.as_ref().map(|d| d.id), Some(3));
         assert!(app.auto_test_panel.on_run_mouse_for_test());
     }
 
@@ -1610,6 +1937,453 @@ mod tests {
     }
 
     #[test]
+    fn a_confirmed_800_dpi_is_known_and_saved() {
+        // 800 is also the value the program starts with, so on its own it
+        // says nothing about the mouse
+        let app = MouseTestKitApp::with_parts(Config::default(), None);
+        assert_eq!(app.dpi_panel.dpi_setting().known(), None);
+        let config = Config {
+            dpi_confirmed: true,
+            ..Config::default()
+        };
+        let mut app = MouseTestKitApp::with_parts(config, None);
+        let dpi = app.dpi_panel.dpi_setting();
+        assert_eq!(dpi.known(), Some(800.0));
+        assert!(!app.dpi_panel.settings_changed());
+        // Every page hands the setting back as it took it
+        app.jitter_panel.set_dpi(dpi);
+        app.auto_test_panel.set_dpi(dpi);
+        app.click_panel.set_liftoff_dpi(dpi);
+        assert_eq!(app.jitter_panel.dpi(), dpi);
+        assert_eq!(app.auto_test_panel.dpi(), dpi);
+        assert_eq!(app.click_panel.liftoff_dpi_setting(), dpi);
+        app.update_config();
+        assert!(app.config.dpi_confirmed);
+    }
+
+    /// The whole window, drawn without a display.
+    struct Window {
+        ctx: egui::Context,
+        app: MouseTestKitApp,
+        sender: std::sync::mpsc::SyncSender<BridgeMessage>,
+        /// The texts of the last frame and where they were
+        texts: Vec<(String, egui::Pos2)>,
+    }
+
+    impl Window {
+        fn new(config: Config) -> Self {
+            let (bridge, sender) = InputBridge::for_test();
+            Self {
+                ctx: egui::Context::default(),
+                app: MouseTestKitApp::with_parts(config, Some(bridge)),
+                sender,
+                texts: Vec::new(),
+            }
+        }
+
+        /// Plug in two mice (1 and 2) with a serial number each.
+        fn with_two_mice(config: Config) -> Self {
+            let window = Self::new(config);
+            window.send(unit_device(1, "Office Mouse", "event3", "secret-serial-1"));
+            window.send(unit_device(2, "Gaming Mouse", "event4", "secret-serial-2"));
+            window
+        }
+
+        /// Close the program and start it again with the settings it saved.
+        fn restarted(mut self) -> Self {
+            self.app.update_config();
+            let saved = serde_json::to_string(&self.app.config).unwrap();
+            assert!(!saved.contains("secret-serial"), "{saved}");
+            Self::with_two_mice(Config::parse(&saved).unwrap())
+        }
+
+        fn send(&self, message: BridgeMessage) {
+            self.sender.send(message).unwrap();
+        }
+
+        /// One frame of `page`: the text shown.
+        fn frame(&mut self, page: ActiveTest, events: Vec<egui::Event>) -> String {
+            fn collect(shape: &egui::Shape, out: &mut Vec<(String, egui::Pos2)>) {
+                match shape {
+                    egui::Shape::Text(t) => {
+                        let middle = t.visual_bounding_rect().center();
+                        out.push((t.galley.text().to_string(), middle));
+                    }
+                    egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| collect(s, out)),
+                    _ => {}
+                }
+            }
+            self.app.active_test = page;
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1280.0, 4000.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            let app = &mut self.app;
+            let output = self.ctx.run_ui(input, |ui| {
+                eframe::App::ui(app, ui, &mut eframe::Frame::_new_kittest());
+            });
+            self.texts.clear();
+            for clipped in &output.shapes {
+                collect(&clipped.shape, &mut self.texts);
+            }
+            let texts: Vec<&str> = self.texts.iter().map(|(text, _)| text.as_str()).collect();
+            texts.join("\n")
+        }
+
+        /// Click on the widget that shows exactly `text`.
+        fn click_on(&mut self, page: ActiveTest, text: &str) {
+            let found = self.texts.iter().find(|(shown, _)| shown == text);
+            let pos = found
+                .unwrap_or_else(|| panic!("no {text:?} in {:?}", self.texts))
+                .1;
+            self.frame(page, vec![egui::Event::PointerMoved(pos)]);
+            for pressed in [true, false] {
+                let click = egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                };
+                self.frame(page, vec![click]);
+            }
+        }
+
+        fn press_key(&mut self, page: ActiveTest, key: egui::Key) {
+            let press = egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            };
+            self.frame(page, vec![press]);
+            self.frame(page, Vec::new());
+        }
+
+        /// Type into the field that has the keyboard, one key at a time.
+        fn type_text(&mut self, page: ActiveTest, text: &str) {
+            for c in text.chars() {
+                self.frame(page, vec![egui::Event::Text(c.to_string())]);
+                self.frame(page, Vec::new());
+            }
+        }
+
+        /// Click with mouse `id`, which makes it the one measured, and look
+        /// at `page`.
+        fn use_mouse(&mut self, id: u64, page: ActiveTest) -> String {
+            self.send(press(id));
+            self.frame(page, Vec::new());
+            assert_eq!(self.app.measured.as_ref().map(|d| d.id), Some(id));
+            self.frame(page, Vec::new())
+        }
+
+        /// Give a DPI as on any page that asks for it.
+        fn give_dpi(&mut self, value: u32) {
+            self.app.dpi_panel.set_dpi_setting(DpiSetting::given(value));
+            self.frame(ActiveTest::Dashboard, Vec::new());
+        }
+
+        fn known_dpi(&self) -> Option<f64> {
+            self.app.dpi_panel.dpi_setting().known()
+        }
+    }
+
+    const PUT_BACK: &str = "3200 DPI was given for another mouse";
+
+    #[test]
+    fn the_dpi_of_one_mouse_is_not_used_for_another() {
+        use ActiveTest::{AutoTest, Dpi, Jitter, LiftOff, PollingRate};
+        let mut w = Window::with_two_mice(Config::default());
+        w.use_mouse(1, Dpi);
+        w.give_dpi(3200);
+        assert!(w
+            .use_mouse(1, LiftOff)
+            .contains("Distances in mm use this value"));
+        // The other mouse has none, and the pages that ask for it say so
+        for page in [AutoTest, LiftOff, Jitter, Dpi] {
+            let shown = w.use_mouse(2, page);
+            assert_eq!(w.known_dpi(), None);
+            assert!(shown.contains(PUT_BACK), "{shown}");
+        }
+        assert!(!w.use_mouse(2, PollingRate).contains(PUT_BACK));
+        // The first one is recognised, also when plugged in again
+        w.use_mouse(1, LiftOff);
+        assert_eq!(w.known_dpi(), Some(3200.0));
+        w.send(BridgeMessage::Removed(1));
+        w.frame(LiftOff, Vec::new());
+        w.send(unit_device(3, "Office Mouse", "event9", "secret-serial-1"));
+        assert!(!w.use_mouse(3, LiftOff).contains(PUT_BACK));
+        assert_eq!(w.known_dpi(), Some(3200.0));
+        // Each keeps its own, over a restart too
+        w.use_mouse(2, Dpi);
+        w.give_dpi(800);
+        let mut w = w.restarted();
+        w.use_mouse(2, Dpi);
+        assert_eq!(w.known_dpi(), Some(800.0));
+        w.use_mouse(1, Dpi);
+        assert_eq!(w.known_dpi(), Some(3200.0));
+        let mut w = w.restarted();
+        w.send(unit_device(4, "Office Mouse", "event5", "secret-serial-4"));
+        assert!(w.use_mouse(4, Dpi).contains(PUT_BACK));
+        assert_eq!(w.known_dpi(), None);
+        // "Not sure" forgets it
+        w.use_mouse(2, Dpi);
+        w.app.dpi_panel.set_dpi_setting(DpiSetting::default());
+        w.use_mouse(1, Dpi);
+        w.use_mouse(2, Dpi);
+        assert_eq!(w.known_dpi(), None);
+    }
+
+    #[test]
+    fn a_dpi_given_before_the_mouse_was_seen_is_that_mouses() {
+        // Saved by an earlier version, which did not note whose it was
+        let old = r#"{"version": 2, "stutter_threshold_multiplier": 2.5, "dpi_target": 1600,
+            "dpi_confirmed": true, "dpi_distance_inches": 4.0, "double_click_threshold_ms": 50.0}"#;
+        let mut w = Window::with_two_mice(Config::parse(old).unwrap());
+        w.use_mouse(1, ActiveTest::Dpi);
+        assert_eq!(w.known_dpi(), Some(1600.0));
+        assert!(w.app.config_dirty_since.is_some(), "whose it is, is saved");
+        w.use_mouse(2, ActiveTest::Dpi);
+        assert_eq!(w.known_dpi(), None);
+
+        // Given (with a touchpad) after the last mouse was unplugged: for
+        // the next one, not for the last
+        w.use_mouse(1, ActiveTest::Dpi);
+        w.send(BridgeMessage::Removed(1));
+        w.frame(ActiveTest::Dpi, Vec::new());
+        assert_eq!(w.known_dpi(), Some(1600.0));
+        w.give_dpi(400);
+        w.use_mouse(2, ActiveTest::Dpi);
+        assert_eq!(w.known_dpi(), Some(400.0));
+        w.send(unit_device(1, "Office Mouse", "event3", "secret-serial-1"));
+        w.use_mouse(1, ActiveTest::Dpi);
+        assert_eq!(w.known_dpi(), Some(1600.0));
+
+        // Cancelled, or refused after "160" was a DPI for a moment: nothing
+        // was given, and it is still the last mouse's
+        for page in [ActiveTest::LiftOff, ActiveTest::Dpi] {
+            for (text, end) in [("1600", egui::Key::Escape), ("160x", egui::Key::Tab)] {
+                let mut w = Window::with_two_mice(Config::default());
+                w.use_mouse(1, page);
+                w.give_dpi(3200);
+                w.send(BridgeMessage::Removed(1));
+                w.frame(page, Vec::new());
+                w.frame(page, Vec::new());
+                w.click_on(page, "3200");
+                w.type_text(page, text);
+                w.press_key(page, end);
+                assert_eq!(w.known_dpi(), Some(3200.0));
+                assert!(w.use_mouse(2, page).contains(PUT_BACK), "{text}");
+                assert_eq!(w.known_dpi(), None);
+                w.send(unit_device(1, "Office Mouse", "event3", "secret-serial-1"));
+                w.use_mouse(1, page);
+                assert_eq!(w.known_dpi(), Some(3200.0));
+            }
+        }
+    }
+
+    #[test]
+    fn a_measured_dpi_can_be_accepted_while_no_mouse_is_measured() {
+        // The touchpad that goes for the button is not measured. A DPI given
+        // meanwhile for the next mouse makes way.
+        for meanwhile in [None, Some(400)] {
+            let page = ActiveTest::Dpi;
+            let mut w = Window::with_two_mice(Config::default());
+            w.use_mouse(1, page);
+            w.press_key(page, egui::Key::Space);
+            w.send(BridgeMessage::Event(
+                1,
+                RawInputEvent {
+                    kind: RawInputKind::Move { dx: 4760, dy: 0 },
+                    timestamp: Instant::now(),
+                    lost_before: false,
+                },
+            ));
+            w.frame(page, Vec::new());
+            w.press_key(page, egui::Key::Space);
+            w.send(BridgeMessage::Removed(1));
+            w.frame(page, Vec::new());
+            if let Some(dpi) = meanwhile {
+                w.give_dpi(dpi);
+            }
+            w.frame(page, Vec::new());
+            w.click_on(page, "Use 1200 as my mouse's DPI");
+            assert_eq!(w.known_dpi(), Some(1200.0));
+            // It is the DPI of the mouse it was measured with
+            w.use_mouse(2, page);
+            assert_eq!(w.known_dpi(), None);
+            w.send(unit_device(1, "Office Mouse", "event3", "secret-serial-1"));
+            // ... and only measured, also after a restart
+            for last_used in [1, 2] {
+                w.use_mouse(last_used, page);
+                w = w.restarted();
+                w.use_mouse(1, page);
+                let dpi = w.app.dpi_panel.dpi_setting();
+                assert_eq!((dpi.known(), dpi.is_given()), (Some(1200.0), false));
+            }
+        }
+    }
+
+    #[test]
+    fn the_notice_is_true_beside_results_that_use_that_dpi() {
+        let page = ActiveTest::LiftOff;
+        let mut w = Window::with_two_mice(Config::default());
+        w.use_mouse(1, page);
+        w.give_dpi(3200);
+        w.frame(page, Vec::new());
+        w.app.click_panel.start_liftoff_for_test();
+        // (SPACE counts a lift: a result to show)
+        w.press_key(page, egui::Key::Space);
+        w.app
+            .input_bridge
+            .as_mut()
+            .unwrap()
+            .set_choice(DeviceChoice::Device(2));
+        let shown = w.use_mouse(2, page);
+        assert!(shown.contains("Last run: Office Mouse. Next run: Gaming Mouse"));
+        assert!(
+            shown.contains("The distances below use 3200 DPI"),
+            "{shown}"
+        );
+        assert!(shown.contains(PUT_BACK), "{shown}");
+        assert!(shown.contains("The next run does not use it"), "{shown}");
+    }
+
+    #[test]
+    fn typing_the_dpi_is_not_cut_short_by_the_notice_that_asks_for_it() {
+        // The notice goes away once a DPI is known, which "160" already is
+        let mut w = Window::with_two_mice(Config::default());
+        w.use_mouse(1, ActiveTest::Dpi);
+        w.give_dpi(3200);
+        for page in [ActiveTest::LiftOff, ActiveTest::Dpi] {
+            assert!(w.use_mouse(2, page).contains(PUT_BACK));
+            // Click into the field, which shows 800
+            w.click_on(page, "800");
+            w.type_text(page, "1600");
+            assert_eq!(w.known_dpi(), Some(1600.0));
+            w.app.dpi_panel.set_dpi_setting(DpiSetting::default());
+            w.use_mouse(1, page);
+        }
+    }
+
+    #[test]
+    fn a_dpi_being_typed_does_not_move_on_to_the_next_mouse() {
+        for page in [ActiveTest::LiftOff, ActiveTest::Dpi] {
+            let mut w = Window::with_two_mice(Config::default());
+            w.use_mouse(1, page);
+            w.click_on(page, "800");
+            w.frame(page, vec![egui::Event::Text("1600".to_string())]);
+            assert_eq!(w.known_dpi(), Some(1600.0));
+            // No Enter: the field still has the keyboard
+            w.use_mouse(2, page);
+            assert_eq!(w.known_dpi(), None);
+            w.click_on(page, "800");
+            w.click_on(page, "Mouse: Gaming Mouse");
+            assert_eq!(w.known_dpi(), None);
+            w.use_mouse(1, page);
+            assert_eq!(w.known_dpi(), Some(1600.0));
+        }
+    }
+
+    #[test]
+    fn a_button_is_not_undone_by_the_text_typed_before_it() {
+        for page in [ActiveTest::LiftOff, ActiveTest::Dpi] {
+            for text in ["1600", "160x"] {
+                let mut w = Window::with_two_mice(Config::default());
+                w.use_mouse(1, page);
+                w.give_dpi(3200);
+                w.frame(page, Vec::new());
+                w.click_on(page, "3200");
+                // No Enter: the click ends the edit
+                w.type_text(page, text);
+                w.click_on(page, "Not sure");
+                w.frame(page, Vec::new());
+                w.frame(page, Vec::new());
+                assert_eq!(w.known_dpi(), None, "{text}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_stutter_result_is_not_judged_by_the_next_mouses_dpi() {
+        // An 8-bit mouse at 3200 DPI: 127 counts at 125 Hz are 13 cm/s
+        let mut w = Window::with_two_mice(Config::default());
+        w.use_mouse(1, ActiveTest::Stutter);
+        w.give_dpi(3200);
+        w.app.stutter_panel.start_for_test();
+        w.frame(ActiveTest::Stutter, Vec::new());
+        let start = Instant::now();
+        for i in 0..600 {
+            w.send(BridgeMessage::Event(
+                1,
+                RawInputEvent {
+                    kind: RawInputKind::Move { dx: 127, dy: 9 },
+                    timestamp: start + Duration::from_millis(8 * i),
+                    lost_before: false,
+                },
+            ));
+        }
+        w.frame(ActiveTest::Stutter, Vec::new());
+        let judged = "At 3200 DPI and 125 reports a second";
+        let shown = w.frame(ActiveTest::Stutter, Vec::new());
+        assert!(shown.contains(judged), "{shown}");
+        // Another mouse, with no DPI and then with one
+        w.app
+            .input_bridge
+            .as_mut()
+            .unwrap()
+            .set_choice(DeviceChoice::Device(2));
+        let shown = w.use_mouse(2, ActiveTest::Stutter);
+        assert!(shown.contains("Last run: Office Mouse"), "{shown}");
+        assert!(shown.contains(judged), "{shown}");
+        w.give_dpi(400);
+        assert!(w.use_mouse(2, ActiveTest::Stutter).contains(judged));
+    }
+
+    #[test]
+    fn every_test_page_says_why_no_mouse_is_measured() {
+        let mut w = Window::with_two_mice(Config::default());
+        for (page, _) in TEST_PAGES {
+            let shown = w.frame(page, Vec::new());
+            assert!(shown.contains("Move or click the mouse you want to test."));
+            for wrong in ["usermod", "macOS yet"] {
+                assert!(!shown.contains(wrong), "{shown}");
+            }
+        }
+        let why = |bridge: &InputBridge| why_no_raw_input(Ok(bridge));
+        w.use_mouse(1, ActiveTest::Stutter);
+        let bridge = w.app.input_bridge.as_mut().unwrap();
+        assert_eq!(why(bridge), None);
+        bridge.set_choice(DeviceChoice::Pointer);
+        assert!(why(bridge).unwrap().contains("set Measure there to Auto"));
+        bridge.set_choice(DeviceChoice::Auto);
+
+        // Nothing plugged in, then a mouse the user may not open
+        let mut w = Window::new(Config::default());
+        assert!(w
+            .frame(ActiveTest::PollingRate, Vec::new())
+            .contains("No mouse is connected"));
+        w.send(BridgeMessage::Unreadable(1));
+        assert!(w
+            .frame(ActiveTest::PollingRate, Vec::new())
+            .contains("permission denied"));
+        for reason in [
+            NoRawInput::Denied(2),
+            NoRawInput::NoInputDevices,
+            NoRawInput::NoMouse,
+            NoRawInput::RegistrationFailed,
+            NoRawInput::Unsupported,
+        ] {
+            let text = why_no_raw_input(Err(reason)).unwrap();
+            assert!(!text.contains("Move or click"), "{reason:?}: {text}");
+        }
+    }
+
+    #[test]
     fn exports_say_which_results_lost_reports() {
         use ActiveTest::{AutoTest, Stutter};
         let mut app = MouseTestKitApp::with_parts(Config::default(), None);
@@ -1624,9 +2398,98 @@ mod tests {
     }
 
     #[test]
+    fn results_name_the_mouse_they_were_measured_on() {
+        use ActiveTest::{AutoTest, Dpi, Stutter};
+        let (bridge, sender) = InputBridge::for_test();
+        sender
+            .send(unit_device(1, "Office Mouse", "event3", "secret-serial-1"))
+            .unwrap();
+        sender
+            .send(unit_device(2, "Gaming Mouse", "event4", "secret-serial-2"))
+            .unwrap();
+        let mut app = MouseTestKitApp::with_parts(Config::default(), Some(bridge));
+        app.poll_input(false);
+        // Nothing moved yet: the pointer is what would be measured
+        assert!(app.mouse_line(Stutter).starts_with("Mouse: System pointer"));
+        sender.send(press(1)).unwrap();
+        app.poll_input(false);
+        assert_eq!(app.mouse_line(Stutter), "Mouse: Office Mouse");
+
+        // Auto Diagnostics on mouse 1, then mouse 2 is chosen
+        app.auto_test_panel
+            .set_device(app.measured_mouse().info.clone());
+        app.auto_test_panel.start_for_test(true);
+        app.note_runs();
+        assert_eq!(app.mouse_line(AutoTest), "Mouse: Office Mouse");
+        for secs in 0..300 {
+            app.auto_test_panel.tick_for_test(f64::from(secs));
+        }
+        assert!(!app.auto_test_panel.is_running());
+        app.note_runs();
+        sender.send(press(2)).unwrap();
+        app.poll_input(false);
+        assert_eq!(
+            app.mouse_line(AutoTest),
+            "Last run: Office Mouse. Next run: Gaming Mouse (event4)"
+        );
+        assert_eq!(app.mouse_line(Dpi), "Mouse: Gaming Mouse");
+
+        let results = app.collect_results();
+        let info = &results.export_info;
+        assert_eq!(info.devices.len(), 1);
+        assert_eq!(info.devices[0].name, "Office Mouse");
+        assert_eq!(info.note, None);
+        assert_eq!(info.tests_not_run.len(), 11);
+        assert_eq!(results.test_runs.len(), 1);
+        assert_eq!(results.test_runs[0].test, "Auto Diagnostics");
+        let report = &results.auto_diagnostics.as_ref().unwrap().report;
+        assert_eq!(report.device, Some(info.devices[0].clone()));
+        // What identifies the user's own device stays out of the files
+        for text in [results.to_json().unwrap(), results.to_csv()] {
+            assert!(text.contains("Office Mouse"));
+            assert!(!text.contains("secret-serial"), "{text}");
+        }
+    }
+
+    #[test]
+    fn pages_that_keep_samples_name_every_mouse_they_came_from() {
+        use ActiveTest::{Jitter, Stutter};
+        let mouse = |name: &str, unit: &str| MeasuredMouse {
+            info: DeviceInfo::from_evdev(name, Connection::Usb, 0x046d, 0xc077),
+            unit: Some(unit.to_string()),
+        };
+        let (a, b) = (mouse("Mouse", "port 1"), mouse("Mouse", "port 2"));
+        let mut log = RunLog::default();
+        let keeps = |page| page == Jitter;
+        for m in [&a, &b, &b] {
+            log.update(&[Jitter, Stutter], m, keeps);
+            // Still running: another mouse is not measured by this run
+            log.update(&[Jitter, Stutter], &a, keeps);
+            log.update(&[], m, keeps);
+        }
+        assert_eq!(log.run(Jitter).unwrap().mice, [a.clone(), b.clone()]);
+        assert_eq!(log.run(Stutter).unwrap().mice, [b]);
+        // The samples were cleared before the next run
+        log.update(&[Jitter], &a, |_| false);
+        assert_eq!(log.run(Jitter).unwrap().mice, [a]);
+    }
+
+    #[test]
+    fn every_test_page_has_its_export_name() {
+        let app = MouseTestKitApp::with_parts(Config::default(), None);
+        let names: Vec<&str> = app.collect_results().tests().map(|(name, _)| name).to_vec();
+        assert_eq!(names, TEST_PAGES.map(|(_, name)| name));
+    }
+
+    #[test]
     fn dashboard_renders_without_raw_input() {
         let mut app = MouseTestKitApp::with_parts(Config::default(), None);
         render_dashboard(&mut app);
-        assert!(!input_source_status(None).raw);
+        assert!(!input_source_status(Err(NoRawInput::Unsupported)).raw);
+        // The reason decides the help: the group does not help a container
+        let detail = |reason| input_source_status(Err(reason)).detail;
+        assert!(detail(NoRawInput::Denied(3)).contains("usermod"));
+        assert!(!detail(NoRawInput::NoInputDevices).contains("usermod"));
+        assert!(detail(NoRawInput::NoInputDevices).contains("container"));
     }
 }

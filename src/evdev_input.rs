@@ -21,6 +21,7 @@
 //!   outpaces) and [`EvdevMouse::wait`] sleeps until the device has data,
 //!   so a reader wakes when reports arrive instead of on a fixed timer.
 
+use crate::device::{Connection, DeviceInfo};
 use crate::types::{DeviceLost, InputBatch, MouseButton, MouseEvent, TimedEvent};
 use evdev::raw_stream::RawDevice;
 use evdev::{EventSummary, InputEvent, RelativeAxisCode, SynchronizationCode};
@@ -369,6 +370,32 @@ impl EvdevMouse {
     }
 }
 
+/// What to call the mouse at `node` (e.g. `event5`).
+pub fn describe(device: &RawDevice, node: &str) -> DeviceInfo {
+    let id = device.input_id();
+    // Remapping tools copy the real mouse's bus and IDs onto the device they
+    // make; only its place in sysfs shows it is not the mouse itself.
+    let made_by_program = std::fs::canonicalize(format!("/sys/class/input/{node}"))
+        .is_ok_and(|path| is_program_made(&path.to_string_lossy()));
+    let connection = if made_by_program {
+        Connection::Software
+    } else {
+        Connection::from_evdev_bus(id.bus_type().0)
+    };
+    DeviceInfo::from_evdev(
+        device.name().unwrap_or(""),
+        connection,
+        id.vendor(),
+        id.product(),
+    )
+}
+
+/// Whether a device's sysfs path is one a program created through uinput.
+/// Bluetooth Low Energy mice are virtual too, but sit under `misc/uhid`.
+fn is_program_made(sysfs_path: &str) -> bool {
+    sysfs_path.contains("/devices/virtual/input/")
+}
+
 /// Whether the evdev node `node` (e.g. `event5`) reports relative X motion:
 /// a mouse, trackball or pointing stick. Read from sysfs, which anyone may
 /// read, so it also works for a node the user is not allowed to open.
@@ -660,6 +687,44 @@ mod tests {
     }
 
     #[test]
+    fn buttons_past_the_fifth_keep_their_own_state() {
+        // The two thumb buttons of some mice come as "forward" and "back";
+        // keyboard keys of a macro button are no mouse buttons
+        let mut reader = ReportReader::new();
+        let mut batches = translate(
+            &mut reader,
+            &[
+                key(KeyCode::BTN_FORWARD, 1),
+                key(KeyCode::BTN_BACK, 1),
+                key(KeyCode::KEY_1, 1),
+                syn(),
+                key(KeyCode::BTN_FORWARD, 0),
+                syn(),
+                key(KeyCode(0x11f), 1),
+                syn(),
+                dropped(),
+                syn(),
+            ],
+        );
+        // Reports were lost: 16 is still held, "back" came up unseen
+        assert!(reader.needs_resync());
+        reader.resync(&mut batches, Instant::now(), |b| {
+            b == MouseButton::Other(16)
+        });
+        let events: Vec<String> = batches.iter().flat_map(kinds).collect();
+        assert_eq!(
+            events,
+            [
+                "ButtonPress(Other(6))",
+                "ButtonPress(Other(7))",
+                "ButtonRelease(Other(6))",
+                "ButtonPress(Other(16))",
+                "ButtonRelease(Other(7))",
+            ]
+        );
+    }
+
+    #[test]
     fn a_press_after_the_drop_released_before_the_key_read_stays_in_order() {
         // Left was up at the drop and pressed after it; it was released
         // after the queue was drained, and the key-state read discarded that
@@ -705,6 +770,20 @@ mod tests {
             .filter(|e| matches!(e.event, MouseEvent::ButtonRelease(MouseButton::Left)))
             .count();
         assert_eq!(released, 1);
+    }
+
+    #[test]
+    fn only_uinput_devices_are_made_by_a_program() {
+        for real in [
+            "/sys/devices/pci0000:00/0000:00:14.0/usb1/1-2/1-2:1.0/0003:046D:C08B.0001/input/input5/event5",
+            "/sys/devices/virtual/misc/uhid/0005:046D:B023.0004/input/input22/event12",
+            "/sys/devices/platform/i8042/serio1/input/input3/event3",
+        ] {
+            assert!(!is_program_made(real), "{real}");
+        }
+        assert!(is_program_made(
+            "/sys/devices/virtual/input/input30/event15"
+        ));
     }
 
     #[test]

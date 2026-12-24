@@ -1,27 +1,26 @@
 //! Click Stickiness Test
 //! Tests for stuck, late-releasing or bouncing buttons.
 //!
-//! Hold times come from the device's own timestamps. Thresholds are the
-//! Auto Diagnostics ones (`analysis::diagnostics::Config`), so the CLI, the
-//! GUI and the check-up agree on what counts as sticky: a deliberate normal
-//! click is held for roughly 80-150 ms, so only holds well beyond that count,
-//! and a single long hold is treated as the hand, not the switch.
+//! Hold times come from the device's own timestamps. The rules are the Auto
+//! Diagnostics ones (`analysis::clicks`), so the CLI, the GUI and the
+//! check-up agree on what counts as sticky: a deliberate normal click is held
+//! for roughly 80-150 ms, so only holds well beyond that and beyond the
+//! button's other clicks count, and a single long hold is treated as the
+//! hand, not the switch.
 
 use super::standard::{self, TestOutcome};
 use crate::terminal;
 use crossterm::event::{self, Event, KeyCode, KeyEvent};
+use mouse_testkit::analysis::clicks::{
+    by_button, typical_ms, ClickLog, HoldKind, LOST_CLICKS, NOT_READABLE,
+};
 use mouse_testkit::analysis::diagnostics::Config;
 use std::time::{Duration, Instant};
 
 #[cfg(target_os = "linux")]
-use crate::input::{self, MouseButton, MouseEvent};
+use crate::input::{self, MouseEvent};
 #[cfg(target_os = "windows")]
-use crate::input_windows::{self as input, MouseButton, MouseEvent};
-
-/// A click held longer than this (ms) is a slow/sticky release.
-pub fn sticky_threshold_ms() -> f64 {
-    Config::default().sticky_threshold_ms
-}
+use crate::input_windows::{self as input, MouseEvent};
 
 pub fn run() -> TestOutcome {
     let cfg = Config::default();
@@ -29,9 +28,10 @@ pub fn run() -> TestOutcome {
     println!("Click normally - short clicks, as when clicking a link - about 20 times");
     println!("with each button you want to check. The test measures how long each");
     println!(
-        "click is held; holds over {:.0} ms are slow releases.",
+        "click is held; now and then one over {:.0} ms, far longer than your others,",
         cfg.sticky_threshold_ms
     );
+    println!("is a slow release.");
     println!("Press 'q' to quit.\n");
 
     let mut device = match input::select_mouse() {
@@ -43,13 +43,15 @@ pub fn run() -> TestOutcome {
         }
     };
 
-    terminal::grab_device(&mut device);
+    if !terminal::grab_device(&mut device) {
+        return TestOutcome::NoDevice;
+    }
 
     // Clicks made while the device list waited are queued with their own
     // times: they are not part of the test.
     terminal::discard_queued(|wait| input::read_events(&mut device, wait));
     let start = Instant::now();
-    let mut tracker = HoldTracker::new(&cfg);
+    let mut log = ClickLog::new(&cfg);
     let mut last_print = Instant::now();
     let mut gaps = 0usize;
     let mut device_lost = false;
@@ -73,47 +75,56 @@ pub fn run() -> TestOutcome {
         let Ok(batch) = input::read_events(&mut device, terminal::READ_WAIT) else {
             // A button held when the mouse went away is no stuck switch
             device_lost = true;
-            tracker.input_gap();
+            log.input_gap();
             break;
         };
         if batch.lost_data {
             gaps += 1;
-            tracker.input_gap();
+            log.input_gap();
         }
         for timed in batch.events {
             let Some(t) = terminal::secs_after(start, timed.time) else {
                 continue;
             };
-            if let Some(hold) = tracker.feed(t, &timed.event) {
-                if hold.is_sticky {
-                    println!(
-                        "\r\x1B[K⚠ Slow release: {} held for {:.0} ms",
-                        hold.button, hold.duration_ms
-                    );
-                } else if hold.is_micro {
-                    println!(
-                        "\r\x1B[K⚠ {} press lasted only {:.1} ms (too short for a finger)",
-                        hold.button, hold.duration_ms
-                    );
+            match timed.event {
+                MouseEvent::ButtonPress(button) => log.press(t, button),
+                MouseEvent::ButtonRelease(button) => {
+                    let Some(hold_ms) = log.release(t, button) else {
+                        continue;
+                    };
+                    if hold_ms > cfg.sticky_threshold_ms {
+                        println!(
+                            "\r\x1B[K{} button held for {:.0} ms",
+                            button.label(),
+                            hold_ms
+                        );
+                    } else if hold_ms < cfg.micro_press_ms {
+                        println!(
+                            "\r\x1B[K⚠ {} press lasted only {:.1} ms (too short for a finger)",
+                            button.label(),
+                            hold_ms
+                        );
+                    }
                 }
+                _ => {}
             }
         }
 
         if last_print.elapsed() >= Duration::from_millis(500) {
             print!("\r\x1B[K");
-            let holds = tracker.holds();
-            let total = holds.len();
-            let sticky_count = holds.iter().filter(|h| h.is_sticky).count();
-
-            if total > 0 {
-                let avg = holds.iter().map(|h| h.duration_ms).sum::<f64>() / total as f64;
-                let max = holds.iter().map(|h| h.duration_ms).fold(f64::MIN, f64::max);
-                print!(
-                    "Clicks: {} | Slow (>{:.0} ms): {} | Avg hold: {:.0} ms | Max: {:.0} ms",
-                    total, cfg.sticky_threshold_ms, sticky_count, avg, max
-                );
-            } else {
+            let holds = all_holds(&log);
+            if holds.is_empty() {
                 print!("Waiting for clicks... (Press 'q' to quit)");
+            } else {
+                let long = holds.iter().filter(|&&h| h > cfg.sticky_threshold_ms);
+                print!(
+                    "Clicks: {} | Long (>{:.0} ms): {} | Typical hold: {:.0} ms | Max: {:.0} ms",
+                    by_button(log.clicks_by_button()),
+                    cfg.sticky_threshold_ms,
+                    long.count(),
+                    typical_ms(&holds).unwrap_or(0.0),
+                    holds.iter().copied().fold(0.0, f64::max)
+                );
             }
 
             use std::io::Write;
@@ -127,45 +138,35 @@ pub fn run() -> TestOutcome {
     let now = Instant::now()
         .saturating_duration_since(start)
         .as_secs_f64();
-    let mut report = tracker.report(now);
+    let (mut outcome, mut lines) = report(&log, now, &cfg);
     if device_lost {
-        (report.outcome, report.lines) =
-            standard::verdict_after_device_lost(report.outcome, report.lines);
+        (outcome, lines) = standard::verdict_after_device_lost(outcome, lines);
     }
 
     println!("\n\n=== Click Stickiness Test Complete ===\n");
 
-    let holds = tracker.holds();
-    if !holds.is_empty() {
-        let total = holds.len();
-        let avg = holds.iter().map(|h| h.duration_ms).sum::<f64>() / total as f64;
-
-        let mut durations: Vec<f64> = holds.iter().map(|h| h.duration_ms).collect();
-        durations.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-
-        println!("Total clicks analyzed: {}", total);
-        println!("By button: {}", per_button(&tracker.clicks_by_button()).0);
-        println!(
-            "Slow releases (>{:.0} ms): {}",
-            cfg.sticky_threshold_ms, report.sticky
-        );
-        println!(
-            "Too-short presses (<{:.0} ms, contact bounce): {}",
-            cfg.micro_press_ms, report.micro
-        );
-        println!("\nHold duration statistics:");
-        println!("  Average:  {:.1} ms", avg);
-        println!("  Minimum:  {:.1} ms", durations.first().unwrap_or(&0.0));
-        println!("  Maximum:  {:.1} ms", durations.last().unwrap_or(&0.0));
-        if durations.len() >= 2 {
-            println!("  Median:   {:.1} ms", durations[durations.len() / 2]);
+    if !all_holds(&log).is_empty() {
+        println!("Hold times by button:");
+        for button in log.buttons() {
+            let holds = log.holds_ms(button);
+            let Some(typical) = typical_ms(&holds) else {
+                continue;
+            };
+            let long = holds.iter().filter(|&&h| h > cfg.sticky_threshold_ms);
+            println!(
+                "  {:<8} {} clicks, typically {:.0} ms, longest {:.0} ms, {} over {:.0} ms",
+                format!("{}:", button.label()),
+                holds.len(),
+                typical,
+                holds.iter().copied().fold(0.0, f64::max),
+                long.count(),
+                cfg.sticky_threshold_ms
+            );
         }
         println!();
-    } else if report.held_at_exit.is_empty() {
-        println!("No clicks recorded.");
     }
 
-    for line in &report.lines {
+    for line in &lines {
         println!("{}", line);
     }
 
@@ -174,328 +175,241 @@ pub fn run() -> TestOutcome {
         terminal::print_device_lost();
     }
     terminal::wait_for_enter();
-    report.outcome
+    outcome
 }
 
-pub struct ClickHold {
-    pub button: String,
-    pub duration_ms: f64,
-    pub is_sticky: bool,
-    /// Shorter than a finger can press: contact bounce inside the switch.
-    pub is_micro: bool,
+fn all_holds(log: &ClickLog) -> Vec<f64> {
+    log.buttons().flat_map(|b| log.holds_ms(b)).collect()
 }
 
-/// Verdict at the end of the test.
-pub struct StickyReport {
-    pub outcome: TestOutcome,
-    pub sticky: usize,
-    pub micro: usize,
-    /// Buttons still pressed when the test ended, with how long (ms).
-    pub held_at_exit: Vec<(MouseButton, f64)>,
-    /// Lines to print, most important first.
-    pub lines: Vec<String>,
-}
+/// Judge everything recorded, with `now` the time the test ended: the
+/// outcome and the lines to print, most important first.
+fn report(log: &ClickLog, now: f64, cfg: &Config) -> (TestOutcome, Vec<String>) {
+    let mut lines = Vec::new();
+    let mut outcome = None;
 
-/// Pairs presses with releases and judges the hold times.
-pub struct HoldTracker {
-    sticky_ms: f64,
-    stuck_ms: f64,
-    micro_ms: f64,
-    min_clicks: usize,
-    pressed: Vec<(MouseButton, f64)>,
-    holds: Vec<ClickHold>,
-}
-
-impl HoldTracker {
-    pub fn new(cfg: &Config) -> Self {
-        Self {
-            sticky_ms: cfg.sticky_threshold_ms,
-            stuck_ms: cfg.stuck_threshold_ms,
-            micro_ms: cfg.micro_press_ms,
-            min_clicks: cfg.clicks_min_left,
-            pressed: Vec::new(),
-            holds: Vec::new(),
-        }
-    }
-
-    /// Feed one event at `t` seconds. Returns the finished click on release.
-    pub fn feed(&mut self, t: f64, event: &MouseEvent) -> Option<&ClickHold> {
-        match event {
-            MouseEvent::ButtonPress(button) => {
-                // A repeated press without a release keeps the first time.
-                if !self.pressed.iter().any(|(b, _)| b == button) {
-                    self.pressed.push((*button, t));
-                }
-                None
-            }
-            MouseEvent::ButtonRelease(button) => {
-                // A release with no recorded press (e.g. the button was down
-                // when the test started) is ignored.
-                let pos = self.pressed.iter().position(|(b, _)| b == button)?;
-                let (_, press_t) = self.pressed.remove(pos);
-                let duration_ms = (t - press_t).max(0.0) * 1000.0;
-                self.holds.push(ClickHold {
-                    button: format!("{:?}", button),
-                    duration_ms,
-                    is_sticky: duration_ms > self.sticky_ms,
-                    is_micro: duration_ms < self.micro_ms,
-                });
-                self.holds.last()
-            }
-            _ => None,
-        }
-    }
-
-    /// Input was lost (reports dropped, or the mouse disconnected): a
-    /// press still waiting for its release cannot be timed, so it is
-    /// forgotten. A release that follows is then ignored.
-    pub fn input_gap(&mut self) {
-        self.pressed.clear();
-    }
-
-    pub fn holds(&self) -> &[ClickHold] {
-        &self.holds
-    }
-
-    /// Clicks recorded per button, in the order the buttons first appeared.
-    pub fn clicks_by_button(&self) -> Vec<(String, usize)> {
-        let mut counts: Vec<(String, usize)> = Vec::new();
-        for hold in &self.holds {
-            match counts.iter_mut().find(|(b, _)| *b == hold.button) {
-                Some((_, n)) => *n += 1,
-                None => counts.push((hold.button.clone(), 1)),
-            }
-        }
-        counts
-    }
-
-    /// Judge everything recorded, with `now` the time the test ended.
-    pub fn report(&self, now: f64) -> StickyReport {
-        let sticky = self.holds.iter().filter(|h| h.is_sticky).count();
-        let micro = self.holds.iter().filter(|h| h.is_micro).count();
-        let held_at_exit: Vec<(MouseButton, f64)> = self
-            .pressed
-            .iter()
-            .map(|(b, t)| (*b, (now - t).max(0.0) * 1000.0))
-            .collect();
-        let stuck: Vec<&(MouseButton, f64)> = held_at_exit
-            .iter()
-            .filter(|(_, ms)| *ms > self.stuck_ms)
-            .collect();
-        let longest = self.holds.iter().map(|h| h.duration_ms).fold(0.0, f64::max);
-
-        let mut lines = Vec::new();
-        let mut problem = false;
-
-        for (button, ms) in &stuck {
-            problem = true;
+    for (button, since) in log.held() {
+        let held_ms = (now - since) * 1000.0;
+        if held_ms > cfg.stuck_threshold_ms {
+            outcome = Some(TestOutcome::IssueFound);
             lines.push(format!(
-                "⚠ {:?} button was still pressed when the test ended ({:.1} s). If you were not holding it, the switch is not releasing.",
-                button,
-                ms / 1000.0
+                "⚠ {} button was still pressed when the test ended ({:.1} s). If you were not holding it, the switch is not releasing.",
+                button.label(),
+                held_ms / 1000.0
             ));
-        }
-        for (button, ms) in held_at_exit.iter().filter(|(_, ms)| *ms <= self.stuck_ms) {
-            lines.push(format!(
-                "{:?} button was pressed when the test ended ({:.0} ms); that click was not judged.",
-                button, ms
-            ));
-        }
-        if micro > 0 {
-            problem = true;
-            lines.push(format!(
-                "⚠ {} press(es) lasted under {:.0} ms, which a finger cannot do. This is contact bounce inside the switch.",
-                micro, self.micro_ms
-            ));
-        }
-        if sticky >= 2 {
-            problem = true;
-            lines.push(format!(
-                "⚠ {} clicks were held longer than {:.0} ms (longest {:.0} ms). If you were clicking normally, the switch is releasing late.",
-                sticky, self.sticky_ms, longest
-            ));
-        } else if sticky == 1 {
-            lines.push(format!(
-                "One click was held for {:.0} ms. A single long hold is usually the hand, not the switch.",
-                longest
-            ));
-        }
-
-        let outcome = if problem {
-            TestOutcome::IssueFound
-        } else if self.holds.len() < self.min_clicks {
-            lines.push(format!(
-                "Only {} click(s) recorded - click at least {} times (20 is better) for a verdict.",
-                self.holds.len(),
-                self.min_clicks
-            ));
-            TestOutcome::Inconclusive
         } else {
-            // Only the buttons that registered were checked: a dead one
-            // registers nothing.
-            let (by_button, note) = per_button(&self.clicks_by_button());
             lines.push(format!(
-                "✓ No sticky or bouncing clicks in {} clicks ({}). Those switches appear healthy.",
-                self.holds.len(),
-                by_button
+                "{} button was pressed when the test ended ({:.0} ms); that click was not judged.",
+                button.label(),
+                held_ms
             ));
-            lines.extend(note);
-            TestOutcome::NoIssues
-        };
-
-        StickyReport {
-            outcome,
-            sticky,
-            micro,
-            held_at_exit,
-            lines,
         }
     }
+    let buttons: Vec<_> = log.buttons().collect();
+    for note in log.hold_notes(&buttons, cfg) {
+        let mark = if note.kind.is_problem() { "⚠ " } else { "" };
+        lines.push(format!("{}{}: {}", mark, note.kind.title(), note.text));
+        let means = match note.kind {
+            HoldKind::ShortBeside | HoldKind::Late => TestOutcome::IssueFound,
+            // The link or the switch
+            HoldKind::ShortAlone => TestOutcome::PossibleIssue,
+            HoldKind::LongerThanOther => TestOutcome::Inconclusive,
+            HoldKind::LongClicks | HoldKind::OneLong => continue,
+        };
+        // The notes come most serious first
+        outcome.get_or_insert(means);
+    }
+    let (judged, few) = enough_clicks(log, cfg.clicks_min_left);
+    let outcome = outcome.unwrap_or(if judged.is_empty() {
+        TestOutcome::Inconclusive
+    } else {
+        TestOutcome::NoIssues
+    });
+    if outcome == TestOutcome::NoIssues {
+        lines.push(format!("✓ No sticking or late releases: {}", judged));
+    }
+    if matches!(outcome, TestOutcome::NoIssues | TestOutcome::Inconclusive) {
+        lines.extend(few);
+        lines.push(format!("  {}", LOST_CLICKS));
+    }
+    (outcome, lines)
 }
 
-/// "Left 20, Right 18" for the clicks each button registered, and a note
-/// when only one button registered: a verdict on "the switches" covers only
-/// the buttons listed, and a dead button registers nothing at all.
-pub fn per_button(counts: &[(String, usize)]) -> (String, Option<String>) {
-    let summary = counts
-        .iter()
-        .map(|(b, n)| format!("{} {}", b, n))
-        .collect::<Vec<_>>()
-        .join(", ");
-    let note = match counts {
-        [(only, _)] => Some(format!(
-            "  Only {} clicks registered. If you also clicked other buttons, they did not register (a dead switch?).",
-            only
-        )),
-        _ => None,
-    };
-    (summary, note)
-}
-
-#[allow(dead_code)]
-pub fn is_sticky(duration_ms: f64) -> bool {
-    duration_ms > sticky_threshold_ms()
+/// The buttons clicked at least `min` times ("left 20, right 18"), which a
+/// pass covers, and what to say about the others: a dead button registers
+/// nothing at all.
+pub fn enough_clicks(log: &ClickLog, min: usize) -> (String, Vec<String>) {
+    let clicks = log.clicks_by_button();
+    let (judged, few): (Vec<_>, Vec<_>) = clicks.iter().partition(|(_, n)| *n >= min);
+    let mut lines = Vec::new();
+    let few = by_button(few);
+    if clicks.is_empty() {
+        lines.push(format!(
+            "No clicks recorded. If you clicked, the switch may be dead, or it is {}.",
+            NOT_READABLE
+        ));
+    } else if !few.is_empty() {
+        lines.push(format!(
+            "  Too few clicks to judge: {}. Click each button you want to check at least {} times (20 is better).",
+            few, min
+        ));
+    }
+    if let [(only, _)] = clicks.as_slice() {
+        lines.push(format!(
+            "  Only {} clicks registered. If you also clicked another button, its switch may be dead, or it is {}.",
+            only.name(),
+            NOT_READABLE
+        ));
+    }
+    (by_button(judged), lines)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mouse_testkit::types::MouseButton;
 
-    /// Feed `n` clicks of the left button with the given hold times, one
-    /// every 400 ms.
-    fn clicks(tracker: &mut HoldTracker, holds_ms: &[f64]) -> f64 {
-        let mut t = 0.0;
+    /// Feed clicks of `button` with the given hold times, one every 600 ms
+    /// from `t` (s).
+    fn clicks(log: &mut ClickLog, button: MouseButton, mut t: f64, holds_ms: &[f64]) -> f64 {
         for hold in holds_ms {
-            tracker.feed(t, &MouseEvent::ButtonPress(MouseButton::Left));
-            tracker.feed(
-                t + hold / 1000.0,
-                &MouseEvent::ButtonRelease(MouseButton::Left),
-            );
-            t += 0.4;
+            log.press(t, button);
+            log.release(t + hold / 1000.0, button);
+            t += 0.6;
         }
         t
+    }
+
+    fn left(holds_ms: &[f64]) -> (TestOutcome, String) {
+        let mut log = ClickLog::new(&Config::default());
+        let end = clicks(&mut log, MouseButton::Left, 0.0, holds_ms);
+        judge(&log, end)
+    }
+
+    fn judge(log: &ClickLog, now: f64) -> (TestOutcome, String) {
+        let (outcome, lines) = report(log, now, &Config::default());
+        (outcome, lines.join("\n"))
     }
 
     #[test]
     fn test_verdict_names_the_buttons_that_registered() {
         // Left clicked 20 times; the right switch is dead and sends nothing
-        let mut tracker = HoldTracker::new(&Config::default());
-        let end = clicks(&mut tracker, &[90.0; 20]);
-        let report = tracker.report(end);
-        assert_eq!(report.outcome, TestOutcome::NoIssues);
-        let text = report.lines.join("\n");
-        assert!(text.contains("(Left 20)"), "{}", text);
-        assert!(text.contains("Only Left clicks registered"), "{}", text);
+        let mut log = ClickLog::new(&Config::default());
+        let end = clicks(&mut log, MouseButton::Left, 0.0, &[90.0; 20]);
+        let (outcome, text) = judge(&log, end);
+        assert_eq!(outcome, TestOutcome::NoIssues);
+        assert!(text.contains("releases: left 20"), "{}", text);
+        assert!(text.contains("Only left clicks registered"), "{}", text);
 
         // Both buttons registered: no note
-        let mut t = end;
-        for _ in 0..10 {
-            tracker.feed(t, &MouseEvent::ButtonPress(MouseButton::Right));
-            tracker.feed(t + 0.09, &MouseEvent::ButtonRelease(MouseButton::Right));
-            t += 0.4;
-        }
-        let text = tracker.report(t).lines.join("\n");
-        assert!(text.contains("(Left 20, Right 10)"), "{}", text);
+        let end = clicks(&mut log, MouseButton::Right, end, &[90.0; 10]);
+        let (_, text) = judge(&log, end);
+        assert!(text.contains("left 20, right 10"), "{}", text);
         assert!(!text.contains("Only"), "{}", text);
-    }
 
-    #[test]
-    fn test_threshold_matches_auto_diagnostics() {
-        assert_eq!(sticky_threshold_ms(), Config::default().sticky_threshold_ms);
-        assert!(!is_sticky(110.0));
-        assert!(is_sticky(400.0));
+        // A button clicked three times is not passed
+        let end = clicks(&mut log, MouseButton::Other(7), end, &[90.0; 3]);
+        let (outcome, text) = judge(&log, end);
+        assert_eq!(outcome, TestOutcome::NoIssues);
+        assert!(
+            text.contains("Too few clicks to judge: back 3."),
+            "{}",
+            text
+        );
     }
 
     #[test]
     fn test_normal_deliberate_clicks_are_not_sticky() {
         // Normal clicks are held ~80-150 ms; the old 100 ms limit flagged them.
-        let mut tracker = HoldTracker::new(&Config::default());
-        let end = clicks(
-            &mut tracker,
-            &[85.0, 110.0, 140.0, 95.0, 150.0, 120.0, 105.0, 130.0],
-        );
-        let r = tracker.report(end);
-        assert_eq!(r.sticky, 0);
-        assert_eq!(r.outcome, TestOutcome::NoIssues);
+        let (outcome, text) = left(&[
+            85.0, 110.0, 140.0, 95.0, 150.0, 120.0, 105.0, 130.0, 90.0, 115.0,
+        ]);
+        assert_eq!(outcome, TestOutcome::NoIssues, "{}", text);
+        assert!(!text.contains("held longer"), "{}", text);
     }
 
     #[test]
     fn test_one_long_hold_is_not_a_fault() {
-        let mut tracker = HoldTracker::new(&Config::default());
-        let end = clicks(&mut tracker, &[100.0, 120.0, 400.0, 110.0, 95.0, 105.0]);
-        let r = tracker.report(end);
-        assert_eq!(r.sticky, 1);
-        assert_eq!(r.outcome, TestOutcome::NoIssues);
-        assert!(r.lines.iter().any(|l| l.contains("usually the hand")));
+        let mut holds = [105.0; 12];
+        holds[4] = 400.0;
+        let (outcome, text) = left(&holds);
+        assert_eq!(outcome, TestOutcome::NoIssues);
+        assert!(text.contains("usually the hand"), "{}", text);
     }
 
     #[test]
     fn test_repeated_late_releases_are_flagged() {
-        let mut tracker = HoldTracker::new(&Config::default());
-        let end = clicks(&mut tracker, &[100.0, 380.0, 120.0, 420.0, 110.0, 390.0]);
-        let r = tracker.report(end);
-        assert_eq!(r.sticky, 3);
-        assert_eq!(r.outcome, TestOutcome::IssueFound);
+        let (outcome, text) = left(&[100.0, 380.0, 120.0, 420.0, 110.0, 390.0]);
+        assert_eq!(outcome, TestOutcome::IssueFound);
+        assert!(text.contains("left 3 of 6"), "{}", text);
+    }
+
+    #[test]
+    fn test_an_uneven_hand_is_not_a_late_switch() {
+        // 80 to 420 ms with every length in between, as Auto Diagnostics
+        // and the Click Stickiness page judge it
+        let holds: Vec<f64> = (0..23)
+            .map(|i| 80.0 * 5.25f64.powf((i * 7 % 23) as f64 / 22.0))
+            .collect();
+        let (outcome, text) = left(&holds);
+        assert_eq!(outcome, TestOutcome::NoIssues, "{}", text);
+        assert!(text.contains("most likely how you click"), "{}", text);
+    }
+
+    #[test]
+    fn test_evenly_long_holds_are_the_hand() {
+        let holds: Vec<f64> = (0..20).map(|i| 230.0 + (i * 31 % 100) as f64).collect();
+        let (outcome, text) = left(&holds);
+        assert_eq!(outcome, TestOutcome::NoIssues, "{}", text);
+        assert!(text.contains("most likely how you click"), "{}", text);
+
+        // One button always long, the other never: not known which it is
+        let mut log = ClickLog::new(&Config::default());
+        let end = clicks(&mut log, MouseButton::Left, 0.0, &[90.0; 20]);
+        let end = clicks(&mut log, MouseButton::Right, end, &[380.0; 20]);
+        let (outcome, text) = judge(&log, end);
+        assert_eq!(outcome, TestOutcome::Inconclusive, "{}", text);
+        assert!(!text.contains('✓'), "{}", text);
     }
 
     #[test]
     fn test_button_still_held_at_exit_is_reported_stuck() {
         // A press that never releases used to vanish from the report.
-        let mut tracker = HoldTracker::new(&Config::default());
-        let t = clicks(&mut tracker, &[100.0, 110.0, 120.0, 105.0, 95.0]);
-        tracker.feed(t, &MouseEvent::ButtonPress(MouseButton::Right));
-        let r = tracker.report(t + 5.0);
-        assert_eq!(r.held_at_exit.len(), 1);
-        assert_eq!(r.held_at_exit[0].0, MouseButton::Right);
-        assert_eq!(r.outcome, TestOutcome::IssueFound);
-        assert!(r.lines[0].contains("still pressed"));
+        let mut log = ClickLog::new(&Config::default());
+        let t = clicks(&mut log, MouseButton::Left, 0.0, &[100.0; 12]);
+        log.press(t, MouseButton::Right);
+        let (outcome, text) = judge(&log, t + 5.0);
+        assert_eq!(outcome, TestOutcome::IssueFound);
+        assert!(text.starts_with("⚠ Right button was still pressed"));
+        // Pressed just before quitting: not stuck
+        let (outcome, text) = judge(&log, t + 0.2);
+        assert_eq!(outcome, TestOutcome::NoIssues);
+        assert!(text.contains("not judged"), "{}", text);
     }
 
     #[test]
-    fn test_button_pressed_just_before_quitting_is_not_stuck() {
-        let mut tracker = HoldTracker::new(&Config::default());
-        let t = clicks(&mut tracker, &[100.0, 110.0, 120.0, 105.0, 95.0]);
-        tracker.feed(t, &MouseEvent::ButtonPress(MouseButton::Left));
-        let r = tracker.report(t + 0.2);
-        assert_eq!(r.held_at_exit.len(), 1);
-        assert_eq!(r.outcome, TestOutcome::NoIssues);
-        assert!(r.lines.iter().any(|l| l.contains("not judged")));
-    }
-
-    #[test]
-    fn test_micro_press_is_contact_bounce() {
-        let mut tracker = HoldTracker::new(&Config::default());
-        let end = clicks(&mut tracker, &[100.0, 1.0, 120.0, 105.0, 95.0]);
-        let r = tracker.report(end);
-        assert_eq!(r.micro, 1);
-        assert_eq!(r.outcome, TestOutcome::IssueFound);
+    fn test_presses_too_short_for_a_finger() {
+        // Alone: a stalled link or a contact that barely touches
+        let (outcome, text) = left(&[100.0, 1.0, 120.0, 105.0, 95.0]);
+        assert_eq!(outcome, TestOutcome::PossibleIssue);
+        assert!(text.contains("wireless link"), "{}", text);
+        // Right beside a click: contact bounce
+        let mut log = ClickLog::new(&Config::default());
+        let end = clicks(&mut log, MouseButton::Left, 0.0, &[100.0; 5]);
+        clicks(&mut log, MouseButton::Left, end - 0.490, &[1.0]);
+        let (outcome, text) = judge(&log, end);
+        assert_eq!(outcome, TestOutcome::IssueFound);
+        assert!(text.contains("contact bounce"), "{}", text);
     }
 
     #[test]
     fn test_too_few_clicks_is_inconclusive() {
-        let mut tracker = HoldTracker::new(&Config::default());
-        let end = clicks(&mut tracker, &[100.0, 120.0]);
-        assert_eq!(tracker.report(end).outcome, TestOutcome::Inconclusive);
+        let (outcome, text) = left(&[100.0, 120.0]);
+        assert_eq!(outcome, TestOutcome::Inconclusive);
+        assert!(text.contains("left 2. Click each"), "{}", text);
+        let (outcome, text) = left(&[]);
+        assert_eq!(outcome, TestOutcome::Inconclusive);
+        assert!(text.contains("No clicks recorded"), "{}", text);
     }
 
     #[test]
@@ -503,51 +417,15 @@ mod tests {
         // Left pressed, then reports are dropped (its release among them):
         // the late resynchronised release is not a slow release, and a
         // button held when the mouse disconnects is not a stuck switch
-        let mut tracker = HoldTracker::new(&Config::default());
-        let t = clicks(&mut tracker, &[100.0, 110.0, 120.0, 105.0, 95.0]);
-        tracker.feed(t, &MouseEvent::ButtonPress(MouseButton::Left));
-        tracker.input_gap();
-        assert!(tracker
-            .feed(t + 0.6, &MouseEvent::ButtonRelease(MouseButton::Left))
-            .is_none());
-        tracker.feed(t + 1.0, &MouseEvent::ButtonPress(MouseButton::Right));
-        tracker.input_gap();
-        let r = tracker.report(t + 5.0);
-        assert_eq!(r.sticky, 0);
-        assert!(r.held_at_exit.is_empty());
-        assert_eq!(r.outcome, TestOutcome::NoIssues);
-
-        // Without the gap, the same input is a slow release and a stuck
-        // button: the checks still work
-        let mut tracker = HoldTracker::new(&Config::default());
-        let t = clicks(&mut tracker, &[100.0, 110.0, 120.0, 105.0, 95.0]);
-        tracker.feed(t, &MouseEvent::ButtonPress(MouseButton::Right));
-        assert_eq!(tracker.report(t + 5.0).outcome, TestOutcome::IssueFound);
-    }
-
-    #[test]
-    fn test_release_without_press_is_ignored() {
-        let mut tracker = HoldTracker::new(&Config::default());
-        assert!(tracker
-            .feed(0.1, &MouseEvent::ButtonRelease(MouseButton::Left))
-            .is_none());
-        assert!(tracker.holds().is_empty());
-    }
-
-    #[test]
-    fn test_buttons_are_tracked_separately() {
-        let mut tracker = HoldTracker::new(&Config::default());
-        tracker.feed(0.0, &MouseEvent::ButtonPress(MouseButton::Left));
-        tracker.feed(0.05, &MouseEvent::ButtonPress(MouseButton::Right));
-        let right = tracker
-            .feed(0.15, &MouseEvent::ButtonRelease(MouseButton::Right))
-            .map(|h| h.duration_ms)
-            .unwrap();
-        assert!((right - 100.0).abs() < 1e-6);
-        let left = tracker
-            .feed(0.2, &MouseEvent::ButtonRelease(MouseButton::Left))
-            .map(|h| h.duration_ms)
-            .unwrap();
-        assert!((left - 200.0).abs() < 1e-6);
+        let mut log = ClickLog::new(&Config::default());
+        let t = clicks(&mut log, MouseButton::Left, 0.0, &[100.0; 12]);
+        log.press(t, MouseButton::Left);
+        log.input_gap();
+        assert!(log.release(t + 0.6, MouseButton::Left).is_none());
+        log.press(t + 1.0, MouseButton::Right);
+        log.input_gap();
+        let (outcome, text) = judge(&log, t + 5.0);
+        assert_eq!(outcome, TestOutcome::NoIssues, "{}", text);
+        assert!(!text.contains("held"), "{}", text);
     }
 }

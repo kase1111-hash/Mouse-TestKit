@@ -5,16 +5,16 @@
 //! GUI uses. Snapping firmware straightens near-horizontal and near-vertical
 //! movement onto the axis; it leaves diagonals alone, so the user draws
 //! slightly tilted near-axis lines. Motion (one move per hardware report) is
-//! split into lines at pauses, a straight line is fitted to each, and lines
-//! that come out exactly on the axis with no wobble at all - which a hand
-//! cannot draw - are the signature of snapping.
+//! split into lines at pauses, and lines that run exactly along the axis for
+//! most of their length - which a hand cannot draw - are the signature of
+//! snapping.
 
 use super::standard::{self, TestOutcome};
 use crate::terminal;
 use crossterm::event::{self, Event, KeyCode, KeyEventKind};
 use mouse_testkit::analysis::angle_snap::{
-    analyze_shapes, stroke_shape, AngleSnapAnalysis, StrokeShape, MIN_NEAR_AXIS_STROKES,
-    MIN_STROKE_EVENTS, MIN_STROKE_LENGTH, NEAR_AXIS_DEG,
+    analyze_shapes, stroke_shape, AngleSnapAnalysis, SnapVerdict, StrokeShape,
+    MIN_NEAR_AXIS_STROKES, MIN_STROKE_EVENTS, MIN_STROKE_LENGTH, SLIGHT_DEG, TILT_ADVICE,
 };
 use mouse_testkit::analysis::strokes::{Stroke, StrokeSegmenter};
 use std::io::{self, Write};
@@ -33,17 +33,16 @@ pub fn run() -> TestOutcome {
     println!("This test detects if your mouse has angle snapping (prediction) enabled.");
     println!("Snapping forces almost-horizontal or almost-vertical movement onto a");
     println!("perfectly straight axis line. A hand cannot draw a perfectly straight line,");
-    println!("so a slightly tilted freehand line that comes out exactly on the axis with");
-    println!("zero wobble is the signature of snapping.");
+    println!("so slightly tilted freehand lines that run exactly along the axis with zero");
+    println!("wobble are the signature of snapping.");
     println!("\nInstructions:");
-    println!("  1. Draw freehand lines that are ALMOST horizontal or vertical,");
-    println!("     tilted just a little (about 5 degrees). Do not use a ruler or pad edge");
-    println!("  2. Make each line a few centimetres long, at a steady moderate speed");
+    println!("  1. Draw freehand lines that are ALMOST horizontal or vertical:");
+    println!("     {TILT_ADVICE}.");
+    println!("     Snapping acts only within a few degrees, so steeper lines cannot show it");
+    println!("  2. Make each line 5-10 cm long, at a steady moderate speed. Do not use a");
+    println!("     ruler or a pad edge: a line along one looks like snapping");
     println!("  3. Pause briefly between lines; draw 5 or more, then press 'q'");
-    println!(
-        "  Lines must be within {:.0} degrees of an axis; {} such lines give a verdict.\n",
-        NEAR_AXIS_DEG, MIN_NEAR_AXIS_STROKES
-    );
+    println!("  {MIN_NEAR_AXIS_STROKES} usable lines give a verdict.\n");
 
     let mut device = match input::select_mouse() {
         Some(d) => d,
@@ -54,7 +53,9 @@ pub fn run() -> TestOutcome {
         }
     };
 
-    terminal::grab_device(&mut device);
+    if !terminal::grab_device(&mut device) {
+        return TestOutcome::NoDevice;
+    }
 
     let start = Instant::now();
     let secs = |t: Instant| t.saturating_duration_since(start).as_secs_f64();
@@ -110,10 +111,10 @@ pub fn run() -> TestOutcome {
         if last_print.elapsed() >= Duration::from_millis(100) {
             print!("\r\x1B[K");
             print!(
-                "Lines: {} | near an axis: {} | too short: {} | 'q' to finish",
+                "Lines: {} | close enough to an axis: {} | too tilted or too short: {} | 'q' to finish",
                 recorder.lines_seen(),
-                recorder.near_axis(),
-                recorder.too_short
+                recorder.usable(),
+                recorder.lines_seen() - recorder.usable()
             );
             io::stdout().flush().ok();
             last_print = Instant::now();
@@ -132,30 +133,21 @@ pub fn run() -> TestOutcome {
     println!("\n\n=== Angle Snapping Detection Complete ===\n");
 
     let result = recorder.analyze();
-    println!(
-        "Lines analysed: {} | near an axis: {} | perfectly straight: {} | too short to judge: {}",
-        result.total_strokes, result.near_axis_strokes, result.snapped_strokes, recorder.too_short
-    );
+    println!("{}", result.summary());
+    if recorder.too_short > 0 {
+        println!("Lines too short to judge: {}", recorder.too_short);
+    }
 
-    let outcome = if !result.conclusive {
-        println!(
-            "\n? Inconclusive - {} near-axis line(s) recorded, at least {} are needed.",
-            result.near_axis_strokes, MIN_NEAR_AXIS_STROKES
-        );
-        println!(
-            "  Draw more lines that are almost horizontal or vertical (within {:.0} degrees),",
-            NEAR_AXIS_DEG
-        );
-        println!(
-            "  each at least {:.0} counts long. Diagonal lines cannot show snapping.",
-            MIN_STROKE_LENGTH
-        );
-        TestOutcome::Inconclusive
-    } else if result.has_snapping {
-        println!(
-            "\n⚠ ANGLE SNAPPING DETECTED ({:.0}% of near-axis lines were perfectly straight)",
-            result.snap_strength * 100.0
-        );
+    let outcome = verdict_outcome(result.verdict);
+    if device_lost && outcome == TestOutcome::NoIssues {
+        println!("\n{}", standard::CUT_SHORT_VERDICT);
+    } else {
+        let mark = match outcome {
+            TestOutcome::NoIssues => "✓",
+            TestOutcome::IssueFound => "⚠",
+            _ => "?",
+        };
+        println!("\n{mark} {}", result.title());
         for angle in &result.dominant_angles {
             println!(
                 "  Snapped axis: {:.0}° ({})",
@@ -167,29 +159,8 @@ pub fn run() -> TestOutcome {
                 }
             );
         }
-        println!("  This can affect precision in games and design work.");
-        println!("  Turn off angle snapping / prediction in the mouse software.");
-        TestOutcome::IssueFound
-    } else if device_lost {
-        println!("\n{}", standard::CUT_SHORT_VERDICT);
-        TestOutcome::Inconclusive
-    } else {
-        println!(
-            "\n✓ No angle snapping detected ({:.0}% of near-axis lines were perfectly straight)",
-            result.snap_strength * 100.0
-        );
-        if result.snapped_strokes == 0 {
-            println!("  Your near-axis lines kept their natural hand wobble.");
-        } else {
-            println!(
-                "  Most near-axis lines kept their natural hand wobble, but {} came out",
-                result.snapped_strokes
-            );
-            println!("  perfectly straight. If that happens again on another run, the mouse may");
-            println!("  be snapping some of your lines.");
-        }
-        TestOutcome::NoIssues
-    };
+        println!("{}", terminal::wrapped(&result.advice()));
+    }
     let outcome = if device_lost {
         standard::after_device_lost(outcome)
     } else {
@@ -204,6 +175,17 @@ pub fn run() -> TestOutcome {
     outcome
 }
 
+/// What a verdict means to the test suite's summary.
+fn verdict_outcome(verdict: SnapVerdict) -> TestOutcome {
+    match verdict {
+        SnapVerdict::Snapping => TestOutcome::IssueFound,
+        SnapVerdict::NoneSeen => TestOutcome::NoIssues,
+        SnapVerdict::Unclear | SnapVerdict::TooTilted | SnapVerdict::TooFewLines => {
+            TestOutcome::Inconclusive
+        }
+    }
+}
+
 /// What one finished line turned out to be.
 #[derive(Debug, Clone, PartialEq)]
 pub enum LineResult {
@@ -215,12 +197,6 @@ pub enum LineResult {
     Shape(StrokeShape),
 }
 
-/// How the shared analysis sees a single line.
-fn classify(shape: &StrokeShape) -> (bool, bool) {
-    let one = analyze_shapes(std::slice::from_ref(shape));
-    (one.near_axis_strokes == 1, one.snapped_strokes == 1)
-}
-
 fn describe(line: &LineResult) -> String {
     match line {
         LineResult::TooShort { events, length } => format!(
@@ -228,19 +204,19 @@ fn describe(line: &LineResult) -> String {
             length, events, MIN_STROKE_LENGTH, MIN_STROKE_EVENTS
         ),
         LineResult::Shape(shape) => {
-            let a = shape.angle_deg.abs() % 180.0;
-            let axis = if (45.0..=135.0).contains(&a) {
-                "vertical"
-            } else {
+            let axis = if shape.nearest_axis() == 0.0 {
                 "horizontal"
-            };
-            let (near, snapped) = classify(shape);
-            let verdict = if !near {
-                "too diagonal - not used (snapping only acts near an axis)"
-            } else if snapped {
-                "perfectly straight on the axis (snapped)"
             } else {
-                "natural wobble"
+                "vertical"
+            };
+            let verdict = if shape.is_straightened() {
+                "runs exactly along the axis".to_string()
+            } else if shape.is_usable() {
+                "natural wobble".to_string()
+            } else if shape.axis_deviation_deg > SLIGHT_DEG {
+                "too tilted - not used (snapping only acts close to an axis)".to_string()
+            } else {
+                "too short to judge - draw 5-10 cm".to_string()
             };
             format!(
                 "{:.1}° from {}, wobble {:.2} counts rms - {}",
@@ -323,8 +299,9 @@ impl LineRecorder {
         self.shapes.len() + self.too_short
     }
 
-    pub fn near_axis(&self) -> usize {
-        analyze_shapes(&self.shapes).near_axis_strokes
+    /// Lines tilted little enough to show snapping.
+    pub fn usable(&self) -> usize {
+        self.shapes.iter().filter(|s| s.is_usable()).count()
     }
 
     pub fn analyze(&self) -> AngleSnapAnalysis {
@@ -361,12 +338,12 @@ mod tests {
         ((*seed % 3) as i32) - 1
     }
 
-    /// A freehand line about 4 degrees off horizontal with natural wobble.
+    /// A freehand line about 1.5 degrees off horizontal with natural wobble.
     fn freehand(seed: u64) -> Vec<(i32, i32)> {
         let mut s = seed.max(1);
-        (0..150)
+        (0..300)
             .map(|i| {
-                let drift = if i % 7 == 0 { 1 } else { 0 };
+                let drift = if i % 20 == 0 { 1 } else { 0 };
                 let dy = if i % 3 == 0 { wobble(&mut s) } else { 0 };
                 (2, drift + dy)
             })
@@ -379,17 +356,17 @@ mod tests {
         // the axis.
         let mut rec = LineRecorder::new();
         let lines = vec![
-            vec![(2, 0); 150],
-            vec![(-3, 0); 120],
-            vec![(0, 2); 150],
-            vec![(2, 0); 150],
+            vec![(2, 0); 200],
+            vec![(-3, 0); 150],
+            vec![(0, 2); 200],
+            vec![(2, 0); 200],
         ];
         let results = draw(&mut rec, &lines);
         assert_eq!(results.len(), 4);
         let a = rec.analyze();
-        assert!(a.conclusive);
-        assert!(a.has_snapping);
+        assert_eq!(a.verdict, SnapVerdict::Snapping, "{:?}", a);
         assert_eq!(a.snapped_strokes, 4);
+        assert_eq!(verdict_outcome(a.verdict), TestOutcome::IssueFound);
     }
 
     #[test]
@@ -398,9 +375,10 @@ mod tests {
         let lines: Vec<Vec<(i32, i32)>> = (1..=5).map(|s| freehand(s * 7919)).collect();
         draw(&mut rec, &lines);
         let a = rec.analyze();
-        assert!(a.conclusive, "{:?}", a);
-        assert!(!a.has_snapping, "{:?}", a);
+        assert_eq!(a.verdict, SnapVerdict::NoneSeen, "{:?}", a);
         assert_eq!(a.near_axis_strokes, 5);
+        assert_eq!(rec.usable(), 5);
+        assert_eq!(verdict_outcome(a.verdict), TestOutcome::NoIssues);
     }
 
     #[test]
@@ -411,9 +389,9 @@ mod tests {
         let lines: Vec<Vec<(i32, i32)>> = (0..5).map(|_| vec![(2, 2); 100]).collect();
         draw(&mut rec, &lines);
         let a = rec.analyze();
-        assert!(!a.conclusive);
-        assert!(!a.has_snapping);
+        assert_eq!(a.verdict, SnapVerdict::TooTilted);
         assert_eq!(a.total_strokes, 5);
+        assert_eq!(verdict_outcome(a.verdict), TestOutcome::Inconclusive);
     }
 
     #[test]
@@ -426,7 +404,7 @@ mod tests {
             results[0],
             LineResult::TooShort { events: 10, .. }
         ));
-        assert!(!rec.analyze().conclusive);
+        assert_eq!(rec.analyze().verdict, SnapVerdict::TooFewLines);
     }
 
     #[test]
@@ -456,9 +434,11 @@ mod tests {
     #[test]
     fn test_describe_names_the_verdict() {
         let snapped = stroke_shape(&[(2, 0); 100]).unwrap();
-        assert!(describe(&LineResult::Shape(snapped)).contains("snapped"));
+        assert!(describe(&LineResult::Shape(snapped)).contains("exactly along the axis"));
         let diagonal = stroke_shape(&[(2, 2); 100]).unwrap();
-        assert!(describe(&LineResult::Shape(diagonal)).contains("too diagonal"));
+        assert!(describe(&LineResult::Shape(diagonal)).contains("too tilted"));
+        let short = stroke_shape(&[(2, 0); 60]).unwrap();
+        assert!(describe(&LineResult::Shape(short)).contains("too short"));
         let human = stroke_shape(&freehand(42)).unwrap();
         assert!(describe(&LineResult::Shape(human)).contains("natural wobble"));
     }

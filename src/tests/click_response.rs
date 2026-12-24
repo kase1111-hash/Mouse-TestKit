@@ -176,7 +176,9 @@ pub fn run() -> TestOutcome {
         }
     };
 
-    terminal::grab_device(&mut device);
+    if !terminal::grab_device(&mut device) {
+        return TestOutcome::NoDevice;
+    }
 
     let mut rng = DelayRng::from_entropy();
     let mut results: Vec<ClickResult> = Vec::new();
@@ -203,7 +205,7 @@ pub fn run() -> TestOutcome {
                 let mut read = |wait| input::read_events(&mut device, wait);
                 match run_trial(&mut read, rng.next_delay_ms()) {
                     Trial::Reaction(ms, button) => {
-                        say(&format!("Reaction time: {:.0} ms ({:?})", ms, button));
+                        say(&format!("Reaction time: {:.0} ms ({})", ms, button.label()));
                         results.push(ClickResult {
                             latency_ms: ms,
                             button,

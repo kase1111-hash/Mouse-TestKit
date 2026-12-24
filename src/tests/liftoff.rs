@@ -17,8 +17,8 @@ use super::standard::{self, TestOutcome};
 use crate::terminal;
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind};
 use mouse_testkit::analysis::liftoff::{
-    counts_to_mm, mm_to_counts, Burst, BurstKind, LiftDetector, LiftTally, LiftVerdict,
-    DEFAULT_DPI, JUMP_THRESHOLD_MM, MIN_LIFTS,
+    counts_to_mm, dpi_or_default, mm_to_counts, Burst, BurstKind, LiftDetector, LiftTally,
+    LiftVerdict, DEFAULT_DPI, JUMP_THRESHOLD_MM, MIN_LIFTS,
 };
 use std::io::{self, Write};
 use std::time::{Duration, Instant};
@@ -27,6 +27,27 @@ use std::time::{Duration, Instant};
 use crate::input::{self, MouseEvent};
 #[cfg(target_os = "windows")]
 use crate::input_windows::{self as input, MouseEvent};
+
+/// Ask for the mouse's DPI. None: the user is not sure, or input ended.
+pub fn ask_dpi(why: &str) -> Option<f64> {
+    loop {
+        print!("Enter your mouse's DPI {} [Enter = not sure]: ", why);
+        io::stdout().flush().ok();
+        let mut answer = String::new();
+        if !matches!(io::stdin().read_line(&mut answer), Ok(n) if n > 0) {
+            return None;
+        }
+        if answer.trim().is_empty() {
+            return None;
+        }
+        let dpi = super::dpi::parse_dpi(&answer);
+        if dpi.is_some() {
+            return dpi;
+        }
+        // A typing slip must not count as "not sure"
+        println!("That is not a DPI (50 to 100000, for example 1600 or 1.6k).");
+    }
+}
 
 pub fn run() -> TestOutcome {
     println!("\n=== Lift-Off Jump Test ===");
@@ -42,21 +63,14 @@ pub fn run() -> TestOutcome {
         MIN_LIFTS
     );
 
-    print!("Enter your mouse's DPI so jumps can be measured in mm [Enter = 800]: ");
-    io::stdout().flush().ok();
-    let mut dpi_input = String::new();
-    io::stdin().read_line(&mut dpi_input).ok();
-    let (dpi, dpi_assumed) = match super::dpi::parse_dpi(&dpi_input) {
-        Some(d) => (d, false),
-        None => {
-            println!(
-                "Assuming {:.0} DPI. If your mouse is set differently, the distances below",
-                DEFAULT_DPI
-            );
-            println!("are off by the same factor.");
-            (DEFAULT_DPI, true)
-        }
-    };
+    let (dpi, dpi_assumed) = dpi_or_default(ask_dpi("so jumps can be measured in mm"));
+    if dpi_assumed {
+        println!(
+            "Assuming {:.0} DPI. If your mouse is set differently, the distances below",
+            dpi
+        );
+        println!("are off by the same factor.");
+    }
     println!(
         "Jump threshold: {:.1} mm ({:.0} counts at {:.0} DPI)",
         JUMP_THRESHOLD_MM,
@@ -73,7 +87,9 @@ pub fn run() -> TestOutcome {
         }
     };
 
-    terminal::grab_device(&mut device);
+    if !terminal::grab_device(&mut device) {
+        return TestOutcome::NoDevice;
+    }
 
     // A clean lift sends nothing, so "no jumps" needs proof that this device
     // is the mouse and is connected. This also drops input queued while the
@@ -298,7 +314,7 @@ pub fn run() -> TestOutcome {
 pub fn verdict(tally: &LiftTally, lifts: usize, dpi_assumed: bool) -> (TestOutcome, Vec<String>) {
     let lines = |l: &[&str]| l.iter().map(|s| s.to_string()).collect();
     let jumps = tally.jump_sized_count();
-    match tally.verdict(lifts, MIN_LIFTS) {
+    match tally.test_verdict(lifts) {
         // Without the DPI the counts are no distance: the 63 counts that are
         // 2 mm at the assumed 800 DPI are 0.5 mm at 3200 DPI, which an
         // ordinary set-down can shift the mouse (as in Auto Diagnostics).
@@ -334,19 +350,19 @@ pub fn verdict(tally: &LiftTally, lifts: usize, dpi_assumed: bool) -> (TestOutco
         LiftVerdict::PossibleJumps => {
             let mut l = vec![
                 format!(
-                    "? Possible jumps: {} movements carried the cursor more than {:.1} mm, but {} of them",
-                    jumps,
-                    JUMP_THRESHOLD_MM,
-                    tally.possible.len()
+                    "? Possible jumps: {} movements carried the cursor more than {:.1} mm, but the",
+                    jumps, JUMP_THRESHOLD_MM
                 ),
-                "  started or stopped gently enough to be the hand - for example the mouse landing"
-                    .to_string(),
-                "  while it still slid sideways, or a mouse reporting too rarely to show how it"
-                    .to_string(),
-                "  moved. Set the mouse straight down without sliding it and repeat the test:"
-                    .to_string(),
-                "  if they come back, the lift-off distance (LOD) is likely too high.".to_string(),
+                "  hand could have made them:".to_string(),
             ];
+            l.extend(
+                tally
+                    .why_possible()
+                    .split("; ")
+                    .map(|why| format!("  - {}", why)),
+            );
+            l.push("  Set the mouse straight down without sliding it and repeat the test:".to_string());
+            l.push("  if they come back, the lift-off distance (LOD) is likely too high.".to_string());
             if dpi_assumed {
                 l.push(format!(
                     "  The distances assume {:.0} DPI; at a higher DPI they are shorter.",
@@ -377,13 +393,36 @@ pub fn verdict(tally: &LiftTally, lifts: usize, dpi_assumed: bool) -> (TestOutco
                 ),
             ],
         ),
-        LiftVerdict::Clean => (
-            TestOutcome::NoIssues,
-            vec![format!(
+        LiftVerdict::MovedInLifts => (
+            TestOutcome::Inconclusive,
+            vec![
+                format!(
+                    "? Inconclusive - the cursor moved smoothly {} time(s) in {} lifts.",
+                    tally.hand_movements(),
+                    lifts
+                ),
+                "  Either the mouse was slid on the pad, or its sensor keeps tracking in the air"
+                    .to_string(),
+                "  (lift-off distance too high). Lift it straight up at least 1 cm, keep it still"
+                    .to_string(),
+                "  between lifts and repeat: if the cursor still moves, lower the lift-off distance."
+                    .to_string(),
+            ],
+        ),
+        LiftVerdict::Clean => {
+            let mut l = vec![format!(
                 "✓ No jumps in {} lifts. Lift-off behavior appears normal.",
                 lifts
-            )],
-        ),
+            )];
+            if dpi_assumed {
+                l.push(format!(
+                    "  This assumes {:.0} DPI: at a lower setting, larger jumps than {:.1} mm could have",
+                    DEFAULT_DPI, JUMP_THRESHOLD_MM
+                ));
+                l.push("  passed. Repeat with the mouse's DPI to be sure.".to_string());
+            }
+            (TestOutcome::NoIssues, l)
+        }
     }
 }
 
@@ -440,13 +479,17 @@ mod tests {
         let (outcome, lines) = verdict(&tally(0, 5), 5, false);
         assert_eq!(outcome, TestOutcome::PossibleIssue);
         assert!(lines[0].contains("5 movements"), "{:?}", lines);
-        assert!(lines[0].contains("but 5 of them"), "{:?}", lines);
+        assert!(
+            lines[2].contains("5 came in one or two reports"),
+            "{:?}",
+            lines
+        );
         assert!(lines.join(" ").contains("without sliding"), "{:?}", lines);
         // One jump that no hand could make does not confirm it either, and
         // the text does not say it could have been the hand.
         let (outcome, lines) = verdict(&tally(1, 1), 5, false);
         assert_eq!(outcome, TestOutcome::PossibleIssue);
-        assert!(lines[0].contains("but 1 of them"), "{:?}", lines);
+        assert!(lines[2].contains("- 1 came in"), "{:?}", lines);
         assert_eq!(
             verdict(&tally(0, 1), 5, false).0,
             TestOutcome::PossibleIssue
@@ -456,13 +499,30 @@ mod tests {
     }
 
     #[test]
+    fn test_a_cursor_that_follows_the_lifts_is_not_clean() {
+        let moved = LiftTally {
+            nudges: 2,
+            slides: 1,
+            ..LiftTally::default()
+        };
+        let (outcome, lines) = verdict(&moved, 6, false);
+        assert_eq!(outcome, TestOutcome::Inconclusive);
+        assert!(lines[0].contains("3 time(s) in 6 lifts"), "{:?}", lines);
+        assert!(lines.join(" ").contains("tracking in the air"));
+        assert_eq!(verdict(&moved, 7, false).0, TestOutcome::NoIssues);
+    }
+
+    #[test]
     fn test_jumps_at_an_assumed_dpi_are_not_a_problem_found() {
         // Enter at the DPI prompt, a 3200 DPI mouse: two 0.6 mm set-down
         // shifts read as 2.4 mm jumps at 800 DPI
         let (outcome, lines) = verdict(&tally(2, 0), 6, true);
         assert_eq!(outcome, TestOutcome::Inconclusive);
         assert!(lines.join(" ").contains("assumed 800 DPI"), "{:?}", lines);
-        assert_eq!(verdict(&tally(0, 0), 6, true).0, TestOutcome::NoIssues);
+        let (outcome, lines) = verdict(&tally(0, 0), 6, true);
+        assert_eq!(outcome, TestOutcome::NoIssues);
+        assert!(lines.join(" ").contains("lower setting"), "{:?}", lines);
+        assert_eq!(verdict(&tally(0, 0), 6, false).1.len(), 1);
         let (outcome, lines) = verdict(&tally(0, 2), 6, true);
         assert_eq!(outcome, TestOutcome::PossibleIssue);
         assert!(lines.join(" ").contains("assume 800 DPI"), "{:?}", lines);

@@ -10,13 +10,11 @@
 //! [`crate::analysis::polling::is_saturated_pair`]) and that are not the
 //! small reports of a hand slowing to a brief stop (see
 //! [`MIN_RELATIVE_REPORT_SIZE`]), compares them against the median of such
-//! intervals, and counts each interval exactly once. The same rule finds
-//! freezes: gaps longer than a poll between two such reports after which
-//! the held-back movement arrives at once (see [`is_freeze`]), or after
-//! which the reports go on at full speed with the movement lost, which no
-//! hand can do (see [`is_dropout`]). Reports pinned at the largest value
-//! the report format holds are counted apart (see [`ClipCheck`]): that is
-//! movement lost at high speed, not late reports.
+//! intervals, and counts each interval exactly once. Gaps longer than a
+//! poll are the hand stopping or a freeze, told apart by the reports around
+//! them (see [`judge_gap`]). Reports pinned at the largest value the report
+//! format holds are counted apart (see [`ClipCheck`]): that is movement lost
+//! at high speed, not late reports.
 //!
 //! [`analyze_stutter`] is the older deviation-from-mean classifier for a plain
 //! list of intervals. It knows nothing about pauses or slow movement and is
@@ -24,9 +22,11 @@
 
 use std::collections::VecDeque;
 
+use crate::analysis::liftoff::HAND_ACCEL;
 use crate::analysis::polling::{
-    batched_delivery, is_saturated_pair, is_saturated_report, median_in_place, Batching,
-    BATCH_GAP_MS, MAX_POLL_INTERVAL_MS, MIN_SATURATED_COUNTS,
+    delivered_note, is_saturated_pair, median_in_place, read_rate, usb_nominal_rate, Batching,
+    DeliveredStats, FastInterval, Shortfall, BATCH_GAP_MS, MAX_POLL_INTERVAL_MS,
+    MIN_EVENT_PERIOD_MS, MIN_SATURATED_COUNTS,
 };
 
 /// Default stutter threshold as a multiple of the median report interval.
@@ -56,38 +56,36 @@ pub const MIN_STUTTER_GAP_MS: f64 = 2.5;
 /// (it carries the counts of the missed polls).
 pub const MIN_RELATIVE_REPORT_SIZE: f64 = 0.25;
 
-/// Longest gap (ms) judged as a freeze (see [`is_freeze`]). A longer one is
+/// Longest gap (ms) judged as a freeze (see [`judge_gap`]). A longer one is
 /// left as a pause: the cursor stopping for over a second is plain to see
-/// without a test, and Auto Diagnostics notes such pauses separately.
+/// without a test. Auto Diagnostics, where the user was told to keep
+/// moving, judges longer ones too.
 pub const MAX_FREEZE_MS: f64 = 1000.0;
 
-/// The report after a freeze carries at least this many median reports'
-/// worth of counts (see [`is_freeze`]).
-pub const FREEZE_CARRY_REPORTS: f64 = 3.0;
+/// ... and the longest gap (ms) Auto Diagnostics judges as one. There the
+/// user was told to keep moving, so a stop of a second or two is not
+/// expected, and a link that drops out for that long is a worse fault than
+/// a short one. The Stutter test runs while the user does as they please.
+pub const MAX_JUDGED_GAP_MS: f64 = 3000.0;
 
-/// Whether a gap between two reports of a saturated pair or a
-/// [`turned_gap`], longer than [`MAX_POLL_INTERVAL_MS`] and at most
-/// [`MAX_FREEZE_MS`], is a freeze: the reports stopped while the hand kept
-/// moving, as when a wireless link, a hub or a cable drops out. A hand
-/// circling through the gap turns, and the movement held back is the chord
-/// of the arc missed, which can point well away from the report before.
-///
-/// `smaller` is the size (counts) of the smaller of the two reports, `after`
-/// the size of the report after the gap, and `median_size` the median report
-/// size of fast movement. The mouse keeps counting while its reports cannot
-/// get through and sends the held-back movement once they can, so the
-/// report after a freeze carries the movement of the missed polls (at least
-/// [`FREEZE_CARRY_REPORTS`] median reports; the cursor freezes, then jumps).
-/// A hand that stops and starts again sends nothing for the pause and then
-/// an ordinary report, even when it stops within a poll or two, as a slow
-/// hand often does at 125-250 Hz; a mouse lifted while moving does not count
-/// at all while it is in the air. Neither is a freeze.
-pub fn is_freeze(interval_ms: f64, smaller: f64, after: f64, median_size: f64) -> bool {
-    interval_ms > MAX_POLL_INTERVAL_MS
-        && interval_ms <= MAX_FREEZE_MS
-        && smaller >= MIN_RELATIVE_REPORT_SIZE * median_size
-        && after >= FREEZE_CARRY_REPORTS * median_size
-}
+/// The report after a freeze that held the movement back carries at least
+/// this many poll periods' worth of it...
+pub const FREEZE_CARRY_REPORTS: f64 = 3.0;
+/// ... or the first two do this many: a report that was waiting to be sent
+/// when the link dropped out goes first, and the catch-up follows it.
+const FREEZE_CARRY_TWO: f64 = 4.0;
+/// ... or this many reports in a row sit at the largest value the format
+/// can carry, the first already faster than the hand was cruising (this
+/// many times): the held-back movement did not fit into one report.
+const PINNED_CATCH_UP: usize = 3;
+const PINNED_CATCH_UP_SPEED: f64 = 1.2;
+
+/// Held-back movement is at least this share of what the hand covers in the
+/// whole gap at its usual speed. A battery mouse whose sensor rests looks
+/// at the surface only every 20-100 ms once it has lain still for a quarter
+/// of a second, and then also sends a first report many polls large: less
+/// than a third of the gap.
+const MIN_CARRIED_SHARE: f64 = 0.4;
 
 /// A hand needs at least this long (ms) to bring the mouse from its brisk
 /// cruising speed to rest, or from rest back up to it. Muscle force builds
@@ -96,164 +94,421 @@ pub fn is_freeze(interval_ms: f64, smaller: f64, after: f64, median_size: f64) -
 /// a slow 5 cm/s from rest (and as long to lose it).
 pub const MIN_HAND_RAMP_MS: f64 = 4.0;
 
-/// [`is_dropout`] is only judged when a hand's slow-down or speed-up spans
-/// at least this many polls ([`MIN_HAND_RAMP_MS`] at 1 kHz and up). Then at
-/// least one of the last two reports before a stop, and of the first two
-/// after it, is clearly smaller than the reports of steady movement. At
-/// 125-500 Hz a hand can stop within a poll or two, so the reports either
-/// side of a stop can be full-size.
+/// When a hand's slow-down or speed-up spans at least this many polls
+/// ([`MIN_HAND_RAMP_MS`] at 1 kHz and up), the reports next to a stop are
+/// clearly smaller than the reports of steady movement. At 125-500 Hz a
+/// hand can stop within a poll or two, so the reports either side of a stop
+/// can be full-size: whether it did depends on the speed it had to lose.
 const RAMP_POLLS: f64 = 3.0;
 
-/// Two consecutive reports holding at least this share of two median
-/// reports of fast movement were sent at cruising speed (see
-/// [`is_dropout`]). Taken over two reports, because the counts of one
-/// report are rounded down and the remainder goes into the next: at a few
-/// counts a poll single reports vary by a third.
+/// The speed next to a gap is taken over this long (ms), and at least two
+/// reports: the counts of one report are rounded down and the remainder
+/// goes into the next, so at a few counts a poll single reports vary by a
+/// third.
+const EDGE_MS: f64 = 3.0;
+
+/// The mouse was still at cruising speed next to a gap when it moved at
+/// least this share of its usual speed there...
 pub const FULL_SPEED_SIZE: f64 = 0.75;
 
-/// ... and neither report is smaller than this share of the median (a
-/// large report followed by a small one is a hand slowing down).
+/// ... and the report right at the gap is no smaller than this share of the
+/// median (a large report followed by a small one is a hand slowing down).
 const MIN_EDGE_SIZE: f64 = 0.5;
 
-/// The four reports around a gap between the two reports of a saturated
-/// pair: the two before the gap and the two after it, each pair also
-/// saturated (see [`GapEdgeTracker`]).
+/// More acceleration (m/s^2) than any hand gives a mouse, to stop it or to
+/// set off: one that brakes as hard as it can comes to about one and a half
+/// times [`HAND_ACCEL`].
+const HARDEST_ACCEL: f64 = 2.0 * HAND_ACCEL;
+
+/// ... and the share of the usual speed the mouse must still have next to a
+/// gap for that to be asked at all. The last bit of an ordinary stop is
+/// slower, and would look hard with a DPI given too low.
+const CUT_OFF_SPEED: f64 = 0.3;
+
+/// A battery mouse that lay still for this long (ms) can look at the surface
+/// so rarely that its next report holds the start of the movement (see
+/// [`MIN_CARRIED_SHARE`]).
+const SENSOR_RESTS_AFTER_MS: f64 = 250.0;
+
+/// Reports kept either side of a gap: up to this long (ms) and this many.
+const GAP_WINDOW_MS: f64 = MAX_POLL_INTERVAL_MS;
+const GAP_WINDOW_REPORTS: usize = 128;
+
+/// A gap longer than a poll ([`MAX_POLL_INTERVAL_MS`]) with the motion
+/// reports `(time_ms, dx, dy)` just before and after it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Gap {
+    /// From the last report before it to the first after it (ms).
+    pub ms: f64,
+    /// Number of the report that ended it, from 0.
+    pub index: usize,
+    before: Vec<(f64, i32, i32)>,
+    after: Vec<(f64, i32, i32)>,
+}
+
+impl Gap {
+    /// Reports right after the gap that hold the most the format can carry.
+    fn pinned_run(&self) -> &[(f64, i32, i32)] {
+        let run = self.after.iter().take_while(|r| is_pinned(r.1, r.2));
+        &self.after[..run.count()]
+    }
+}
+
+/// Collects the reports around each gap longer than a poll and at most
+/// `limit_ms`, for [`judge_gap`]. Feed it every motion report.
+#[derive(Debug, Clone)]
+pub struct GapTracker {
+    limit_ms: f64,
+    reports: usize,
+    /// The latest reports, back to the last gap.
+    recent: VecDeque<(f64, i32, i32)>,
+    /// A gap waiting for the reports after it.
+    open: Option<Gap>,
+}
+
+impl GapTracker {
+    pub fn new(limit_ms: f64) -> Self {
+        Self {
+            limit_ms,
+            reports: 0,
+            recent: VecDeque::new(),
+            open: None,
+        }
+    }
+
+    /// Record a motion report (time in ms). Returns a gap once enough of
+    /// the reports after it are known.
+    pub fn feed(&mut self, t: f64, dx: i32, dy: i32) -> Option<Gap> {
+        let index = self.reports;
+        self.reports += 1;
+        let interval = self.recent.back().map(|last| t - last.0);
+        let mut done = None;
+        if let Some(ms) = interval.filter(|&ms| ms > MAX_POLL_INTERVAL_MS) {
+            done = self.open.take();
+            let before = std::mem::take(&mut self.recent).into();
+            self.open = (ms <= self.limit_ms).then(|| Gap {
+                ms,
+                index,
+                before,
+                after: Vec::new(),
+            });
+        }
+        if let Some(gap) = &mut self.open {
+            gap.after.push((t, dx, dy));
+            let elapsed = t - gap.after[0].0;
+            let catching_up = gap.pinned_run().len() == gap.after.len();
+            if gap.after.len() >= GAP_WINDOW_REPORTS || (elapsed >= GAP_WINDOW_MS && !catching_up) {
+                done = self.open.take();
+            }
+        }
+        self.recent.push_back((t, dx, dy));
+        while self.recent.len() > GAP_WINDOW_REPORTS
+            || self.recent.front().is_some_and(|r| t - r.0 > GAP_WINDOW_MS)
+        {
+            self.recent.pop_front();
+        }
+        done
+    }
+
+    /// The gap still waiting for reports, when no more will come.
+    pub fn finish(&mut self) -> Option<Gap> {
+        self.open.take()
+    }
+
+    /// Reports were lost before the next one: the time to it is no gap.
+    pub fn break_continuity(&mut self) {
+        self.recent.clear();
+    }
+}
+
+/// How the mouse reports while it moves fast, to compare the reports around
+/// a gap with (see [`judge_gap`]).
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct GapEdges {
-    /// The gap (ms): from the last report before it to the first after it.
-    pub gap_ms: f64,
-    /// Sizes (counts) of the two reports before the gap and of the two
-    /// after it, in time order.
-    pub sizes: [f64; 4],
-    /// Intervals (ms) between the two reports before the gap and between
-    /// the two after it.
-    pub edge_ms: [f64; 2],
+pub struct Pace {
+    /// Median interval (ms) between reports, or deliveries when batched.
+    period_ms: f64,
+    /// Median size (counts) of a report.
+    report_size: f64,
+    /// Average interval (ms) per report.
+    report_ms: f64,
+    batched: bool,
+    /// Reports that arrive back to back can be one delivery of a Bluetooth
+    /// mouse, which makes one at a time while the link is up but sends all
+    /// it has after an outage. A USB port gives one per poll.
+    bursts: bool,
+    /// Counts per inch, if known.
+    dpi: Option<f64>,
 }
 
-/// Whether a gap longer than [`MAX_POLL_INTERVAL_MS`] and at most
-/// [`MAX_FREEZE_MS`] is a dropout that lost the movement: the reports
-/// stopped while the mouse moved at full speed, and went on at full speed
-/// (in any direction, see [`turned_gap`]).
-///
-/// `period_ms` is the poll period (the median interval of fast movement) and
-/// `median_size` the median report size of fast movement. The two reports
-/// before the gap and the two after it each move at least [`FULL_SPEED_SIZE`]
-/// of the median per poll, each pair one poll apart. A hand cannot do that: it
-/// slows down before it stops and speeds up again after it, over at least
-/// [`MIN_HAND_RAMP_MS`], which shows in those reports once the poll period
-/// is short enough ([`RAMP_POLLS`]). A link that drops reports without
-/// sending their movement later, or a sensor that loses track of the
-/// surface, does exactly that (see [`is_freeze`] for a mouse that holds the
-/// movement back instead). A mouse lifted while moving fast and set down
-/// still moving looks the same.
-///
-/// "One poll apart" is at least half a poll: reports that stopped reaching
-/// the program while the computer was busy (Raw Input is stamped when the
-/// program receives it) arrive back to back once it catches up, carrying
-/// all their movement. That is a stall of the computer, not of the mouse.
-pub fn is_dropout(edges: &GapEdges, period_ms: f64, median_size: f64) -> bool {
-    let one_poll = |ms: f64| ms >= 0.5 * period_ms && ms < 2.0 * period_ms;
-    period_ms > 0.0
-        && period_ms * RAMP_POLLS <= MIN_HAND_RAMP_MS
-        && edges.gap_ms > MAX_POLL_INTERVAL_MS
-        && edges.gap_ms <= MAX_FREEZE_MS
-        && edges
-            .sizes
-            .iter()
-            .all(|&size| size >= MIN_EDGE_SIZE * median_size)
-        && edges
-            .sizes
-            .chunks(2)
-            .all(|pair| pair[0] + pair[1] >= 2.0 * FULL_SPEED_SIZE * median_size)
-        && edges.edge_ms.iter().all(|&ms| one_poll(ms))
-}
-
-/// Whether two consecutive motion reports that do not point the same way
-/// are still a gap to judge with [`is_dropout`] and [`is_freeze`]: longer
-/// than a poll, and both large enough to show the mouse moving. What no hand
-/// can do is stop and set off again without slowing down and speeding up,
-/// whichever way it sets off; and a hand circling once a second keeps
-/// turning through a dropout, by 90 degrees in a quarter of a second.
-pub fn turned_gap(prev: (i32, i32), next: (i32, i32), interval_ms: f64) -> bool {
-    interval_ms > MAX_POLL_INTERVAL_MS
-        && is_saturated_report(prev.0, prev.1)
-        && is_saturated_report(next.0, next.1)
-}
-
-/// Collects the reports around each gap longer than a poll, for
-/// [`is_dropout`]. Feed it every saturated pair of consecutive motion
-/// reports and every [`turned_gap`], numbered by the later report.
-///
-/// Reports are matched by number, so a pair that is not fed (not saturated,
-/// or after a reset of the caller's previous report) breaks the chain
-/// instead of joining reports that were not neighbours.
-#[derive(Debug, Clone, Default)]
-pub struct GapEdgeTracker {
-    /// The last pair no longer than a poll: number of its later report, size
-    /// of its earlier one and its interval (ms).
-    last_pair: Option<(usize, f64, f64)>,
-    /// A gap waiting for the pair after it: number of the report that ended
-    /// the gap, and the edges known so far.
-    open: Option<(usize, GapEdges)>,
-}
-
-impl GapEdgeTracker {
-    pub fn new() -> Self {
-        Self::default()
+impl Pace {
+    /// From the intervals of fast movement and the size of the report that
+    /// ended each, and the median interval between reports, or deliveries
+    /// when they arrive batched.
+    pub fn new(
+        fast: impl Iterator<Item = FastInterval>,
+        period_ms: f64,
+        batched: bool,
+        dpi: Option<f64>,
+    ) -> Option<Self> {
+        let (ms, mut sizes): (Vec<f64>, Vec<f64>) = fast.map(|i| (i.ms, i.size)).unzip();
+        let report_ms = ms.iter().sum::<f64>() / ms.len().max(1) as f64;
+        let report_size = median_in_place(&mut sizes)?;
+        (period_ms > 0.0 && report_ms > 0.0).then_some(Self {
+            period_ms,
+            report_size,
+            report_ms,
+            batched,
+            bursts: batched
+                || (period_ms >= MIN_EVENT_PERIOD_MS
+                    && usb_nominal_rate(1000.0 / period_ms).is_none()),
+            dpi,
+        })
     }
 
-    /// Record that motion reports `index - 1` and `index`, `interval_ms`
-    /// apart, holding `before` and `after` counts, form a saturated pair.
-    /// Returns a gap whose four reports are now known, with the number of the
-    /// report that ended it.
-    pub fn pair(
-        &mut self,
-        index: usize,
-        interval_ms: f64,
-        before: f64,
-        after: f64,
-    ) -> Option<(usize, GapEdges)> {
-        if interval_ms <= MAX_POLL_INTERVAL_MS {
-            let done =
-                self.open
-                    .take()
-                    .filter(|&(gap, _)| gap + 1 == index)
-                    .map(|(gap, mut edges)| {
-                        edges.sizes[3] = after;
-                        edges.edge_ms[1] = interval_ms;
-                        (gap, edges)
-                    });
-            self.last_pair = Some((index, before, interval_ms));
-            done
+    /// Usual speed, in counts per ms.
+    fn speed(&self) -> f64 {
+        self.report_size / self.report_ms
+    }
+
+    /// Reports next to a gap the speed there is taken over.
+    fn edge_reports(&self) -> usize {
+        let polls = (EDGE_MS / self.period_ms).ceil().max(2.0);
+        (polls * self.period_ms / self.report_ms).round().max(2.0) as usize
+    }
+
+    /// Whether the speed at which `edge`, the reports next to a gap,
+    /// covered the surface was the hand's usual one. `nearest` is the report
+    /// right at the gap.
+    fn at_full_speed(&self, edge: &[(f64, i32, i32)], nearest: usize) -> bool {
+        let (Some(first), Some(last)) = (edge.first(), edge.last()) else {
+            return false;
+        };
+        let counts: f64 = edge.iter().map(size).sum();
+        // Reports delivered together were made a sample period apart: how
+        // much each holds shows the speed, not when they arrived
+        let ms = if self.batched {
+            edge.len() as f64 * self.report_ms
         } else {
-            self.open = self
-                .last_pair
-                .filter(|&(i, ..)| i + 1 == index && interval_ms <= MAX_FREEZE_MS)
-                .map(|(_, first, edge_ms)| {
-                    let edges = GapEdges {
-                        gap_ms: interval_ms,
-                        sizes: [first, before, after, 0.0],
-                        edge_ms: [edge_ms, 0.0],
-                    };
-                    (index, edges)
-                });
-            self.last_pair = None;
-            None
+            last.0 - first.0 + self.report_ms
+        };
+        edge.len() >= self.edge_reports()
+            && counts >= FULL_SPEED_SIZE * self.speed() * ms
+            && (self.edge_reports() > 4 || size(&edge[nearest]) >= MIN_EDGE_SIZE * self.report_size)
+    }
+
+    /// The movement of `edge`, the reports next to a gap, for
+    /// [`Self::cut_off`]: seconds from its first report to its last, and
+    /// metres per count. `None` when it does not show one movement at speed
+    /// right up to the gap (`nearest` is the report there): a small report
+    /// after faster ones is a mouse that stopped by itself, against an
+    /// obstacle for example.
+    fn edge_movement(&self, edge: &[(f64, i32, i32)], nearest: usize) -> Option<(f64, f64)> {
+        let (first, last, dpi) = (edge.first()?, edge.last()?, self.dpi?);
+        // Reports stamped closer than a poll were still made a poll apart
+        let polls = (edge.len() - 1) as f64;
+        let ms = (last.0 - first.0).max(polls * self.report_ms);
+        let counts: f64 = edge.iter().map(size).sum();
+        let moving = counts >= CUT_OFF_SPEED * self.speed() * (ms + self.report_ms)
+            && size(&edge[nearest]) >= MIN_EDGE_SIZE * counts / edge.len() as f64;
+        (!self.batched && edge.len() >= self.edge_reports() && moving)
+            .then_some((ms / 1000.0, 0.0254 / dpi))
+    }
+
+    /// Whether the mouse moved too fast just `before` a gap of `gap_ms` and
+    /// just `after` it for a hand that came to rest in between, known from
+    /// the DPI. This needs no usual speed to compare with, which a hand that
+    /// sweeps from side to side seldom has.
+    ///
+    /// At [`HARDEST_ACCEL`] a hand gets `a t^2 / 2` far in the time `t` it
+    /// takes to stop or to set off. The movement ends (or began) up to a
+    /// count away from what the report next to the gap shows.
+    fn cut_off(&self, before: &[(f64, i32, i32)], gap_ms: f64, after: &[(f64, i32, i32)]) -> bool {
+        let (Some((stop_secs, count)), Some((start_secs, _))) = (
+            self.edge_movement(before, before.len().saturating_sub(1)),
+            self.edge_movement(after, 0),
+        ) else {
+            return false;
+        };
+        let metres = |reports: &[(f64, i32, i32)]| reports.iter().map(size).sum::<f64>() * count;
+        let unseen = std::f64::consts::SQRT_2 * count;
+        let unseen_secs = (2.0 * unseen / HARDEST_ACCEL).sqrt();
+        let reach = |secs: f64| HARDEST_ACCEL * secs * secs / 2.0;
+        if metres(&before[1..]) <= reach(stop_secs + unseen_secs) {
+            return false;
+        }
+        if gap_ms <= SENSOR_RESTS_AFTER_MS {
+            // The first report came within a poll of the first count
+            let secs = start_secs + self.period_ms / 1000.0 + unseen_secs;
+            metres(after) - unseen > reach(secs)
+        } else {
+            // It may hold the start of the movement: that far to get up to
+            // speed in
+            let speed = (2.0 * HARDEST_ACCEL * (metres(&after[..1]) + unseen)).sqrt();
+            metres(&after[1..]) - unseen > speed * start_secs + reach(start_secs)
         }
     }
 
-    /// Forget the gap ended by report `index` (it was already judged).
-    pub fn cancel(&mut self, index: usize) {
-        if self.open.is_some_and(|(gap, _)| gap == index) {
-            self.open = None;
+    /// Whether no hand can go from [`FULL_SPEED_SIZE`] of the usual speed,
+    /// averaged over the reports next to a gap, to a stop by the end of
+    /// them (or the other way round): its force builds up too slowly to
+    /// hide within so few polls, or the DPI is known and it would take more
+    /// than [`HAND_ACCEL`].
+    pub fn no_hand_stops_so_fast(&self) -> bool {
+        if !self.batched && self.period_ms * RAMP_POLLS <= MIN_HAND_RAMP_MS {
+            return true;
         }
+        self.dpi.is_some_and(|dpi| {
+            let metres_per_sec = FULL_SPEED_SIZE * self.speed() * 1000.0 / dpi * 0.0254;
+            let secs = self.edge_reports() as f64 * self.report_ms / 1000.0;
+            2.0 * metres_per_sec / secs > HAND_ACCEL
+        })
     }
 }
 
-/// Largest |dx| or |dy| a mouse report can carry with 8-bit, 12-bit (used by
-/// many wireless receivers) and 16-bit motion fields. A signed field also
-/// reaches one more on the negative side (-128, -2048, -32768).
-pub const REPORT_LIMITS: [i32; 3] = [127, 2047, 32767];
+fn size(report: &(f64, i32, i32)) -> f64 {
+    (report.1 as f64).hypot(report.2 as f64)
+}
+
+/// What the reports around a gap say about it (see [`judge_gap`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GapKind {
+    /// A freeze that held the movement back: it arrived all at once.
+    CaughtUp,
+    /// A freeze that lost the movement: the reports went on without it.
+    Lost,
+    /// One or the other, or a hand that stopped and set off abruptly.
+    Abrupt,
+    /// Too abrupt for a hand, but slower than its usual speed: a freeze, or
+    /// the mouse lifted and set down again in a stroke that had not ended.
+    CutOff,
+    /// The hand slowed down or set off gently, as every hand does.
+    Stop,
+}
+
+/// Judge a gap of over [`MAX_POLL_INTERVAL_MS`] in the reports: a freeze (a
+/// wireless link, a hub or a cable dropping out, a sensor losing track of
+/// the surface), or the hand stopping.
+///
+/// A mouse whose link drops out while it moves was at full speed in the
+/// last report before the gap. Afterwards either the movement held back
+/// arrives within a report or two (the cursor freezes, then jumps), as much
+/// as the hand covers in such a gap, or, when the hand circles through it,
+/// the chord of the arc missed. Or the reports go on at full speed with the
+/// movement lost (in any direction).
+///
+/// A hand slows down before it stops and speeds up again after it. Whether
+/// that shows depends on the poll period and the speed (see
+/// [`Pace::no_hand_stops_so_fast`]); where it need not, a gap with full
+/// speed on both sides is [`GapKind::Abrupt`]: a freeze or a hard stop. A
+/// mouse lifted while moving fast and set down still moving loses the
+/// movement in between and looks like [`GapKind::Lost`].
+///
+/// With the DPI, a gap that no hand can have made is found at any speed (see
+/// [`Pace::cut_off`]). Below the usual one it is [`GapKind::CutOff`] unless
+/// the movement was held back: whoever runs out of mouse pad lifts the mouse
+/// while the stroke slows down.
+///
+/// Reports that stopped reaching the program while the computer was busy
+/// (Raw Input is stamped when the program receives it) arrive back to back
+/// once it catches up, each with its own movement. That is a stall of the
+/// computer, not of the mouse.
+pub fn judge_gap(gap: &Gap, pace: &Pace) -> GapKind {
+    let n = pace.edge_reports();
+    let before = &gap.before[gap.before.len().saturating_sub(n)..];
+    let after = &gap.after[..n.min(gap.after.len())];
+    let held_up = !pace.bursts
+        && after[after.len() - 1].0 - after[0].0 < 0.5 * (n - 1) as f64 * pace.report_ms;
+    let was_fast = pace.at_full_speed(before, before.len().saturating_sub(1));
+    if !held_up && pace.cut_off(before, gap.ms, after) {
+        let going = after[1..].iter().map(size).sum::<f64>() / (after.len() - 1) as f64;
+        return if size(&after[0]) > FREEZE_CARRY_REPORTS * going {
+            GapKind::CaughtUp
+        } else if was_fast && pace.at_full_speed(after, 0) {
+            GapKind::Lost
+        } else {
+            GapKind::CutOff
+        };
+    }
+    if !was_fast {
+        return GapKind::Stop;
+    }
+    let certain = pace.no_hand_stops_so_fast();
+
+    // What arrives in the first poll period after the gap, and in the first
+    // two: whole deliveries, or reports
+    let start = gap.after[0].0;
+    let delivery = |from: usize| {
+        let mut end = from + 1;
+        while pace.bursts
+            && end < gap.after.len()
+            && gap.after[end].0 - gap.after[end - 1].0 <= BATCH_GAP_MS
+        {
+            end += 1;
+        }
+        end.min(gap.after.len())
+    };
+    let first = delivery(0);
+    let second = match gap.after.get(first) {
+        Some(next) if next.0 - start < 2.5 * pace.period_ms => delivery(first),
+        _ => first,
+    };
+    let counts = |to: usize| gap.after[..to].iter().map(size).sum::<f64>();
+    let per_period = pace.speed() * pace.period_ms;
+    let pinned = gap.pinned_run().len();
+    let arrived = if pinned >= PINNED_CATCH_UP
+        && size(&gap.after[0]) >= PINNED_CATCH_UP_SPEED * pace.report_size
+    {
+        Some(pinned)
+    } else if counts(first) >= FREEZE_CARRY_REPORTS * per_period {
+        Some(first)
+    } else if counts(second) >= FREEZE_CARRY_TWO * per_period {
+        Some(second)
+    } else {
+        None
+    };
+    if let Some(end) = arrived {
+        // The chord of an arc between half a turn and a whole one points
+        // back against the way the hand is moving by then
+        let sum = |reports: &[(f64, i32, i32)]| {
+            reports
+                .iter()
+                .fold((0.0, 0.0), |(x, y), r| (x + r.1 as f64, y + r.2 as f64))
+        };
+        let next = (end + n).min(gap.after.len());
+        let (jump, going) = (sum(&gap.after[..end]), sum(&gap.after[end..next]));
+        let backwards = jump.0 * going.0 + jump.1 * going.1 < 0.0;
+        let enough = counts(end) >= MIN_CARRIED_SHARE * pace.speed() * gap.ms;
+        return if certain || enough || backwards {
+            GapKind::CaughtUp
+        } else {
+            GapKind::Abrupt
+        };
+    }
+    match pace.at_full_speed(after, 0) && !held_up {
+        true if certain => GapKind::Lost,
+        true => GapKind::Abrupt,
+        false => GapKind::Stop,
+    }
+}
+
+/// Largest |dx| or |dy| a mouse report can carry with 8-bit, 9-bit (the
+/// PS/2 port), 12-bit (used by many wireless receivers) and 16-bit motion
+/// fields. A signed field also reaches one more on the negative side (-128,
+/// -256, -2048, -32768).
+pub const REPORT_LIMITS: [i32; 4] = [127, 255, 2047, 32767];
+
+/// Whether an axis holds exactly the `limit` of a report format. Firmware
+/// that clamps usually stops at `-limit` on the negative side.
+fn at_limit(limit: i32, dx: i32, dy: i32) -> bool {
+    [dx, dy]
+        .iter()
+        .any(|&v| v == limit || v == -limit || v == -limit - 1)
+}
+
+/// ... of any report format.
+fn is_pinned(dx: i32, dy: i32) -> bool {
+    REPORT_LIMITS.iter().any(|&limit| at_limit(limit, dx, dy))
+}
 
 /// Clipping is reported once at least this many fast reports...
 const MIN_CLIPPED_REPORTS: usize = 10;
@@ -266,6 +521,12 @@ const MIN_CLIPPED_SHARE: f64 = 0.02;
 /// the neighbouring values too, and sometimes past the limit.
 const CLIP_PILE_UP: f64 = 4.0;
 const CLIP_BAND: i64 = 8;
+
+/// A mouse whose reports run full below this speed (cm/s) cuts everyday
+/// movement short: its DPI is set too high for them. Above it, clipping is
+/// only what a mouse with small reports (most office mice) does when it is
+/// moved quickly.
+const EVERYDAY_CM_PER_S: f64 = 30.0;
 
 /// Fast reports pinned at a report format's limit (see [`ClipCheck`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -280,6 +541,57 @@ pub struct Clipping {
 }
 
 impl Clipping {
+    /// What to do about it at a report rate of `hz`. A PS/2 port asks 100 or
+    /// 200 times a second and no mouse software changes that.
+    pub fn advice(&self, hz: Option<f64>) -> &'static str {
+        let ps2 = |hz: f64| (hz - 100.0).abs() < 5.0 || (hz - 200.0).abs() < 10.0;
+        if self.limit == 255 || hz.is_some_and(ps2) {
+            "Lower the DPI: each report then holds fewer counts."
+        } else {
+            "Lower the DPI, or raise the polling rate if the mouse allows it (both make each report smaller)."
+        }
+    }
+
+    /// Speed along one axis (cm/s) at which the reports are full, for a
+    /// mouse set to `dpi` that sends `reports_per_s`.
+    pub fn full_at_cm_per_s(&self, dpi: f64, reports_per_s: f64) -> f64 {
+        f64::from(self.limit) * reports_per_s / dpi.max(1.0) * 2.54
+    }
+
+    /// Whether everyday movement is cut short. Without the DPI that is not
+    /// known, and small reports alone are no fault.
+    pub fn is_problem(&self, dpi: Option<f64>, reports_per_s: Option<f64>) -> bool {
+        dpi.zip(reports_per_s)
+            .is_some_and(|(dpi, hz)| self.full_at_cm_per_s(dpi, hz) < EVERYDAY_CM_PER_S)
+    }
+
+    /// What was seen, how fast that is and what to do.
+    pub fn text(&self, dpi: Option<f64>, reports_per_s: Option<f64>) -> String {
+        let speed = match (dpi, reports_per_s) {
+            (Some(dpi), Some(hz)) => format!(
+                " At {:.0} DPI and {:.0} reports a second that is reached at about {:.0} cm/s; quick hand movements are 50-100 cm/s.",
+                dpi,
+                hz,
+                self.full_at_cm_per_s(dpi, hz)
+            ),
+            (None, Some(hz)) => format!(
+                " With {:.0} reports a second that is reached at about {:.0} cm/s if the mouse is set to 800 DPI, and at half that speed at 1600 DPI; quick hand movements are 50-100 cm/s.",
+                hz,
+                self.full_at_cm_per_s(800.0, hz)
+            ),
+            (_, None) => String::new(),
+        };
+        format!(
+            "{} of {} fast reports ({:.0}%) held exactly {} counts on one axis, the most one report of this mouse can carry. Movement faster than that is lost or sent late, so quick movements come up short or lag.{} This is a limit of the mouse's settings and report format, not a defect, and is not counted as stutter. {}",
+            self.pinned,
+            self.fast_reports,
+            self.percent(),
+            self.limit,
+            speed,
+            self.advice(reports_per_s)
+        )
+    }
+
     pub fn percent(&self) -> f64 {
         self.pinned as f64 / self.fast_reports.max(1) as f64 * 100.0
     }
@@ -299,9 +611,9 @@ pub struct ClipCheck {
     highest: i64,
     lowest: i64,
     /// Per limit: fast reports with an axis at the limit...
-    at_limit: [usize; 3],
+    at_limit: [usize; REPORT_LIMITS.len()],
     /// ... and fast reports whose larger axis lies just below it.
-    below_limit: [usize; 3],
+    below_limit: [usize; REPORT_LIMITS.len()],
 }
 
 impl ClipCheck {
@@ -310,23 +622,32 @@ impl ClipCheck {
     }
 
     pub fn feed(&mut self, dx: i32, dy: i32) {
-        let (dx, dy) = (i64::from(dx), i64::from(dy));
-        self.highest = self.highest.max(dx).max(dy);
-        self.lowest = self.lowest.min(dx).min(dy);
-        let larger = dx.abs().max(dy.abs());
+        let (x, y) = (i64::from(dx), i64::from(dy));
+        self.highest = self.highest.max(x).max(y);
+        self.lowest = self.lowest.min(x).min(y);
+        let larger = x.abs().max(y.abs());
         if larger < i64::from(MIN_SATURATED_COUNTS) {
             return;
         }
         self.fast_reports += 1;
         for (k, &limit) in REPORT_LIMITS.iter().enumerate() {
-            let limit = i64::from(limit);
-            // A signed field holds -(limit + 1)..=limit; firmware that
-            // clamps usually stops at -limit
-            let pinned = |v: i64| v == limit || v == -limit || v == -limit - 1;
-            if pinned(dx) || pinned(dy) {
+            if at_limit(limit, dx, dy) {
                 self.at_limit[k] += 1;
-            } else if (limit - CLIP_BAND..limit).contains(&larger) {
+            } else if (i64::from(limit) - CLIP_BAND..i64::from(limit)).contains(&larger) {
                 self.below_limit[k] += 1;
+            }
+        }
+    }
+
+    /// Take back the reports pinned at a limit right after a freeze: they
+    /// carry the movement held back during it, not a hand moving too fast.
+    pub fn forget_catch_up(&mut self, gap: &Gap) {
+        for &(_, dx, dy) in gap.pinned_run() {
+            self.fast_reports = self.fast_reports.saturating_sub(1);
+            for (k, &limit) in REPORT_LIMITS.iter().enumerate() {
+                if at_limit(limit, dx, dy) {
+                    self.at_limit[k] = self.at_limit[k].saturating_sub(1);
+                }
             }
         }
     }
@@ -377,16 +698,41 @@ const MAX_KEPT_EVENTS: usize = 1000;
 
 /// Lateness (ms beyond the median interval) from which a stutter is
 /// Moderate: about one frame at 240 Hz.
-const MODERATE_LATE_MS: f64 = 4.0;
+pub const MODERATE_LATE_MS: f64 = 4.0;
 /// Lateness from which a stutter is Severe: about one frame at 120 Hz, half
 /// a frame at 60 Hz, which shows up as a visible hitch.
 const SEVERE_LATE_MS: f64 = 8.0;
 
 /// Stutters per second of judged movement above which the rating is Fair,
-/// and Poor. An isolated late report every few seconds is common on a
-/// healthy PC (background load, wireless retransmits) and is not visible.
+/// and Poor, counting those late enough to notice ([`MODERATE_LATE_MS`]).
+/// One every few seconds is common on a healthy PC (background load,
+/// wireless retransmits).
 const FAIR_STUTTERS_PER_SEC: f64 = 0.5;
 const POOR_STUTTERS_PER_SEC: f64 = 2.0;
+
+/// Percent of the movement time spent waiting for late reports above which
+/// the rating is Fair, and Poor: the limits of the Auto Diagnostics
+/// movement check, which a wireless link that resends a few reports a
+/// second stays well under.
+pub const FAIR_LOST_PERCENT: f64 = 1.0;
+pub const POOR_LOST_PERCENT: f64 = 5.0;
+
+/// The abrupt stops to report when no freeze was confirmed: `None` unless
+/// they (with a single freeze) repeat and are most of the `gaps` longer than
+/// a poll. A link that drops out leaves nearly every gap abrupt; a hand
+/// that stops hard only some of them. `cut_off` of the `abrupt` ones are no
+/// hand's (see [`GapKind::CutOff`]): two are enough.
+pub fn unexplained_stops(
+    freezes: usize,
+    abrupt: usize,
+    cut_off: usize,
+    gaps: usize,
+) -> Option<usize> {
+    let stops = freezes + abrupt;
+    let repeated = |n: usize| n >= CONFIRMED_FREEZES;
+    let matter = repeated(freezes + cut_off) || (repeated(stops) && 2 * stops > gaps);
+    (!repeated(freezes) && abrupt > 0 && matter).then_some(stops)
+}
 
 /// The interval (ms) above which a judged interval is a stutter.
 pub fn stutter_threshold_ms(median_ms: f64, multiplier: f64) -> f64 {
@@ -408,19 +754,25 @@ fn classify_lateness(late_ms: f64) -> StutterSeverity {
 pub enum StutterRating {
     /// Not enough fast, continuous movement was recorded to judge.
     Inconclusive,
+    /// The movement stopped abruptly again and again: the hand or the
+    /// connection (see [`unexplained_stops`]).
+    Unexplained,
     Excellent,
     Good,
     Fair,
+    /// As bad as Fair for another reason: few reports are late, but many
+    /// never arrive (see [`Shortfall::is_fault`]).
+    Lossy,
     Poor,
 }
 
 impl StutterRating {
     pub fn label(self) -> &'static str {
         match self {
-            StutterRating::Inconclusive => "Inconclusive",
+            StutterRating::Inconclusive | StutterRating::Unexplained => "Inconclusive",
             StutterRating::Excellent => "Excellent",
             StutterRating::Good => "Good",
-            StutterRating::Fair => "Fair",
+            StutterRating::Fair | StutterRating::Lossy => "Fair",
             StutterRating::Poor => "Poor",
         }
     }
@@ -430,11 +782,19 @@ impl StutterRating {
             StutterRating::Inconclusive => {
                 "Not enough fast movement yet. Keep moving the mouse quickly and continuously (circles work best)."
             }
+            StutterRating::Unexplained => {
+                "The movement stopped abruptly several times. If you did not stop or lift the mouse, the connection is dropping out; if you did, start again and keep it moving on the surface."
+            }
             StutterRating::Excellent => "No late reports during fast movement",
             StutterRating::Good => {
-                "Isolated late reports only - usually the PC or wireless link, not visible in use"
+                "Some reports came late or went missing, with little time lost - usually the PC or the wireless link, seldom noticeable"
             }
-            StutterRating::Fair => "Repeated late reports - may be visible as occasional hitches",
+            StutterRating::Fair => {
+                "Repeated late reports or freezes - may be visible as hitches. Try another USB port, or keep the wireless receiver close to the mouse"
+            }
+            StutterRating::Lossy => {
+                "Hardly any report is late, but many get lost on the way. Plug the mouse or its receiver straight into the computer, keep the receiver close to the mouse, or choose a lower polling rate"
+            }
             StutterRating::Poor => {
                 "Frequent late reports - check the USB port/hub, wireless interference, drivers and system load"
             }
@@ -442,23 +802,57 @@ impl StutterRating {
     }
 }
 
-/// Rate a session from the seconds of fast movement that were judged and the
-/// stutters found in them.
-pub fn rate_stutters(judged_secs: f64, stutters: usize) -> StutterRating {
-    if judged_secs < MIN_JUDGED_SECS && stutters < EARLY_VERDICT_STUTTERS {
+/// Said with a clean result at rates where one freeze in a run cannot be
+/// told from the hand (see [`GapKind::Abrupt`]).
+pub const LOST_LOOKS_LIKE_A_STOP: &str = "At this report rate a single dropout that loses the movement looks like a quick stop of the hand and would not show.";
+
+/// The gaps of up to a second that were taken for the hand stopping, `n` of
+/// them and the longest `longest_ms`: a link that drops out while the hand
+/// slows down or turns looks the same.
+pub fn stops_text(n: usize, longest_ms: f64) -> String {
+    let (times, up_to) = match n {
+        1 => ("Once".to_string(), ""),
+        _ => (format!("{} times", n), "up to "),
+    };
+    format!(
+        "{} the reports stopped for {}{:.0} ms as if your hand had stopped.",
+        times, up_to, longest_ms
+    )
+}
+
+/// ... and what to do about them.
+pub const IF_NOT_STOPPED: &str = "If it did not stop, the connection dropped out: run the test again and keep the cursor moving in circles.";
+
+/// Said when repeated abrupt stops leave a run open and the DPI, which often
+/// settles it, is not known (see [`Pace::no_hand_stops_so_fast`]).
+pub const DPI_TELLS_STOPS_APART: &str = "If you give the mouse's DPI (Auto Diagnostics asks for it before it starts), a hard stop of the hand and a dropout can often be told apart.";
+
+/// Rate a session from the seconds of fast movement that were judged, the
+/// stutters found in them, how many of those were late enough to notice and
+/// the percent of the time lost to all of them. Freezes are left out of all
+/// four (see [`StutterDetector::rating`]).
+pub fn rate_stutters(
+    judged_secs: f64,
+    stutters: usize,
+    noticeable: usize,
+    lost_percent: f64,
+) -> StutterRating {
+    if judged_secs < MIN_JUDGED_SECS && noticeable < EARLY_VERDICT_STUTTERS {
         return StutterRating::Inconclusive;
     }
     // A short run is rated as if it were MIN_JUDGED_SECS long so a burst of
     // early stutters is not exaggerated into a huge per-second rate.
-    let per_sec = stutters as f64 / judged_secs.max(MIN_JUDGED_SECS);
+    let secs = judged_secs.max(MIN_JUDGED_SECS);
+    let per_sec = noticeable as f64 / secs;
+    let lost_percent = lost_percent * judged_secs / secs;
     if stutters == 0 {
         StutterRating::Excellent
-    } else if per_sec < FAIR_STUTTERS_PER_SEC {
-        StutterRating::Good
-    } else if per_sec < POOR_STUTTERS_PER_SEC {
+    } else if per_sec >= POOR_STUTTERS_PER_SEC || lost_percent > POOR_LOST_PERCENT {
+        StutterRating::Poor
+    } else if per_sec >= FAIR_STUTTERS_PER_SEC || lost_percent > FAIR_LOST_PERCENT {
         StutterRating::Fair
     } else {
-        StutterRating::Poor
+        StutterRating::Good
     }
 }
 
@@ -470,30 +864,35 @@ pub fn rate_stutters(judged_secs: f64, stutters: usize) -> StutterRating {
 /// report of such movement (see [`MIN_RELATIVE_REPORT_SIZE`]). A judged
 /// interval longer than [`stutter_threshold_ms`]`(median, multiplier)` is a
 /// stutter. Only intervals up to [`MAX_POLL_INTERVAL_MS`] shape the median;
-/// a longer interval is judged only when it is a freeze (see [`is_freeze`]
-/// and [`is_dropout`]): otherwise it is the hand stopping or the mouse being
-/// lifted. Intervals over [`MAX_FREEZE_MS`] are not judged. When reports
-/// arrive several at a time (see
+/// a longer interval is judged by the reports around it (see [`judge_gap`])
+/// and counts only when it is a freeze: otherwise it is the hand stopping
+/// or the mouse being lifted. Intervals over [`MAX_FREEZE_MS`] are not
+/// judged. When reports arrive several at a time (see
 /// [`crate::analysis::polling::batched_delivery`]) the median is the
 /// interval between deliveries and the gaps inside a delivery are not
-/// judged.
+/// judged. While the hand moves too slowly to show the poll period (see
+/// [`read_rate`]) there is no median and nothing is judged.
 #[derive(Debug, Clone)]
 pub struct StutterDetector {
     multiplier: f64,
     /// Previous motion report: (time in seconds, dx, dy).
     last: Option<(f64, i32, i32)>,
     reports: usize,
-    /// Most recent judged-candidate intervals (ms) for the baseline median.
-    recent: VecDeque<f64>,
+    /// Most recent judged-candidate intervals for the baseline median, with
+    /// the number of the report that ended each...
+    recent: VecDeque<(usize, FastInterval)>,
+    /// ... and all intervals of up to a poll in the same stretch.
+    recent_all: VecDeque<(usize, f64)>,
+    /// Whether the last interval was such a candidate.
+    follows: bool,
     median_ms: Option<f64>,
-    /// Sizes (counts) of the most recent reports that ended a candidate
-    /// interval, for the median report size.
-    recent_sizes: VecDeque<f64>,
     median_size: Option<f64>,
+    pace: Option<Pace>,
+    dpi: Option<f64>,
     since_refresh: usize,
     /// Intervals seen before the baseline existed: (report index, ms, size
-    /// of the smaller of its two reports, size of the later one).
-    pending: Vec<(usize, f64, f64, f64)>,
+    /// of the smaller of its two reports).
+    pending: Vec<(usize, f64, f64)>,
     judged: usize,
     judged_sum_ms: f64,
     judged_min_ms: f64,
@@ -502,16 +901,38 @@ pub struct StutterDetector {
     minor: usize,
     moderate: usize,
     severe: usize,
+    /// Time lost to late reports, freezes left out (ms).
+    late_sum_ms: f64,
+    /// Judged time without the freezes (ms).
+    steady_sum_ms: f64,
+    /// Reports late enough to notice, freezes left out.
+    noticeable: usize,
     freezes: usize,
-    /// Reports around gaps longer than a poll, for [`is_dropout`].
-    gap_edges: GapEdgeTracker,
-    /// Gaps whose four reports were known before the baseline existed:
-    /// (number of the report that ended the gap, edges).
-    pending_gaps: Vec<(usize, GapEdges)>,
-    /// Freezes after which the movement was lost (see [`is_dropout`]).
+    gaps: GapTracker,
+    /// Gaps seen before the baseline existed.
+    pending_gaps: Vec<Gap>,
+    /// Gaps of over a poll and the longest (ms), whatever they were.
+    gap_count: usize,
+    /// Gaps taken for the hand stopping (see [`GapKind::Stop`]) and the
+    /// longest (ms).
+    stops: usize,
+    longest_stop_ms: f64,
+    /// Gaps over [`MAX_FREEZE_MS`] and up to [`MAX_JUDGED_GAP_MS`].
+    long_gaps: usize,
+    longest_gap_ms: f64,
+    /// Freezes after which the movement was lost (see [`GapKind::Lost`]).
     dropouts: usize,
+    /// Gaps that were a freeze or a hard stop (see [`GapKind::Abrupt`]) or
+    /// lift, and how many were no stop (see [`GapKind::CutOff`]).
+    abrupt_stops: usize,
+    cut_off: usize,
     /// Reports arriving several at a time, as of the last baseline.
     batching: Option<Batching>,
+    /// Reports that really arrived, stretch by stretch, and the fast
+    /// movement (ms) and intervals since the last stretch was read.
+    delivered: DeliveredStats,
+    unread_ms: f64,
+    unread: usize,
     clip: ClipCheck,
     worst_gap_ms: f64,
     events: VecDeque<StutterEvent>,
@@ -524,9 +945,12 @@ impl StutterDetector {
             last: None,
             reports: 0,
             recent: VecDeque::with_capacity(BASELINE_WINDOW),
+            recent_all: VecDeque::with_capacity(BASELINE_WINDOW),
+            follows: false,
             median_ms: None,
-            recent_sizes: VecDeque::with_capacity(BASELINE_WINDOW),
             median_size: None,
+            pace: None,
+            dpi: None,
             since_refresh: 0,
             pending: Vec::new(),
             judged: 0,
@@ -537,11 +961,24 @@ impl StutterDetector {
             minor: 0,
             moderate: 0,
             severe: 0,
+            late_sum_ms: 0.0,
+            steady_sum_ms: 0.0,
+            noticeable: 0,
             freezes: 0,
-            gap_edges: GapEdgeTracker::new(),
+            gaps: GapTracker::new(MAX_FREEZE_MS),
             pending_gaps: Vec::new(),
+            gap_count: 0,
+            stops: 0,
+            longest_stop_ms: 0.0,
+            long_gaps: 0,
+            longest_gap_ms: 0.0,
             dropouts: 0,
+            abrupt_stops: 0,
+            cut_off: 0,
             batching: None,
+            delivered: DeliveredStats::default(),
+            unread_ms: 0.0,
+            unread: 0,
             clip: ClipCheck::new(),
             worst_gap_ms: 0.0,
             events: VecDeque::new(),
@@ -553,14 +990,23 @@ impl StutterDetector {
         self.multiplier = multiplier;
     }
 
+    /// The mouse's counts per inch, if known: with it a freeze can be told
+    /// from a hard stop at low report rates too (see [`judge_gap`]).
+    pub fn set_dpi(&mut self, dpi: Option<f64>) {
+        self.dpi = dpi;
+        if let Some(pace) = &mut self.pace {
+            pace.dpi = dpi;
+        }
+    }
+
     /// Feed one motion report: time in seconds (any fixed origin) and its
     /// counts. Reports must arrive in time order.
     ///
     /// Returns the interval (ms) since the previous report when it is judged,
-    /// or held back to be judged once the baseline exists (a gap longer than
-    /// a poll only once it is judged a freeze); `None` otherwise. A dropout
-    /// (see [`is_dropout`]) is only known one report after the gap: that
-    /// report returns the gap instead of its own interval.
+    /// or held back to be judged once the baseline exists; `None` otherwise.
+    /// A freeze (see [`judge_gap`]) is only known a few reports after the
+    /// gap: the report that settles it returns the gap instead of its own
+    /// interval.
     pub fn feed(&mut self, t: f64, dx: i32, dy: i32) -> Option<f64> {
         if dx == 0 && dy == 0 {
             return None;
@@ -568,63 +1014,81 @@ impl StutterDetector {
         self.clip.feed(dx, dy);
         let index = self.reports;
         self.reports += 1;
+        let freeze = match self.gaps.feed(t * 1000.0, dx, dy) {
+            Some(gap) => self.settle_gap(gap),
+            None => None,
+        };
+        let interval = self.judge_interval(index, t, dx, dy);
+        freeze.or(interval)
+    }
+
+    /// The interval that motion report `index` ends, if it is up to a poll
+    /// long and shows fast movement: see [`Self::feed`].
+    fn judge_interval(&mut self, index: usize, t: f64, dx: i32, dy: i32) -> Option<f64> {
+        let follows = std::mem::take(&mut self.follows);
         let (prev_t, pdx, pdy) = self.last.replace((t, dx, dy))?;
         let interval = (t - prev_t) * 1000.0;
-        let saturated = is_saturated_pair((pdx, pdy), (dx, dy));
-        if !(saturated || turned_gap((pdx, pdy), (dx, dy), interval))
-            || interval <= 0.0
-            || interval > MAX_FREEZE_MS
-        {
+        if interval > MAX_FREEZE_MS && interval <= MAX_JUDGED_GAP_MS {
+            self.long_gaps += 1;
+        }
+        if interval <= 0.0 || interval > MAX_POLL_INTERVAL_MS {
             return None;
         }
-        let size = (dx as f64).hypot(dy as f64);
-        let prev_size = (pdx as f64).hypot(pdy as f64);
-        let smaller = prev_size.min(size);
-        let gap_done = self.gap_edges.pair(index, interval, prev_size, size);
-
-        // A longer gap is a pause or a freeze, judged by the size of its
-        // reports (a turned gap too: while circling, the movement held back
-        // is the chord of the arc missed); it says nothing about the poll
-        // period.
-        if interval <= MAX_POLL_INTERVAL_MS {
-            self.recent.push_back(interval);
-            if self.recent.len() > BASELINE_WINDOW {
-                self.recent.pop_front();
+        self.recent_all.push_back((index, interval));
+        if !is_saturated_pair((pdx, pdy), (dx, dy)) {
+            // Before there is fast movement, keep no more than a window
+            if self.recent.is_empty() && self.recent_all.len() > BASELINE_WINDOW {
+                self.recent_all.pop_front();
             }
-            self.recent_sizes.push_back(size);
-            if self.recent_sizes.len() > BASELINE_WINDOW {
-                self.recent_sizes.pop_front();
-            }
-            self.since_refresh += 1;
+            return None;
         }
+        self.follows = true;
+        let size = (dx as f64).hypot(dy as f64);
+        let smaller = (pdx as f64).hypot(pdy as f64).min(size);
+        self.recent.push_back((
+            index,
+            FastInterval {
+                ms: interval,
+                size,
+                follows,
+            },
+        ));
+        if self.recent.len() > BASELINE_WINDOW {
+            self.recent.pop_front();
+        }
+        let oldest = self.recent[0].0;
+        while self.recent_all.front().is_some_and(|&(i, _)| i < oldest) {
+            self.recent_all.pop_front();
+        }
+        self.since_refresh += 1;
+        self.unread += 1;
+        self.unread_ms += interval;
 
         if self.median_ms.is_none() {
-            self.pending.push((index, interval, smaller, size));
-            self.pending_gaps.extend(gap_done);
-            if self.pending.len() >= BASELINE_MIN_INTERVALS {
+            self.pending.push((index, interval, smaller));
+            // Tried again while the hand moves too slowly to show the poll
+            // period; what has left the window by then cannot be judged
+            if self.pending.len() >= BASELINE_MIN_INTERVALS
+                && self.pending.len().is_multiple_of(BASELINE_MIN_INTERVALS)
+            {
                 self.refresh_baseline();
-                let mut freezes = Vec::new();
-                for (i, ms, smaller, after) in std::mem::take(&mut self.pending) {
-                    if self.judge(i, ms, smaller, after) && ms > MAX_POLL_INTERVAL_MS {
-                        freezes.push(i);
+                if self.median_ms.is_some() {
+                    for (i, ms, smaller) in std::mem::take(&mut self.pending) {
+                        self.judge(i, ms, smaller);
                     }
-                }
-                for (i, edges) in std::mem::take(&mut self.pending_gaps) {
-                    if !freezes.contains(&i) {
-                        self.judge_dropout(i, &edges);
+                    for gap in std::mem::take(&mut self.pending_gaps) {
+                        self.settle_gap(gap);
                     }
+                } else if self.pending.len() >= BASELINE_WINDOW {
+                    self.pending.drain(..BASELINE_WINDOW / 2);
                 }
             }
-            (interval <= MAX_POLL_INTERVAL_MS).then_some(interval)
+            Some(interval)
         } else {
             if self.since_refresh >= BASELINE_REFRESH {
                 self.refresh_baseline();
             }
-            let dropout = gap_done
-                .filter(|(i, edges)| self.judge_dropout(*i, edges))
-                .map(|(_, edges)| edges.gap_ms);
-            let judged = self.judge(index, interval, smaller, size);
-            dropout.or(judged.then_some(interval))
+            self.judge(index, interval, smaller).then_some(interval)
         }
     }
 
@@ -633,40 +1097,70 @@ impl StutterDetector {
     /// next is no gap of the mouse's, so it is not judged.
     pub fn break_continuity(&mut self) {
         self.last = None;
+        self.follows = false;
+        self.gaps.break_continuity();
     }
 
     fn refresh_baseline(&mut self) {
-        let mut values: Vec<f64> = self.recent.iter().copied().collect();
-        self.batching = batched_delivery(&values);
-        self.median_ms = match self.batching {
-            Some(b) => Some(b.event_period_ms),
-            None => median_in_place(&mut values),
-        };
-        let mut sizes: Vec<f64> = self.recent_sizes.iter().copied().collect();
-        self.median_size = median_in_place(&mut sizes);
         self.since_refresh = 0;
+        let fast: Vec<FastInterval> = self.recent.iter().map(|&(_, i)| i).collect();
+        let all: Vec<f64> = self.recent_all.iter().map(|&(_, ms)| ms).collect();
+        let Some(reading) = read_rate(&fast, &all, 1) else {
+            // Too slow just now to show the poll period: keep the last one
+            return;
+        };
+        self.batching = reading.batching;
+        self.median_ms = Some(reading.period_ms);
+        let batched = self.batching.is_some();
+        self.pace = Pace::new(fast.iter().copied(), reading.period_ms, batched, self.dpi);
+        self.median_size = self.pace.map(|p| p.report_size);
+        // Read the delivered rate over a second or so, each stretch once
+        if self.unread_ms >= 1000.0 || self.unread >= BASELINE_WINDOW {
+            let unread = &fast[fast.len().saturating_sub(self.unread)..];
+            if let Some(reading) = read_rate(unread, &all, 1) {
+                self.delivered.update(&reading);
+            }
+            (self.unread, self.unread_ms) = (0, 0.0);
+        }
     }
 
-    /// Judge the gap that report `index` ended, once the reports around it
-    /// are known (see [`is_dropout`]). Returns whether it was a dropout.
-    fn judge_dropout(&mut self, index: usize, edges: &GapEdges) -> bool {
-        let (Some(median), Some(median_size)) = (self.median_ms, self.median_size) else {
-            return false;
+    /// Judge a gap once the reports around it are known (see
+    /// [`judge_gap`]), or keep it until the baseline exists. Returns its
+    /// length (ms) when it was a freeze.
+    fn settle_gap(&mut self, gap: Gap) -> Option<f64> {
+        let (Some(median), Some(pace)) = (self.median_ms, self.pace) else {
+            self.pending_gaps.push(gap);
+            return None;
         };
-        if !is_dropout(edges, median, median_size) {
-            return false;
+        self.gap_count += 1;
+        self.longest_gap_ms = self.longest_gap_ms.max(gap.ms);
+        match judge_gap(&gap, &pace) {
+            GapKind::CaughtUp => self.clip.forget_catch_up(&gap),
+            GapKind::Lost => self.dropouts += 1,
+            kind @ (GapKind::Abrupt | GapKind::CutOff) => {
+                self.abrupt_stops += 1;
+                self.cut_off += usize::from(kind == GapKind::CutOff);
+                return None;
+            }
+            GapKind::Stop => {
+                self.stops += 1;
+                self.longest_stop_ms = self.longest_stop_ms.max(gap.ms);
+                return None;
+            }
         }
         self.freezes += 1;
-        self.dropouts += 1;
-        self.record(index, edges.gap_ms, median);
-        true
+        // At a slow Bluetooth interval a short freeze can be under the
+        // threshold, but it is a stutter all the same
+        if !self.record(gap.index, gap.ms, median) {
+            self.count_stutter(gap.index, gap.ms, median);
+        }
+        Some(gap.ms)
     }
 
-    /// Judge one interval whose smaller report holds `smaller` counts and
-    /// whose later report holds `after`. Returns whether it was judged (it
-    /// is skipped when that report is one of the small reports around a
-    /// brief stop, or when a gap longer than a poll is no freeze).
-    fn judge(&mut self, index: usize, interval: f64, smaller: f64, after: f64) -> bool {
+    /// Judge one interval whose smaller report holds `smaller` counts.
+    /// Returns whether it was judged (it is skipped when that report is one
+    /// of the small reports around a brief stop).
+    fn judge(&mut self, index: usize, interval: f64, smaller: f64) -> bool {
         let (Some(median), Some(median_size)) = (self.median_ms, self.median_size) else {
             return false;
         };
@@ -677,26 +1171,30 @@ impl StutterDetector {
         if self.batching.is_some() && interval <= BATCH_GAP_MS {
             return false;
         }
-        if interval > MAX_POLL_INTERVAL_MS {
-            if !is_freeze(interval, smaller, after, median_size) {
-                return false;
-            }
-            self.freezes += 1;
-            // Counted once: not again as a dropout
-            self.gap_edges.cancel(index);
+        self.steady_sum_ms += interval;
+        let late = interval - median;
+        if self.record(index, interval, median) {
+            self.late_sum_ms += late;
+            self.noticeable += usize::from(late >= MODERATE_LATE_MS);
         }
-        self.record(index, interval, median)
+        true
     }
 
     /// Count one judged interval, and the stutter it is if it is late.
+    /// Returns whether it was one.
     fn record(&mut self, index: usize, interval: f64, median: f64) -> bool {
         self.judged += 1;
         self.judged_sum_ms += interval;
         self.judged_min_ms = self.judged_min_ms.min(interval);
         self.judged_max_ms = self.judged_max_ms.max(interval);
-        if interval <= stutter_threshold_ms(median, self.multiplier) {
-            return true;
+        let is_late = interval > stutter_threshold_ms(median, self.multiplier);
+        if is_late {
+            self.count_stutter(index, interval, median);
         }
+        is_late
+    }
+
+    fn count_stutter(&mut self, index: usize, interval: f64, median: f64) {
         let late = interval - median;
         let severity = classify_lateness(late);
         match severity {
@@ -715,7 +1213,6 @@ impl StutterDetector {
         if self.events.len() > MAX_KEPT_EVENTS {
             self.events.pop_front();
         }
-        true
     }
 
     /// Motion reports fed so far.
@@ -783,15 +1280,48 @@ impl StutterDetector {
     }
 
     /// Freezes: stutters longer than [`MAX_POLL_INTERVAL_MS`] (see
-    /// [`is_freeze`] and [`is_dropout`]).
+    /// [`judge_gap`]).
     pub fn freezes(&self) -> usize {
         self.freezes
     }
 
     /// Freezes after which the movement was lost rather than caught up
-    /// (see [`is_dropout`]); included in [`Self::freezes`].
+    /// (see [`GapKind::Lost`]); included in [`Self::freezes`].
     pub fn dropouts(&self) -> usize {
         self.dropouts
+    }
+
+    /// Gaps of over a poll and up to [`MAX_FREEZE_MS`], whatever they were,
+    /// and the longest (ms).
+    pub fn gaps(&self) -> (usize, f64) {
+        (self.gap_count, self.longest_gap_ms)
+    }
+
+    /// Stops too abrupt to call them the hand's or a freeze, when there are
+    /// enough of them to matter (see [`unexplained_stops`]).
+    pub fn unexplained_stops(&self) -> Option<usize> {
+        unexplained_stops(
+            self.freezes,
+            self.abrupt_stops,
+            self.cut_off,
+            self.gap_count,
+        )
+    }
+
+    /// Abrupt stops (see [`GapKind::Abrupt`] and [`GapKind::CutOff`]).
+    pub fn abrupt_stops(&self) -> usize {
+        self.abrupt_stops
+    }
+
+    /// The rate reports really arrived at, and why it is not the poll rate.
+    pub fn delivered(&self) -> &DeliveredStats {
+        &self.delivered
+    }
+
+    /// Percent of the judged movement time spent waiting for late reports,
+    /// freezes left out.
+    pub fn lost_percent(&self) -> f64 {
+        self.late_sum_ms / self.steady_sum_ms.max(f64::MIN_POSITIVE) * 100.0
     }
 
     /// Reports arriving several at a time, one delivery apart (see
@@ -821,19 +1351,128 @@ impl StutterDetector {
         self.events.iter()
     }
 
-    /// The session's rating. Repeated freezes are visible however long the
-    /// session, so they make it at least Fair.
-    pub fn rating(&self) -> StutterRating {
-        let rating = rate_stutters(self.judged_secs(), self.stutter_count);
-        if self.freezes >= CONFIRMED_FREEZES
-            && matches!(
-                rating,
-                StutterRating::Inconclusive | StutterRating::Excellent | StutterRating::Good
-            )
+    /// What the counts and the rating do not say on their own, and whether
+    /// each is something wrong.
+    pub fn notes(&self) -> Vec<(String, bool)> {
+        let mut notes = Vec::new();
+        let rating = self.rating();
+        if self.dropouts > 0 {
+            notes.push((
+                format!(
+                    "{} of the freezes lost the movement: the reports stopped and went on at full speed, which no hand does. The connection dropped out or the sensor lost track of the surface (a mouse lifted while moving looks the same).",
+                    self.dropouts
+                ),
+                true,
+            ));
+        }
+        if self.freezes > self.dropouts {
+            notes.push((
+                format!(
+                    "{} of the freezes held the movement back: it arrived all at once afterwards. The connection dropped out: keep a wireless receiver close and away from USB 3 ports, charge the mouse, or try another USB port or cable.",
+                    self.freezes - self.dropouts
+                ),
+                true,
+            ));
+        }
+        if rating == StutterRating::Unexplained && self.dpi.is_none() {
+            notes.push((DPI_TELLS_STOPS_APART.to_string(), false));
+        }
+        let clean = matches!(rating, StutterRating::Excellent | StutterRating::Good);
+        if clean && self.abrupt_stops > 0 {
+            notes.push((
+                format!(
+                    "{} abrupt stop(s) of 0.1-1 s: your hand stopped hard or lifted the mouse, or the connection dropped out briefly. If you did neither, run the test again.",
+                    self.abrupt_stops
+                ),
+                false,
+            ));
+        } else if clean && self.stops == 0 && self.pace.is_some_and(|p| !p.no_hand_stops_so_fast())
         {
-            StutterRating::Fair
-        } else {
-            rating
+            notes.push((LOST_LOOKS_LIKE_A_STOP.to_string(), false));
+        }
+        if clean && self.stops > 0 {
+            notes.push((
+                format!(
+                    "{} {}",
+                    stops_text(self.stops, self.longest_stop_ms),
+                    IF_NOT_STOPPED
+                ),
+                false,
+            ));
+        }
+        if clean && self.long_gaps > 0 {
+            notes.push((
+                format!(
+                    "{} pause(s) of 1-3 s were taken as your hand stopping. If it did not stop, the connection dropped out: run Auto Diagnostics, which judges them.",
+                    self.long_gaps
+                ),
+                false,
+            ));
+        }
+        if let Some(b) = self.batching {
+            notes.push((
+                format!(
+                    "Reports arrive in batches, {:.1} per delivery on average, one delivery every {:.1} ms, as a Bluetooth mouse sends the reports it has ready once per connection event. The cursor moves once per delivery, so the rate, median and stutters are per delivery.",
+                    b.reports_per_event, b.event_period_ms
+                ),
+                false,
+            ));
+        }
+        if let Some(hz) = self.polling_hz() {
+            let shortfall = self.delivered.shortfall();
+            let note = self.delivered.apart_from(hz).and_then(|delivered| {
+                delivered_note(hz, delivered, shortfall, self.batching.is_some())
+            });
+            notes.extend(note.map(|n| (n, matches!(shortfall, Shortfall::Loss { .. }))));
+        }
+        if let Some(c) = self.clipping() {
+            // Clipping is about reports, the rates are per delivery
+            let per_delivery = self.batching.map_or(1.0, |b| b.reports_per_event);
+            let rate = self.delivered.avg_hz().or(self.polling_hz());
+            let rate = rate.map(|hz| hz * per_delivery);
+            notes.push((
+                format!("Clipped at high speed: {}", c.text(self.dpi, rate)),
+                c.is_problem(self.dpi, rate),
+            ));
+        }
+        notes
+    }
+
+    /// The rate reports arrive at when noticeably many of them get lost.
+    fn loss(&self) -> Option<f64> {
+        let lost = matches!(self.delivered.shortfall(), Shortfall::Loss { .. });
+        self.polling_hz()
+            .filter(|_| lost)
+            .and_then(|hz| self.delivered.apart_from(hz))
+    }
+
+    /// ... and whether that is a fault (see [`Shortfall::is_fault`]).
+    fn loses_many(&self) -> bool {
+        self.loss()
+            .is_some_and(|arriving| self.delivered.shortfall().is_fault(arriving))
+    }
+
+    /// The session's rating. Repeated freezes are visible however long the
+    /// session, so they make it at least Fair, and so do lost reports from
+    /// the share on at which Auto Diagnostics warns about them.
+    pub fn rating(&self) -> StutterRating {
+        let rating = rate_stutters(
+            self.steady_sum_ms / 1000.0,
+            self.stutter_count - self.freezes,
+            self.noticeable,
+            self.lost_percent(),
+        );
+        match rating {
+            StutterRating::Fair | StutterRating::Poor => rating,
+            _ if self.freezes >= CONFIRMED_FREEZES => StutterRating::Fair,
+            StutterRating::Excellent | StutterRating::Good if self.loses_many() => {
+                StutterRating::Lossy
+            }
+            _ if self.unexplained_stops().is_some() => StutterRating::Unexplained,
+            StutterRating::Excellent if self.freezes > 0 || self.loss().is_some() => {
+                StutterRating::Good
+            }
+            _ => rating,
         }
     }
 }
@@ -1046,6 +1685,7 @@ mod tests {
 #[cfg(test)]
 mod detector_tests {
     use super::*;
+    use crate::analysis::polling::is_saturated_report;
     use std::f64::consts::TAU;
 
     type Path = Box<dyn Fn(f64) -> (f64, f64)>;
@@ -1379,12 +2019,21 @@ mod detector_tests {
         assert_eq!(d.rating(), StutterRating::Good);
     }
 
+    /// A gap longer than a poll between two reports of two or more counts.
+    fn fast_gap(prev: (i32, i32), next: (i32, i32), interval_ms: f64) -> bool {
+        interval_ms > MAX_POLL_INTERVAL_MS
+            && is_saturated_report(prev.0, prev.1)
+            && is_saturated_report(next.0, next.1)
+    }
+
     #[test]
     fn freezes_that_turn_while_circling_are_detected() {
         // Circling twice a second through 300-700 ms dropouts: the cursor
         // turns half a circle or more in the gap, so the held-back movement
         // (the chord of that arc) points away from the report before it.
-        // (None lasts a whole turn, which would bring it back to the start.)
+        // Half of them last over a whole turn: the chord is then as small as
+        // what a resting sensor adds up, and at 125 Hz a hand can stop that
+        // abruptly, so those are not called freezes for certain.
         let drop = |t: f64| {
             let k = (t / 2.0).floor();
             let start = k * 2.0 + 1.0;
@@ -1393,7 +2042,9 @@ mod detector_tests {
         for (hz, radius) in [(125.0, 400.0), (1000.0, 300.0)] {
             let reports = simulate(hz, vec![circles(12.0, radius, 2.0)], drop, 30e-6);
             let d = run(&reports, 2.0);
-            assert_eq!(d.freezes(), 6, "{} Hz", hz);
+            let certain = if hz < 1000.0 { 3 } else { 6 };
+            assert_eq!(d.freezes(), certain, "{} Hz", hz);
+            assert_eq!(d.freezes() + d.abrupt_stops, 6, "{} Hz", hz);
             // The movement was held back, not lost
             assert_eq!(d.dropouts(), 0, "{} Hz", hz);
         }
@@ -1414,7 +2065,7 @@ mod detector_tests {
                 .windows(2)
                 .filter(|w| {
                     let ms = (w[1].0 - w[0].0) * 1000.0;
-                    turned_gap((w[0].1, w[0].2), (w[1].1, w[1].2), ms)
+                    fast_gap((w[0].1, w[0].2), (w[1].1, w[1].2), ms)
                         && !is_saturated_pair((w[0].1, w[0].2), (w[1].1, w[1].2))
                 })
                 .count();
@@ -1500,7 +2151,7 @@ mod detector_tests {
                     candidates += reports
                         .windows(2)
                         .filter(|w| {
-                            turned_gap(
+                            fast_gap(
                                 (w[0].1, w[0].2),
                                 (w[1].1, w[1].2),
                                 (w[1].0 - w[0].0) * 1000.0,
@@ -1532,6 +2183,19 @@ mod detector_tests {
     }
 
     #[test]
+    fn pauses_over_a_second_are_mentioned_not_judged() {
+        let mut d = StutterDetector::default();
+        for k in (0..12_000).filter(|k| k % 3000 < 1800) {
+            d.feed(k as f64 / 1000.0, 6, 2);
+        }
+        assert_eq!((d.freezes(), d.gaps().0), (0, 0));
+        assert_eq!(d.rating(), StutterRating::Excellent);
+        let notes = d.notes();
+        assert_eq!(notes.len(), 1, "{:?}", notes);
+        assert!(notes[0].0.starts_with("3 pause(s) of 1-3 s"), "{:?}", notes);
+    }
+
+    #[test]
     fn dropouts_before_the_baseline_exists_are_still_judged() {
         // The link drops the movement 30 ms into the session, before 50
         // fast intervals exist, and again later
@@ -1539,15 +2203,21 @@ mod detector_tests {
         let reports = simulate_losing(1000.0, vec![circles(8.0, 600.0, 1.0)], lost, 20e-6);
         let d = run(&reports, DEFAULT_STUTTER_MULTIPLIER);
         assert_eq!((d.freezes(), d.dropouts()), (2, 2));
-        // A dropout is reported by the report after its gap, once
+        // Each is reported once, a little after its gap
         let mut d = StutterDetector::new(DEFAULT_STUTTER_MULTIPLIER);
         let gaps: Vec<f64> = reports
             .iter()
             .filter_map(|&(t, dx, dy)| d.feed(t, dx, dy))
             .filter(|&ms| ms > MAX_POLL_INTERVAL_MS)
             .collect();
-        assert_eq!(gaps.len(), 1, "{:?}", gaps);
-        assert!((gaps[0] - 250.0).abs() < 2.0, "{:?}", gaps);
+        assert_eq!(gaps.len(), 2, "{:?}", gaps);
+        assert!((gaps[0] - 200.0).abs() < 2.0, "{:?}", gaps);
+        assert!((gaps[1] - 250.0).abs() < 2.0, "{:?}", gaps);
+        // At 125 Hz the gap and the reports after it are over long before
+        // there is a baseline to judge them by
+        let held = |t: f64| (0.1..0.3).contains(&t) || (5.0..5.25).contains(&t);
+        let reports = simulate(125.0, vec![circles(8.0, 600.0, 1.0)], held, 20e-6);
+        assert_eq!(run(&reports, DEFAULT_STUTTER_MULTIPLIER).freezes(), 2);
     }
 
     #[test]
@@ -1616,6 +2286,162 @@ mod detector_tests {
         out
     }
 
+    /// Reports `(ms, dx, dy)` at `hz`, `counts` each, with nothing at all
+    /// between `from` and `to` (ms); what arrives in place of the first
+    /// reports after the gap is given in `after`.
+    fn with_gap(hz: f64, counts: i32, from: f64, to: f64, after: &[i32]) -> Vec<(f64, i32, i32)> {
+        let period = 1000.0 / hz;
+        let mut resumed = after.iter();
+        (0..)
+            .map(|k| k as f64 * period)
+            .take_while(|&t| t < 2.0 * to)
+            .filter(|&t| t <= from || t >= to)
+            .map(|t| {
+                let dx = if t >= to {
+                    *resumed.next().unwrap_or(&counts)
+                } else {
+                    counts
+                };
+                (t, dx, 0)
+            })
+            .collect()
+    }
+
+    fn kind(reports: &[(f64, i32, i32)], dpi: Option<f64>) -> GapKind {
+        let (fast, all) = crate::analysis::polling::fast_intervals(reports);
+        let reading = read_rate(&fast, &all, 1).unwrap();
+        let batched = reading.batching.is_some();
+        let pace = Pace::new(fast.into_iter(), reading.period_ms, batched, dpi).unwrap();
+        let mut tracker = GapTracker::new(MAX_FREEZE_MS);
+        let mut gaps: Vec<Gap> = reports
+            .iter()
+            .filter_map(|&(t, dx, dy)| tracker.feed(t, dx, dy))
+            .collect();
+        gaps.extend(tracker.finish());
+        assert_eq!(gaps.len(), 1);
+        judge_gap(&gaps[0], &pace)
+    }
+
+    #[test]
+    fn held_back_movement_may_come_a_report_late() {
+        for hz in [125.0, 500.0, 1000.0, 4000.0] {
+            let counts = 20;
+            let missed = (300.0 * hz / 1000.0) as i32 * counts;
+            // All at once, and after the report made when the link dropped
+            for after in [vec![missed], vec![counts, missed]] {
+                let reports = with_gap(hz, counts, 1000.0, 1300.0, &after);
+                assert_eq!(kind(&reports, None), GapKind::CaughtUp, "{} Hz", hz);
+            }
+        }
+    }
+
+    #[test]
+    fn what_a_dozing_sensor_missed_is_not_held_back_movement() {
+        // The hand stops, the sensor looks at the desk only every 50 ms
+        // meanwhile, and its first report holds up to that much movement
+        for hz in [125.0, 1000.0] {
+            let per_ms = 20.0 * hz / 1000.0;
+            let mut reports = with_gap(hz, 20, 1000.0, 1600.0, &[(per_ms * 50.0) as i32]);
+            // The hand slowed down first
+            let stop = reports.iter().rposition(|r| r.0 <= 1000.0).unwrap();
+            for (k, r) in reports[..=stop].iter_mut().rev().enumerate() {
+                r.1 = r.1.min(3 + 3 * k as i32);
+            }
+            assert_eq!(kind(&reports, Some(1600.0)), GapKind::Stop, "{} Hz", hz);
+        }
+    }
+
+    #[test]
+    fn lost_movement_is_certain_only_where_a_hand_would_show() {
+        let counts = |hz: f64, metres_per_sec: f64, dpi: f64| {
+            (metres_per_sec / 0.0254 * dpi / hz).round() as i32
+        };
+        // 1 m/s to nothing within a poll or two
+        for (hz, dpi, expected) in [
+            (1000.0, None, GapKind::Lost),
+            (250.0, None, GapKind::Abrupt),
+            (250.0, Some(1600.0), GapKind::Lost),
+            (125.0, None, GapKind::Abrupt),
+            (125.0, Some(1600.0), GapKind::Lost),
+        ] {
+            let reports = with_gap(hz, counts(hz, 1.0, 1600.0), 1000.0, 1300.0, &[]);
+            assert_eq!(kind(&reports, dpi), expected, "{} Hz {:?}", hz, dpi);
+        }
+        // A slow hand can stop that short
+        let reports = with_gap(125.0, counts(125.0, 0.25, 1600.0), 1000.0, 1300.0, &[]);
+        assert_eq!(kind(&reports, Some(1600.0)), GapKind::Abrupt);
+    }
+
+    #[test]
+    fn a_gap_too_abrupt_for_a_hand_below_full_speed_is_left_open() {
+        for hz in [500.0, 1000.0, 8000.0] {
+            // 1.2 m/s, slowing down to half of it within 50 ms of the gap
+            // and speeding up again as gently
+            let full = 1.2 / 0.0254 * 3200.0 / hz;
+            let slowed = |after_first: Option<i32>| {
+                let mut reports = with_gap(hz, full.round() as i32, 1000.0, 1200.0, &[]);
+                for r in &mut reports {
+                    let away = f64::max(1000.0 - r.0, r.0 - 1200.0);
+                    r.1 = (full * (0.5 + 0.5 * (away / 50.0).min(1.0))).round() as i32;
+                }
+                if let Some(held_back) = after_first {
+                    reports.iter_mut().find(|r| r.0 >= 1200.0).unwrap().1 = held_back;
+                }
+                reports
+            };
+            // The mouse lifted at the edge of the pad, or a dropout
+            assert_eq!(kind(&slowed(None), Some(3200.0)), GapKind::CutOff);
+            // Movement held back is no lift
+            let missed = (0.2 * hz * full) as i32;
+            assert_eq!(kind(&slowed(Some(missed)), Some(3200.0)), GapKind::CaughtUp);
+            // Without the DPI a hand could have done that
+            assert_eq!(kind(&slowed(None), None), GapKind::Stop);
+        }
+    }
+
+    #[test]
+    fn two_stops_no_hand_can_make_are_enough_to_ask_again() {
+        // (freezes, abrupt stops, cut off, gaps)
+        assert_eq!(unexplained_stops(0, 2, 2, 40), Some(2));
+        assert_eq!(unexplained_stops(1, 1, 1, 40), Some(2));
+        // A hand's own hard stops only when most gaps are such
+        assert_eq!(unexplained_stops(0, 2, 0, 40), None);
+        assert_eq!(unexplained_stops(0, 2, 1, 40), None);
+        assert_eq!(unexplained_stops(0, 2, 0, 3), Some(2));
+        // One is only told, and confirmed freezes speak for themselves
+        assert_eq!(unexplained_stops(0, 1, 1, 1), None);
+        assert_eq!(unexplained_stops(2, 1, 1, 3), None);
+    }
+
+    #[test]
+    fn repeated_abrupt_stops_leave_the_session_open() {
+        // A 125 Hz mouse, DPI unknown, stopping dead for 0.3 s every second
+        let mut d = StutterDetector::default();
+        let feed = |d: &mut StutterDetector| {
+            for k in (0..1500).filter(|k| k % 125 < 88) {
+                d.feed(k as f64 * 0.008, 300, 40);
+            }
+        };
+        feed(&mut d);
+        assert_eq!(d.freezes(), 0);
+        assert_eq!(d.rating(), StutterRating::Unexplained);
+        assert!(d.unexplained_stops().is_some());
+        assert_eq!(d.notes()[0].0, DPI_TELLS_STOPS_APART);
+        assert!(d.gaps().0 >= 10 && (d.gaps().1 - 304.0).abs() < 1.0);
+        // At 800 DPI that is 1.2 m/s: no hand stops it within a report
+        let mut d = StutterDetector::default();
+        d.set_dpi(Some(800.0));
+        feed(&mut d);
+        assert!(d.freezes() >= 10);
+        assert_ne!(d.rating(), StutterRating::Unexplained);
+        assert_ne!(d.rating(), StutterRating::Good);
+        assert_ne!(d.rating(), StutterRating::Excellent);
+        assert!(d
+            .notes()
+            .iter()
+            .any(|(n, wrong)| *wrong && n.contains("lost")));
+    }
+
     #[test]
     fn bluetooth_batches_are_not_stutters() {
         // 250 Hz sampling over 7.5-15 ms connection intervals: two to four
@@ -1680,6 +2506,39 @@ mod detector_tests {
             Some(2047)
         );
         assert_eq!(clip_check(&faster), None);
+    }
+
+    #[test]
+    fn clipping_advice_fits_the_port() {
+        let clip = |limit| Clipping {
+            pinned: 50,
+            fast_reports: 100,
+            limit,
+        };
+        assert!(clip(127).advice(Some(125.0)).contains("polling rate"));
+        assert!(clip(127).advice(None).contains("polling rate"));
+        // A PS/2 port: nine-bit reports, 100 or 200 a second
+        assert!(!clip(255).advice(None).contains("polling rate"));
+        assert!(!clip(127).advice(Some(199.0)).contains("polling rate"));
+    }
+
+    #[test]
+    fn a_catch_up_too_large_for_one_report_is_not_clipping() {
+        // Reports of up to 127 counts; the movement of a 0.4 s freeze needs
+        // a dozen of them
+        let mut d = StutterDetector::default();
+        for cycle in 0..5 {
+            for k in 0..1000 {
+                let dx = match k {
+                    0..=399 => continue,
+                    400..=412 if cycle > 0 => 127,
+                    _ => 4,
+                };
+                d.feed(cycle as f64 + k as f64 / 1000.0, dx, 1);
+            }
+        }
+        assert_eq!(d.clipping(), None);
+        assert_eq!(d.freezes(), 4);
     }
 
     #[test]
@@ -1789,7 +2648,31 @@ mod detector_tests {
         let d = run(&reports, 2.0);
         assert_eq!(d.stutter_count(), 9);
         assert_eq!(d.severity_counts(), (9, 0, 0));
-        assert_eq!(d.rating(), StutterRating::Fair);
+        // None is long enough to notice, and together they cost 0.5% of the
+        // time: found, but no reason to look for a fault
+        assert!((0.3..0.8).contains(&d.lost_percent()));
+        assert_eq!(d.rating(), StutterRating::Good);
+    }
+
+    #[test]
+    fn a_slow_start_at_8khz_reaches_a_baseline_once_it_is_faster() {
+        // Pairs of 2-count reports with an empty poll between, among single
+        // counts, would read 4000 Hz
+        let mut d = StutterDetector::default();
+        let mut poll = 0;
+        for i in 0..8000 {
+            let (dx, polls) = if i % 10 < 3 { (2, 2) } else { (1, 1) };
+            d.feed(poll as f64 * 0.000125, dx, 0);
+            poll += polls;
+        }
+        assert_eq!(d.polling_hz(), None);
+        for _ in 0..28_000 {
+            d.feed(poll as f64 * 0.000125, 5, 0);
+            poll += 1;
+        }
+        assert!((d.polling_hz().unwrap() - 8000.0).abs() < 50.0);
+        assert!(d.recent_stutters().next().is_none());
+        assert_eq!(d.rating(), StutterRating::Excellent);
     }
 
     #[test]
@@ -1869,14 +2752,27 @@ mod detector_tests {
 
     #[test]
     fn rating_needs_enough_fast_movement() {
-        assert_eq!(rate_stutters(0.0, 0), StutterRating::Inconclusive);
-        assert_eq!(rate_stutters(2.9, 4), StutterRating::Inconclusive);
-        assert_eq!(rate_stutters(1.0, 5), StutterRating::Fair);
-        assert_eq!(rate_stutters(2.0, 7), StutterRating::Poor);
-        assert_eq!(rate_stutters(10.0, 0), StutterRating::Excellent);
-        assert_eq!(rate_stutters(10.0, 1), StutterRating::Good);
-        assert_eq!(rate_stutters(10.0, 10), StutterRating::Fair);
-        assert_eq!(rate_stutters(10.0, 40), StutterRating::Poor);
+        // 5 ms late reports, as many as given
+        let late = |secs: f64, n: usize| rate_stutters(secs, n, n, n as f64 * 0.5 / secs);
+        assert_eq!(late(0.1, 0), StutterRating::Inconclusive);
+        assert_eq!(late(2.9, 4), StutterRating::Inconclusive);
+        assert_eq!(late(1.0, 5), StutterRating::Fair);
+        assert_eq!(late(2.0, 7), StutterRating::Poor);
+        assert_eq!(late(10.0, 0), StutterRating::Excellent);
+        assert_eq!(late(10.0, 1), StutterRating::Good);
+        assert_eq!(late(10.0, 10), StutterRating::Fair);
+        assert_eq!(late(10.0, 40), StutterRating::Poor);
+    }
+
+    #[test]
+    fn rating_goes_by_the_time_lost_when_no_report_is_late_enough_to_notice() {
+        // A wireless link resending a few reports a second: each comes two
+        // polls late, a fraction of a percent of the time
+        assert_eq!(rate_stutters(10.0, 40, 0, 0.8), StutterRating::Good);
+        assert_eq!(rate_stutters(10.0, 100, 0, 2.0), StutterRating::Fair);
+        assert_eq!(rate_stutters(10.0, 400, 0, 8.0), StutterRating::Poor);
+        // One long hitch in a short run is not a tenth of a longer one
+        assert_eq!(rate_stutters(0.5, 5, 5, 5.0), StutterRating::Fair);
     }
 
     #[test]

@@ -5,6 +5,7 @@
 //! `mouse_testkit::analysis::stutter::StutterDetector`): slow movement,
 //! reversals and pauses legitimately leave gaps between reports.
 
+use super::standard::{after_device_lost, TestOutcome};
 use crate::terminal;
 use crossterm::event::{self, Event, KeyCode, KeyEvent};
 use mouse_testkit::analysis::stutter::{
@@ -21,11 +22,12 @@ use crate::input_windows::{self as input, MouseEvent};
 /// Judged intervals kept for the live graph.
 const GRAPH_SAMPLES: usize = 60;
 
-/// Returns false when no mouse was selected, so the test suite does not
-/// count the test as run.
-pub fn run() -> bool {
+/// Returns what the test found, for the test suite's summary.
+pub fn run() -> TestOutcome {
     println!("\n=== Stutter Detection Test ===");
-    println!("Move your mouse quickly and continuously in circles, without lifting it.");
+    println!(
+        "Move your mouse quickly and continuously in circles, on the surface: do not lift it."
+    );
     println!("Only fast, steady movement is judged; slow movement, direction");
     println!("reversals and pauses are ignored because a mouse legitimately");
     println!("sends fewer reports then. At 4000-8000 Hz use 1600+ DPI or move faster.");
@@ -36,11 +38,13 @@ pub fn run() -> bool {
         None => {
             println!("\nNo mouse selected. Returning to menu...");
             terminal::wait_for_enter();
-            return false;
+            return TestOutcome::NoDevice;
         }
     };
 
-    terminal::grab_device(&mut device);
+    if !terminal::grab_device(&mut device) {
+        return TestOutcome::NoDevice;
+    }
 
     let mut detector = StutterDetector::new(DEFAULT_STUTTER_MULTIPLIER);
     let mut recent: VecDeque<f64> = VecDeque::with_capacity(GRAPH_SAMPLES + 1);
@@ -107,11 +111,23 @@ pub fn run() -> bool {
     print_summary(&detector);
 
     terminal::print_lost_data_note(gaps);
+    let mut outcome = rating_outcome(detector.rating());
     if device_lost {
         terminal::print_device_lost();
+        outcome = after_device_lost(outcome);
     }
     terminal::wait_for_enter();
-    true
+    outcome
+}
+
+/// What a session's rating means to the test suite's summary.
+fn rating_outcome(rating: StutterRating) -> TestOutcome {
+    match rating {
+        StutterRating::Inconclusive | StutterRating::Unexplained => TestOutcome::Inconclusive,
+        StutterRating::Excellent | StutterRating::Good => TestOutcome::NoIssues,
+        StutterRating::Fair | StutterRating::Lossy => TestOutcome::PossibleIssue,
+        StutterRating::Poor => TestOutcome::IssueFound,
+    }
 }
 
 /// The live screen below the title.
@@ -132,7 +148,7 @@ fn live_text(detector: &StutterDetector, recent: &VecDeque<f64>) -> String {
             )
         }
         _ => format!(
-            "Waiting for fast movement... ({} reports seen, {} fast intervals collected)\nMove the mouse quickly in circles.\n",
+            "Waiting for fast movement... ({} reports seen, {} fast intervals collected)\nMove the mouse quickly in circles. At 2000 Hz and up, a DPI of 1600 or more helps.\n",
             detector.reports(),
             detector.pending()
         ),
@@ -147,7 +163,14 @@ fn print_summary(detector: &StutterDetector) {
         detector.judged()
     );
     if let Some(hz) = detector.polling_hz() {
-        println!("Polling rate during fast movement: ~{:.0} Hz", hz);
+        match detector.delivered().apart_from(hz) {
+            Some(delivered) => println!(
+                "Reports arriving during fast movement: ~{:.0} a second (most {:.2} ms apart)",
+                delivered,
+                1000.0 / hz
+            ),
+            None => println!("Polling rate during fast movement: ~{:.0} Hz", hz),
+        }
     }
     println!("Total stutter events: {}", detector.stutter_count());
 
@@ -165,17 +188,16 @@ fn print_summary(detector: &StutterDetector) {
             );
         }
     }
-    if let Some(b) = detector.batching() {
+    let (gaps, longest) = detector.gaps();
+    if gaps > 0 {
         println!(
-            "Reports arrive in batches, {:.1} per delivery on average, one delivery every {:.1} ms (Bluetooth): rate and stutters are per delivery.",
-            b.reports_per_event, b.event_period_ms
+            "Gaps of 0.1-1 s, stops of your hand included: {}, longest {:.0} ms",
+            gaps, longest
         );
     }
-    if let Some(c) = detector.clipping() {
-        println!(
-            "Clipped at high speed: {} of {} fast reports held exactly {} counts on one axis, the most the mouse's reports carry. Faster movement is lost or sent late (not a stutter): lower the DPI or raise the polling rate.",
-            c.pinned, c.fast_reports, c.limit
-        );
+    println!("Time lost to late reports: {:.2}%", detector.lost_percent());
+    for (note, _) in detector.notes() {
+        println!("{}", note);
     }
 
     println!("\nRating: {} - {}", rating.label(), rating.message());
@@ -187,7 +209,7 @@ fn print_summary(detector: &StutterDetector) {
         );
     }
     println!(
-        "(A stutter is a gap between reports during fast movement longer than {:.1}x the median interval and longer than {:.1} ms. A freeze is a stutter of 0.1-1 s while moving: the held-back movement then arrives at once, or the reports go on at full speed with it lost (judged at 1 kHz and up, where a hand's slowing down shows); two or more rate the session at least Fair.)",
+        "(A stutter is a gap between reports during fast movement longer than {:.1}x the median interval and longer than {:.1} ms. A freeze is a stutter of 0.1-1 s while moving: the held-back movement then arrives at once, or the reports go on at full speed with it lost; two or more rate the session at least Fair. Under 1000 Hz a freeze that loses the movement looks like a hard stop of the hand, and below full speed like a mouse lifted off the pad: when such stops repeat, the session is Inconclusive.)",
         DEFAULT_STUTTER_MULTIPLIER, MIN_STUTTER_GAP_MS
     );
 }

@@ -16,10 +16,12 @@
 //! - [`AutoTestPanel`] - Guided automated diagnostics that look for faults
 
 mod accel;
+mod area_clicks;
 mod auto_test;
 mod click;
 mod double_click;
 mod dpi;
+mod dpi_setting;
 mod jitter;
 mod polling;
 mod scroll;
@@ -29,11 +31,25 @@ pub use accel::AccelPanel;
 pub use auto_test::AutoTestPanel;
 pub use click::ClickPanel;
 pub use double_click::DoubleClickPanel;
-pub use dpi::DpiPanel;
+pub use dpi::{DpiPanel, DEFAULT_DISTANCE_INCHES};
+pub use dpi_setting::{forget_typed_text, DpiSetting};
 pub use jitter::JitterPanel;
 pub use polling::PollingPanel;
 pub use scroll::ScrollPanel;
 pub use stutter::StutterPanel;
+
+/// Tell the user that a run ended by itself because the measured input
+/// changed. For the tests that also run on the window-system pointer: there
+/// a mouse that starts to be read ends a run too.
+fn input_changed_notice(ui: &mut eframe::egui::Ui) {
+    use eframe::egui;
+    ui.label(
+        egui::RichText::new(
+            "The run stopped: the measured input changed (the mouse was unplugged, its receiver or link dropped out, it was read for the first time, or another input was chosen). What was measured before that is kept. Press Start to measure again.",
+        )
+        .color(egui::Color32::LIGHT_RED),
+    );
+}
 
 /// Headless rendering smoke tests.
 ///
@@ -67,6 +83,36 @@ mod smoke_tests {
             let ctx = ui.ctx().clone();
             body(ui, &ctx);
         });
+    }
+
+    /// Everything written on a page high enough to show all of it.
+    fn texts(ctx: &egui::Context, mut body: impl FnMut(&mut egui::Ui, &egui::Context)) -> String {
+        fn collect(shape: &egui::Shape, out: &mut String) {
+            match shape {
+                egui::Shape::Text(t) => {
+                    out.push_str(t.galley.text());
+                    out.push('\n');
+                }
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| collect(s, out)),
+                _ => {}
+            }
+        }
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 12_000.0),
+            )),
+            ..Default::default()
+        };
+        let output = ctx.run_ui(input, |ui| {
+            let ctx = ui.ctx().clone();
+            body(ui, &ctx);
+        });
+        let mut out = String::new();
+        for clipped in &output.shapes {
+            collect(&clipped.shape, &mut out);
+        }
+        out
     }
 
     /// One frame with the pointer at `pos`.
@@ -128,7 +174,7 @@ mod smoke_tests {
         let mut auto = AutoTestPanel::new();
         for has_bridge in [true, false] {
             for _ in 0..2 {
-                frame(&ctx, |ui, ctx| {
+                let shown = texts(&ctx, |ui, ctx| {
                     polling.ui(ui, ctx, &[], has_bridge);
                     stutter.ui(ui, ctx, &[], has_bridge);
                     click.ui_response(ui, ctx, &[], has_bridge);
@@ -142,6 +188,12 @@ mod smoke_tests {
                     scroll.ui(ui, ctx, &[], has_bridge);
                     auto.ui(ui, ctx, has_bridge);
                 });
+                assert!(shown.contains("Scroll Wheel Test") && shown.contains("Jitter Test"));
+                // Nothing was measured, so nothing may look like a result
+                for made_up in ["-0.0", "0.0 ms", "NaN", "inf ", "50% up"] {
+                    let line = shown.lines().find(|l| l.starts_with(made_up));
+                    assert_eq!(line, None, "has_bridge: {}", has_bridge);
+                }
             }
         }
         assert!(polling.export().is_none());
@@ -189,7 +241,7 @@ mod smoke_tests {
         // Movement: 1000 Hz with a stall every 25th report (4% stutters)
         let mut t = 7.3;
         let mut events = Vec::new();
-        for i in 0..3100 {
+        for i in 0..7900 {
             t += if i % 25 == 0 { 0.008 } else { 0.001 };
             events.push(RawInputEvent {
                 kind: RawInputKind::Move { dx: 2, dy: 1 },
@@ -202,7 +254,7 @@ mod smoke_tests {
             auto.ui(ui, ctx, true);
         });
 
-        // Clicks: 20 left with a bounce after every 5th, 5 right
+        // Clicks: 20 left with a bounce after every 5th, 10 right
         let mut events = Vec::new();
         for i in 0..20 {
             t += 0.2;
@@ -214,7 +266,7 @@ mod smoke_tests {
                 t += 0.002;
             }
         }
-        for _ in 0..5 {
+        for _ in 0..10 {
             t += 0.2;
             events.push(RawInputEvent {
                 kind: RawInputKind::ButtonPress(RawButton::Right),
@@ -233,7 +285,8 @@ mod smoke_tests {
             auto.ui(ui, ctx, true);
         });
 
-        // Scroll: 10 down, 10 up
+        // Scroll: 10 down, 10 up, once the click step has ended
+        t += 0.3;
         let mut events = Vec::new();
         for delta in [-1; 10].into_iter().chain([1; 10]) {
             t += 0.09;
@@ -258,9 +311,9 @@ mod smoke_tests {
         assert!(!auto.is_running());
         let report = auto.report().expect("report after all phases");
         assert_eq!(report.metrics.polling_hz, Some(1000));
-        assert_eq!(report.metrics.left_clicks, 24);
-        assert_eq!(report.metrics.right_clicks, 5);
-        assert!(report.metrics.bounce_events >= 4);
+        assert_eq!(report.metrics.left_clicks, 20);
+        assert_eq!(report.metrics.right_clicks, 10);
+        assert_eq!(report.metrics.bounce_events, 4);
         assert!(report.metrics.stutter_count > 0);
         assert_eq!(report.metrics.scroll_up, 10);
         assert_eq!(report.metrics.scroll_down, 10);
@@ -344,6 +397,70 @@ mod smoke_tests {
         assert!(!export.has_acceleration, "factor {}", export.accel_factor);
     }
 
+    /// Whether `shown` says that a run ended by itself.
+    fn says_the_input_changed(shown: &str) -> bool {
+        shown.contains("The run stopped: the measured input changed")
+    }
+
+    #[test]
+    fn pages_say_that_a_run_ended_because_the_input_changed() {
+        type Page<P> = fn(&mut P, &mut egui::Ui, &egui::Context, bool);
+        /// `stopped` puts the panel into a run and `changed` ends it.
+        fn check<P>(new: fn() -> P, start: fn(&mut P), changed: fn(&mut P), page: Page<P>) {
+            let ctx = ctx();
+            let show = |p: &mut P, raw| texts(&ctx, |ui, ctx| page(p, ui, ctx, raw));
+            // Unplugged, seen by the app or only by the page; then the
+            // notice stays until the next run
+            for told in [true, false] {
+                let mut p = new();
+                start(&mut p);
+                assert!(!says_the_input_changed(&show(&mut p, true)));
+                if told {
+                    changed(&mut p);
+                }
+                for raw in [false, true] {
+                    assert!(says_the_input_changed(&show(&mut p, raw)));
+                }
+                start(&mut p);
+                assert!(!says_the_input_changed(&show(&mut p, true)));
+            }
+            // No run, nothing to say
+            let mut p = new();
+            changed(&mut p);
+            assert!(!says_the_input_changed(&show(&mut p, false)));
+        }
+        check(
+            AccelPanel::new,
+            AccelPanel::start_accel_for_test,
+            AccelPanel::input_changed,
+            |p, ui, ctx, raw| p.ui_accel(ui, ctx, &[], raw),
+        );
+        check(
+            AccelPanel::new,
+            AccelPanel::start_angle_for_test,
+            AccelPanel::input_changed,
+            |p, ui, ctx, raw| p.ui_angle(ui, ctx, &[], raw),
+        );
+        check(
+            ClickPanel::new,
+            ClickPanel::start_response_for_test,
+            ClickPanel::input_changed,
+            |p, ui, ctx, raw| p.ui_response(ui, ctx, &[], raw),
+        );
+        check(
+            ClickPanel::new,
+            ClickPanel::start_sticky_for_test,
+            ClickPanel::input_changed,
+            |p, ui, ctx, raw| p.ui_sticky(ui, ctx, &[], raw),
+        );
+        check(
+            DoubleClickPanel::new,
+            DoubleClickPanel::start_for_test,
+            DoubleClickPanel::input_changed,
+            |p, ui, ctx, raw| p.ui(ui, ctx, &[], raw),
+        );
+    }
+
     #[test]
     fn angle_panel_flags_snapped_strokes_only() {
         let ctx = ctx();
@@ -351,9 +468,9 @@ mod smoke_tests {
         accel.start_angle_for_test();
         let mut t = Instant::now();
         let mut events = Vec::new();
-        // 4 perfectly horizontal 300-count strokes
+        // 4 perfectly horizontal 600-count strokes
         for _ in 0..4 {
-            for _ in 0..150 {
+            for _ in 0..300 {
                 t += Duration::from_millis(1);
                 events.push(RawInputEvent {
                     kind: RawInputKind::Move { dx: 2, dy: 0 },
@@ -377,11 +494,11 @@ mod smoke_tests {
         accel.start_angle_for_test();
         let mut events = Vec::new();
         for s in 0..5u32 {
-            for i in 0..150u32 {
+            for i in 0..300u32 {
                 t += Duration::from_millis(1);
                 // Wander up for the first half of the stroke, back down after
-                let dy = if i % 9 == s % 9 {
-                    if i < 75 {
+                let dy = if i % 25 == s {
+                    if i < 150 {
                         1
                     } else {
                         -1
@@ -427,6 +544,39 @@ mod smoke_tests {
         let export = panel.export().unwrap();
         assert_eq!(export.total_clicks, 3);
         assert_eq!(export.accidental_double_clicks, 1);
+    }
+
+    #[test]
+    fn click_and_scroll_pages_fit_the_default_window() {
+        // 900 points less the sidebar and the margins
+        const WIDTH: f32 = 680.0;
+        let page = |body: &mut dyn FnMut(&mut egui::Ui, &egui::Context)| {
+            let ctx = ctx();
+            for _ in 0..3 {
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(WIDTH, 900.0),
+                    )),
+                    ..Default::default()
+                };
+                let _ = ctx.run_ui(input, |ui| {
+                    let ctx = ui.ctx().clone();
+                    body(ui, &ctx);
+                    assert!(ui.min_rect().width() <= WIDTH, "{:?}", ui.min_rect());
+                });
+            }
+        };
+        let mut click = ClickPanel::new();
+        click.start_response_for_test();
+        page(&mut |ui, ctx| click.ui_response(ui, ctx, &[], true));
+        page(&mut |ui, ctx| click.ui_sticky(ui, ctx, &[], true));
+        let mut double_click = DoubleClickPanel::new();
+        double_click.start_for_test();
+        page(&mut |ui, ctx| double_click.ui(ui, ctx, &[], true));
+        let mut scroll = ScrollPanel::new();
+        scroll.start_for_test();
+        page(&mut |ui, ctx| scroll.ui(ui, ctx, &[], true));
     }
 
     #[test]

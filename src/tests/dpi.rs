@@ -5,13 +5,20 @@
 //! starts and stops on a key press, so positioning the mouse on the start
 //! mark is not counted, and the full 2-D displacement is used so a slightly
 //! slanted (or vertical) move measures correctly. A longer distance shrinks
-//! the effect of placing the mouse a millimetre off at either end.
+//! the effect of placing the mouse a millimetre off at either end. The
+//! verdict and the parsing of typed numbers are the GUI's
+//! ([`mouse_testkit::analysis::dpi`]).
 
 use super::standard::{self, TestOutcome};
 use crate::terminal;
 use crossterm::event::{self, Event, KeyCode, KeyEventKind};
-use mouse_testkit::analysis::dpi::SETUP_ERROR_FRACTION;
-use std::io::{self, Write};
+use mouse_testkit::analysis::dpi::{
+    clipping_note, deviation_pct, dpi_from_counts, net_counts, parse_distance, placement_error_pct,
+    signed_pct, spoiled_by_clipping, summarize, DpiSummary, DpiVerdict, LengthUnit,
+    MIN_SAMPLE_COUNTS, MM_PER_INCH,
+};
+use mouse_testkit::analysis::stutter::ClipCheck;
+use std::io::{self, BufRead, Write};
 use std::time::{Duration, Instant};
 
 #[cfg(target_os = "linux")]
@@ -19,76 +26,33 @@ use crate::input::{self, MouseEvent};
 #[cfg(target_os = "windows")]
 use crate::input_windows::{self as input, MouseEvent};
 
-const MM_PER_INCH: f64 = 25.4;
+/// (also used by the lift-off test's DPI question)
+pub use mouse_testkit::analysis::dpi::parse_dpi;
+
 /// Distance used when the user just presses Enter: long enough that a 1 mm
 /// placement error is 1%, short enough for any mousepad.
 const DEFAULT_DISTANCE_MM: f64 = 100.0;
 /// Allowed distance range in mm (1 cm to 1 m).
 const MIN_DISTANCE_MM: f64 = 10.0;
 const MAX_DISTANCE_MM: f64 = 1000.0;
-/// How far off the marks a careful hand places the mouse in total (start
-/// plus end, about 1 mm each). Deviations within this are not judged.
-const PLACEMENT_ERROR_MM: f64 = 2.0;
-/// Deviation limits for the verdict, in percent.
-const ACCURATE_PCT: f64 = 5.0;
-const MINOR_PCT: f64 = 10.0;
-/// Below this many counts a sample is treated as "no movement".
-const MIN_SAMPLE_COUNTS: f64 = 10.0;
-
 pub fn run() -> TestOutcome {
     println!("\n=== DPI Accuracy Test ===");
     println!("This test measures your mouse's actual DPI against a ruler.");
 
-    // Get expected DPI from user. Without one the DPI is only measured: a
-    // guessed value would turn every mouse set differently into a fault.
-    let expected_dpi = loop {
-        print!("\nEnter your mouse's configured DPI (e.g., 800, 1600) [Enter = just measure it]: ");
-        io::stdout().flush().ok();
-        let mut dpi_input = String::new();
-        let read = io::stdin().read_line(&mut dpi_input).unwrap_or(0);
-        if read == 0 || dpi_input.trim().is_empty() {
-            println!("No DPI entered: the DPI will be measured, not judged.");
-            break None;
-        }
-        match parse_dpi(&dpi_input) {
-            Some(d) => break Some(d),
-            None => println!("Could not read that DPI - type a number such as 1600."),
-        }
-    };
-
-    print!("Distance you will move, e.g. 10cm, 100mm or 4in [Enter = 10cm]: ");
-    io::stdout().flush().ok();
-    let mut dist_input = String::new();
-    io::stdin().read_line(&mut dist_input).ok();
-    let distance_mm = match parse_distance_mm(&dist_input) {
-        Some(Distance { mm, unit_given }) => {
-            if !unit_given {
-                println!("No unit given - assuming cm.");
-            }
-            mm
-        }
-        None => {
-            if !dist_input.trim().is_empty() {
-                println!(
-                    "Could not read that distance (use {:.0}-{:.0} cm). Using 10 cm.",
-                    MIN_DISTANCE_MM / 10.0,
-                    MAX_DISTANCE_MM / 10.0
-                );
-            }
-            DEFAULT_DISTANCE_MM
-        }
-    };
+    let expected_dpi = ask_dpi(&mut io::stdin().lock());
+    let distance_mm = ask_distance(&mut io::stdin().lock());
     let distance_label = format_distance(distance_mm);
 
+    // What was understood, before anything is measured with it
     if let Some(dpi) = expected_dpi {
         println!("\nExpected DPI: {}", dpi);
     }
     println!("Distance: {}", distance_label);
     println!(
-        "A 1 mm placement error changes the result by {:.1}%.",
-        100.0 / distance_mm
+        "Placing the mouse 1 mm off at each end changes the result by {:.1}%.",
+        placement_error_pct(distance_mm)
     );
-    if distance_mm < 50.0 {
+    if distance_mm < 100.0 {
         println!("Tip: a longer distance (10 cm or more) gives a more reliable result.");
     }
 
@@ -101,13 +65,16 @@ pub fn run() -> TestOutcome {
         }
     };
 
-    terminal::grab_device(&mut device);
+    if !terminal::grab_device(&mut device) {
+        return TestOutcome::NoDevice;
+    }
 
     let mut samples: Vec<DpiSample> = Vec::new();
     let mut counting = false;
     // Some of the sample being counted was lost: it will not be recorded
     let mut spoiled = false;
     let (mut total_x, mut total_y) = (0i64, 0i64);
+    let mut clip = ClipCheck::new();
     let mut last_print = Instant::now();
     let mut gaps = 0usize;
     let mut device_lost = false;
@@ -127,7 +94,8 @@ pub fn run() -> TestOutcome {
         "  3. Slide it exactly {} along the ruler in one movement, without lifting",
         distance_label
     ));
-    say("     (any direction: horizontal, vertical or slanted)");
+    say("     (any direction: horizontal, vertical or slanted). Move slowly, about");
+    say("     1-2 seconds for 10 cm (4 in)");
     say("  4. Stop with the same edge on the END mark, hold still, press SPACE");
     say("  Repeat 3 or more times. 'r' cancels the current sample, 'q' finishes.");
     say("");
@@ -151,6 +119,7 @@ pub fn run() -> TestOutcome {
         }
         for (dx, dy) in moves(batch.events) {
             if counting {
+                clip.feed(dx, dy);
                 total_x += dx as i64;
                 total_y += dy as i64;
             }
@@ -169,6 +138,7 @@ pub fn run() -> TestOutcome {
                 KeyCode::Char(' ') if !counting => {
                     counting = true;
                     (total_x, total_y) = (0, 0);
+                    clip = ClipCheck::new();
                     say(&format!(
                         "Counting... slide {} and press SPACE on the end mark.",
                         distance_label
@@ -181,21 +151,35 @@ pub fn run() -> TestOutcome {
                 }
                 KeyCode::Char(' ') => {
                     counting = false;
-                    match DpiSample::new(total_x, total_y, distance_mm, expected_dpi) {
-                        Some(sample) => {
-                            say(&format!(
-                                "Sample {}: {:.0} counts (X {:+}, Y {:+}) over {} = {:.0} DPI{}",
-                                samples.len() + 1,
-                                sample.counts,
-                                total_x,
-                                total_y,
-                                distance_label,
-                                sample.measured_dpi,
-                                sample.of_expected()
-                            ));
-                            samples.push(sample);
+                    let counts = net_counts(total_x, total_y);
+                    let measured = dpi_from_counts(counts, distance_mm);
+                    let clipping = clip.clipping();
+                    if counts < MIN_SAMPLE_COUNTS {
+                        say(&format!(
+                            "Not recorded: the mouse ended {counts:.0} counts from where it started. Try again."
+                        ));
+                    } else if let (true, Some(clipping)) = (
+                        spoiled_by_clipping(measured, expected_dpi, clipping),
+                        clipping,
+                    ) {
+                        for line in terminal::wrapped(&clipping_note(measured, clipping)).lines() {
+                            say(line);
                         }
-                        None => say("Not enough movement detected. Try again."),
+                    } else {
+                        samples.push(DpiSample {
+                            counts,
+                            measured_dpi: measured,
+                        });
+                        say(&format!(
+                            "{} (X {:+}, Y {:+})",
+                            samples[samples.len() - 1].describe(
+                                samples.len(),
+                                distance_mm,
+                                expected_dpi
+                            ),
+                            total_x,
+                            total_y
+                        ));
                     }
                 }
                 _ => {}
@@ -229,102 +213,26 @@ pub fn run() -> TestOutcome {
 
     println!("\n\n=== DPI Accuracy Test Complete ===\n");
 
-    let outcome = if !samples.is_empty() {
-        let avg_dpi: f64 =
-            samples.iter().map(|s| s.measured_dpi).sum::<f64>() / samples.len() as f64;
-
-        let mut dpis: Vec<f64> = samples.iter().map(|s| s.measured_dpi).collect();
-        dpis.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-
-        match expected_dpi {
-            Some(dpi) => println!("Expected DPI: {:.0}", dpi),
-            None => println!("Expected DPI: not entered (measured only)"),
-        }
-        println!("Distance used: {}", distance_label);
-        println!("Samples taken: {}\n", samples.len());
-
-        // The verdict uses the median: one sample where the mouse was lifted
-        // or started off the mark must not drag an accurate result off.
-        let typical_dpi = median(&dpis);
-        let spread = spread_pct(&dpis);
-        let disagree = spread > spread_limit_pct(distance_mm);
-
-        println!("Results:");
-        println!("  Median measured DPI:  {:.0}", typical_dpi);
-        println!("  Average measured DPI: {:.0}", avg_dpi);
-        println!(
-            "  DPI range: {:.0} - {:.0}",
-            dpis.first().copied().unwrap_or(0.0),
-            dpis.last().copied().unwrap_or(0.0)
-        );
-        let deviation = expected_dpi.map(|expected| {
-            let avg_accuracy: f64 = samples
-                .iter()
-                .map(|s| s.measured_dpi / expected * 100.0)
-                .sum::<f64>()
-                / samples.len() as f64;
-            println!("  Average accuracy: {:.1}%", avg_accuracy);
-            let deviation = ((typical_dpi - expected) / expected * 100.0).abs();
-            println!("  Deviation of the median from expected: {:.1}%", deviation);
-            deviation
-        });
-
-        println!("\nSamples:");
+    let measured: Vec<f64> = samples.iter().map(|s| s.measured_dpi).collect();
+    let mut outcome = TestOutcome::Inconclusive;
+    if let Some(summary) = summarize(&measured, expected_dpi, distance_mm) {
         for (i, sample) in samples.iter().enumerate() {
-            println!(
-                "  #{}: {:.0} counts over {} = {:.0} DPI{}",
-                i + 1,
-                sample.counts,
-                distance_label,
-                sample.measured_dpi,
-                sample.of_expected()
-            );
+            println!("{}", sample.describe(i + 1, distance_mm, expected_dpi));
         }
-
-        let (mut outcome, mut message) = if disagree && samples.len() < 3 {
-            (
-                TestOutcome::Inconclusive,
-                format!(
-                    "? The samples differ by {:.0}%, more than hand placement explains - one was\n  probably lifted or started off the mark. Take 3 or more samples.",
-                    spread
-                ),
-            )
-        } else if let Some(deviation) = deviation {
-            verdict(deviation, distance_mm)
-        } else {
-            (
-                TestOutcome::Measured,
-                format!(
-                    "Measured DPI: {:.0}. No DPI was entered, so this is not judged: compare it with\n  the DPI set in the mouse's software or on its DPI button.",
-                    typical_dpi
-                ),
-            )
-        };
+        println!("\n{}", summary.headline());
+        let clean;
+        (outcome, clean) = verdict(&summary);
+        let mut lines = vec![clean];
         if device_lost {
-            let lines;
-            (outcome, lines) = standard::verdict_after_device_lost(outcome, vec![message]);
-            message = lines.join("\n");
+            (outcome, lines) = standard::verdict_after_device_lost(outcome, lines);
         }
-        println!("\n{}", message);
-        if disagree && samples.len() >= 3 {
-            println!(
-                "Note: the samples differ by {:.0}% - at least one was probably lifted or started",
-                spread
-            );
-            println!("off the mark. The median above is not thrown off by a single odd sample.");
-        } else if samples.len() < 3 {
-            println!("Take 3 or more samples to average out hand placement.");
+        println!("\n{}", lines.join("\n"));
+        if samples.len() < 3 && !summary.disagree {
+            println!("Take 3 or more samples to rule out a slip of the hand.");
         }
-        outcome
     } else {
         println!("No samples recorded.");
-        TestOutcome::Inconclusive
-    };
-    let outcome = if device_lost {
-        standard::after_device_lost(outcome)
-    } else {
-        outcome
-    };
+    }
 
     terminal::print_lost_data_note(gaps);
     if device_lost {
@@ -358,174 +266,121 @@ fn moves(events: Vec<input::TimedEvent>) -> Vec<(i32, i32)> {
         .collect()
 }
 
-/// Parse a DPI value typed by the user, e.g. "1600", "1,600", "1.6k",
-/// "1,6k" or "1600 DPI" (CPI is accepted too). Accepts 50 to 100000.
-pub fn parse_dpi(input: &str) -> Option<f64> {
-    let chars: Vec<char> = input.trim().to_ascii_lowercase().chars().collect();
-    // A comma before a group of three digits separates thousands ("1,600");
-    // any other comma is a decimal comma ("1,6k" is 1600, not 16000)
-    let s: String = chars
-        .iter()
-        .enumerate()
-        .filter_map(|(i, &c)| match c {
-            '_' => None,
-            ',' => {
-                let digits = chars[i + 1..]
-                    .iter()
-                    .take_while(|c| c.is_ascii_digit())
-                    .count();
-                (digits != 3).then_some('.')
+/// Ask for the DPI the mouse is set to. `None` (Enter or closed input) only
+/// measures it: a guessed value would turn every mouse set differently into
+/// a fault.
+fn ask_dpi(input: &mut impl BufRead) -> Option<f64> {
+    loop {
+        print!("\nEnter your mouse's configured DPI (e.g., 800, 1600) [Enter = just measure it]: ");
+        io::stdout().flush().ok();
+        let mut line = String::new();
+        let read = input.read_line(&mut line).unwrap_or(0);
+        if read == 0 || line.trim().is_empty() {
+            println!("No DPI entered: the DPI will be measured, not judged.");
+            return None;
+        }
+        match parse_dpi(&line) {
+            Some(dpi) => return Some(dpi),
+            None => println!("Could not read that DPI - type a number such as 1600."),
+        }
+    }
+}
+
+/// Ask for the distance (mm). Enter, or closed input, takes the default; an
+/// answer that cannot be used is asked again, as measuring over another
+/// distance than the user moves would make every mouse look wrong.
+fn ask_distance(input: &mut impl BufRead) -> f64 {
+    loop {
+        print!("Distance you will move, e.g. 10cm, 100mm or 4in [Enter = 10cm]: ");
+        io::stdout().flush().ok();
+        let mut line = String::new();
+        let read = input.read_line(&mut line).unwrap_or(0);
+        if read == 0 || line.trim().is_empty() {
+            return DEFAULT_DISTANCE_MM;
+        }
+        let distance = parse_distance(&line, LengthUnit::Centimetres)
+            .filter(|d| (MIN_DISTANCE_MM..=MAX_DISTANCE_MM).contains(&d.mm));
+        if let Some(distance) = distance {
+            if distance.unit.is_none() {
+                println!("No unit given - assuming cm.");
             }
-            c => Some(c),
-        })
-        .collect();
-    let number = s
-        .strip_suffix("dpi")
-        .or_else(|| s.strip_suffix("cpi"))
-        .unwrap_or(&s)
-        .trim();
-    let (number, scale) = match number.strip_suffix('k') {
-        Some(n) => (n.trim(), 1000.0),
-        None => (number, 1.0),
-    };
-    let dpi = number.parse::<f64>().ok()? * scale;
-    (50.0..=100_000.0).contains(&dpi).then_some(dpi)
-}
-
-/// A distance typed by the user.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Distance {
-    pub mm: f64,
-    /// False when a bare number was typed and cm was assumed.
-    pub unit_given: bool,
-}
-
-/// Parse "10cm", "100 mm", "4in", "4\"" or a bare number (cm). Empty input,
-/// unknown units and distances outside 1 cm - 1 m give `None`.
-pub fn parse_distance_mm(input: &str) -> Option<Distance> {
-    let s = input.trim().to_ascii_lowercase();
-    let split = s
-        .find(|c: char| !(c.is_ascii_digit() || c == '.'))
-        .unwrap_or(s.len());
-    let (number, unit) = s.split_at(split);
-    let value: f64 = number.parse().ok()?;
-    let (mm_per_unit, unit_given) = match unit.trim() {
-        "" => (10.0, false),
-        "mm" => (1.0, true),
-        "cm" => (10.0, true),
-        "in" | "inch" | "inches" | "\"" => (MM_PER_INCH, true),
-        _ => return None,
-    };
-    let mm = value * mm_per_unit;
-    (MIN_DISTANCE_MM..=MAX_DISTANCE_MM)
-        .contains(&mm)
-        .then_some(Distance { mm, unit_given })
+            return distance.mm;
+        }
+        println!(
+            "Could not use that distance - type one from {:.0} to {:.0} cm, such as 10cm, 12.5cm or 4in.",
+            MIN_DISTANCE_MM / 10.0,
+            MAX_DISTANCE_MM / 10.0
+        );
+    }
 }
 
 fn format_distance(mm: f64) -> String {
     format!("{:.1} cm ({:.2} in)", mm / 10.0, mm / MM_PER_INCH)
 }
 
-/// Straight-line length of the net displacement, in counts.
-pub fn net_counts(dx: i64, dy: i64) -> f64 {
-    (dx as f64).hypot(dy as f64)
-}
-
-/// Counts per inch for `counts` over `distance_mm`.
-pub fn dpi_from_counts(counts: f64, distance_mm: f64) -> f64 {
-    counts / (distance_mm / MM_PER_INCH)
-}
-
-/// Median of values sorted ascending (0 when empty).
-fn median(sorted: &[f64]) -> f64 {
-    match sorted.len() {
-        0 => 0.0,
-        n if n % 2 == 1 => sorted[n / 2],
-        n => (sorted[n / 2 - 1] + sorted[n / 2]) / 2.0,
-    }
-}
-
-/// Spread of the measured DPIs (sorted ascending), in percent of the median.
-fn spread_pct(sorted: &[f64]) -> f64 {
-    match (sorted.first(), sorted.last()) {
-        (Some(lo), Some(hi)) if median(sorted) > 0.0 => (hi - lo) / median(sorted) * 100.0,
-        _ => 0.0,
-    }
-}
-
-/// Largest spread between samples that hand placement explains: each sample
-/// can be off by the placement error, in opposite directions.
-fn spread_limit_pct(distance_mm: f64) -> f64 {
-    ACCURATE_PCT.max(2.0 * PLACEMENT_ERROR_MM / distance_mm * 100.0)
-}
-
-/// Verdict for a deviation (percent) of the median measured over `distance_mm`.
-pub fn verdict(deviation_pct: f64, distance_mm: f64) -> (TestOutcome, String) {
-    let placement_pct = PLACEMENT_ERROR_MM / distance_mm * 100.0;
-    if deviation_pct > SETUP_ERROR_FRACTION * 100.0 {
-        // As in the GUI: that far off is the setup, not the sensor.
-        (
+/// The outcome for the test suite's summary, and the verdict to print. A DPI
+/// far off is a fault only once enough samples agree, and never while the
+/// setup explains it better.
+fn verdict(summary: &DpiSummary) -> (TestOutcome, String) {
+    let (outcome, title) = match summary.judged.map(|j| j.verdict) {
+        None | Some(DpiVerdict::NotJudged) => (TestOutcome::Measured, "DPI measured".to_string()),
+        Some(DpiVerdict::Accurate) => (TestOutcome::NoIssues, "✓ DPI is accurate".to_string()),
+        Some(DpiVerdict::TooShort) => (
             TestOutcome::Inconclusive,
-            format!(
-                "? Off by {:.0}%: far more than a sensor deviates (a few %). This is almost always\n  the setup: the mouse on a different DPI stage than entered, a wrong distance,\n  or a missed mark. Check them and repeat.",
-                deviation_pct
-            ),
-        )
-    } else if deviation_pct < ACCURATE_PCT {
-        (
-            TestOutcome::NoIssues,
-            format!("✓ DPI is accurate (within {:.0}% tolerance)", ACCURATE_PCT),
-        )
-    } else if deviation_pct <= placement_pct {
-        (
+            "? Inconclusive - the distance is too short to judge".to_string(),
+        ),
+        Some(DpiVerdict::TooClose) => (
             TestOutcome::Inconclusive,
-            format!(
-                "? Off by {:.1}%, but over this distance placing the mouse 1 mm off at each end\n  already changes the result by {:.1}%. Repeat with 10 cm or more before concluding.",
-                deviation_pct, placement_pct
-            ),
-        )
-    } else if deviation_pct < MINOR_PCT {
-        (
+            "? Inconclusive - too close to call".to_string(),
+        ),
+        Some(DpiVerdict::OtherStage(stage)) => (
+            TestOutcome::Inconclusive,
+            format!("? Check the DPI stage - this looks like {stage} DPI"),
+        ),
+        Some(DpiVerdict::CheckSetup) => (
+            TestOutcome::Inconclusive,
+            "? Check the setup and repeat".to_string(),
+        ),
+        Some(DpiVerdict::SamplesDisagree) => (
+            TestOutcome::Inconclusive,
+            "? Inconclusive - the samples contradict each other".to_string(),
+        ),
+        Some(DpiVerdict::SlightlyOff) => (
             TestOutcome::PossibleIssue,
-            format!(
-                "⚠ DPI has minor deviation ({:.0}-{:.0}%)",
-                ACCURATE_PCT, MINOR_PCT
-            ),
-        )
-    } else {
-        (
-            TestOutcome::IssueFound,
-            format!("✗ DPI is significantly off (>{:.0}% deviation)", MINOR_PCT),
-        )
-    }
+            "⚠ DPI is slightly off".to_string(),
+        ),
+        Some(DpiVerdict::FarOff) if summary.is_confirmed() => {
+            (TestOutcome::IssueFound, "✗ DPI is far off".to_string())
+        }
+        Some(DpiVerdict::FarOff) => (TestOutcome::PossibleIssue, "⚠ DPI is far off".to_string()),
+    };
+    let text = format!("{title}\n{}", terminal::wrapped(&summary.advice()));
+    (outcome, text)
 }
 
 struct DpiSample {
     counts: f64,
     measured_dpi: f64,
-    /// Percent of the DPI entered, when one was.
-    accuracy: Option<f64>,
 }
 
 impl DpiSample {
-    fn new(dx: i64, dy: i64, distance_mm: f64, expected_dpi: Option<f64>) -> Option<Self> {
-        let counts = net_counts(dx, dy);
-        if counts < MIN_SAMPLE_COUNTS {
-            return None;
-        }
-        let measured_dpi = dpi_from_counts(counts, distance_mm);
-        Some(Self {
-            counts,
-            measured_dpi,
-            accuracy: expected_dpi.map(|e| measured_dpi / e * 100.0),
-        })
-    }
-
-    /// " (99.6% of expected)", or nothing when no DPI was entered.
-    fn of_expected(&self) -> String {
-        self.accuracy
-            .map(|a| format!(" ({:.1}% of expected)", a))
-            .unwrap_or_default()
+    /// "Sample 2: 3150 counts over 10.0 cm (3.94 in) = 800 DPI, +1.2% (±2.0%)".
+    fn describe(&self, number: usize, distance_mm: f64, expected_dpi: Option<f64>) -> String {
+        let deviation = expected_dpi.map_or(String::new(), |expected| {
+            format!(
+                ", {} (±{:.1}%)",
+                signed_pct(deviation_pct(self.measured_dpi, expected)),
+                placement_error_pct(distance_mm)
+            )
+        });
+        format!(
+            "Sample {}: {:.0} counts over {} = {:.0} DPI{}",
+            number,
+            self.counts,
+            format_distance(distance_mm),
+            self.measured_dpi,
+            deviation
+        )
     }
 }
 
@@ -533,58 +388,38 @@ impl DpiSample {
 mod tests {
     use super::*;
 
-    #[test]
-    fn test_parse_distance_units() {
-        let d = |s| parse_distance_mm(s).map(|d| d.mm);
-        assert_eq!(d("10cm"), Some(100.0));
-        assert_eq!(d(" 10 cm \n"), Some(100.0));
-        assert_eq!(d("150mm"), Some(150.0));
-        assert_eq!(d("4in"), Some(101.6));
-        assert_eq!(d("4 inches"), Some(101.6));
-        assert_eq!(d("4\""), Some(101.6));
-        assert_eq!(d("12.5CM"), Some(125.0));
+    /// Answer a question with the lines of `text`, then close the input.
+    fn answer<T>(ask: impl FnOnce(&mut &[u8]) -> T, text: &str) -> T {
+        ask(&mut text.as_bytes())
     }
 
     #[test]
-    fn test_parse_distance_bare_number_is_cm_and_flagged() {
-        assert_eq!(
-            parse_distance_mm("10"),
-            Some(Distance {
-                mm: 100.0,
-                unit_given: false
-            })
-        );
+    fn test_distance_is_asked_again_until_it_can_be_used() {
+        for (text, mm) in [
+            ("10cm\n", 100.0),
+            ("12,5 cm\n", 125.0),
+            ("4 inches\n", 101.6),
+            ("15\n", 150.0),
+            // Enter, and input that is closed at once
+            ("\n", 100.0),
+            ("", 100.0),
+            // Out of range or not a distance: asked again, not taken as 10 cm
+            ("5mm\n20cm\n", 200.0),
+            ("10 furlongs\n5m\nabc\n6in\n", 152.4),
+            // ... but not for ever
+            ("what?\n", 100.0),
+        ] {
+            let got = answer(|input| ask_distance(input), text);
+            assert!((got - mm).abs() < 1e-9, "{:?}: {}", text, got);
+        }
     }
 
     #[test]
-    fn test_parse_distance_rejects_nonsense() {
-        assert_eq!(parse_distance_mm(""), None);
-        assert_eq!(parse_distance_mm("abc"), None);
-        assert_eq!(parse_distance_mm("10 furlongs"), None);
-        assert_eq!(parse_distance_mm("0cm"), None);
-        assert_eq!(parse_distance_mm("5mm"), None); // too short to be useful
-        assert_eq!(parse_distance_mm("5m"), None);
-    }
-
-    #[test]
-    fn test_parse_dpi() {
-        assert_eq!(parse_dpi("1600\n"), Some(1600.0));
-        // Typing the unit, a thousands separator or "k" is natural.
-        assert_eq!(parse_dpi("1600 DPI\n"), Some(1600.0));
-        assert_eq!(parse_dpi("1,600"), Some(1600.0));
-        assert_eq!(parse_dpi("1.6k"), Some(1600.0));
-        assert_eq!(parse_dpi("26K DPI"), Some(26000.0));
-        // A decimal comma, as typed in much of Europe
-        assert_eq!(parse_dpi("3,2k"), Some(3200.0));
-        assert_eq!(parse_dpi("12,000"), Some(12000.0));
-        assert_eq!(parse_dpi("1,60"), None);
-        assert_eq!(parse_dpi(""), None);
-        assert_eq!(parse_dpi("3200dpi"), Some(3200.0));
-        assert_eq!(parse_dpi("400 cpi"), Some(400.0));
-        assert_eq!(parse_dpi("dpi"), None);
-        assert_eq!(parse_dpi("0"), None);
-        assert_eq!(parse_dpi("-800"), None);
-        assert_eq!(parse_dpi("lots"), None);
+    fn test_dpi_question() {
+        assert_eq!(answer(|i| ask_dpi(i), "1,600\n"), Some(1600.0));
+        assert_eq!(answer(|i| ask_dpi(i), "fast\n800 dpi\n"), Some(800.0));
+        assert_eq!(answer(|i| ask_dpi(i), "\n"), None);
+        assert_eq!(answer(|i| ask_dpi(i), "fast\n"), None);
     }
 
     #[test]
@@ -609,73 +444,89 @@ mod tests {
         assert!((dpi - 800.0).abs() < 1e-9);
     }
 
+    /// Outcome for samples of a mouse set to 800 DPI.
+    fn outcome(measured: &[f64], distance_mm: f64) -> TestOutcome {
+        verdict(&summarize(measured, Some(800.0), distance_mm).unwrap()).0
+    }
+
     #[test]
     fn test_accurate_mouse_with_hand_error_passes() {
         // 1 mm short on a 10 cm move: 1% deviation.
-        assert_eq!(verdict(1.0, 100.0).0, TestOutcome::NoIssues);
+        assert_eq!(outcome(&[792.0], 100.0), TestOutcome::NoIssues);
     }
 
     #[test]
     fn test_short_distance_deviation_is_not_judged() {
         // 6% off over one inch is within what 2 mm of placement error causes.
-        assert_eq!(verdict(6.0, MM_PER_INCH).0, TestOutcome::Inconclusive);
+        assert_eq!(outcome(&[848.0], MM_PER_INCH), TestOutcome::Inconclusive);
         // Over 10 cm the same deviation is real.
-        assert_eq!(verdict(6.0, 100.0).0, TestOutcome::PossibleIssue);
+        assert_eq!(outcome(&[848.0], 100.0), TestOutcome::PossibleIssue);
     }
 
     #[test]
     fn test_wrong_dpi_is_flagged() {
-        assert_eq!(verdict(25.0, 100.0).0, TestOutcome::IssueFound);
-        assert_eq!(verdict(25.0, MM_PER_INCH).0, TestOutcome::IssueFound);
+        // 12% high, close to no other DPI stage: a fault once 3 samples agree
+        assert_eq!(outcome(&[896.0; 3], 100.0), TestOutcome::IssueFound);
+        assert_eq!(outcome(&[896.0], 100.0), TestOutcome::PossibleIssue);
     }
 
     #[test]
     fn test_setup_mistakes_are_not_reported_as_a_fault() {
-        // A 1600 DPI mouse measured against 800 (another DPI stage, or the
-        // DPI typed differently): 100% off is the setup, not the sensor
-        let (outcome, message) = verdict(100.0, 100.0);
-        assert_eq!(outcome, TestOutcome::Inconclusive);
-        assert!(message.contains("DPI stage"), "{}", message);
-        assert_eq!(verdict(50.0, 100.0).0, TestOutcome::Inconclusive);
+        // A mouse on another stage than entered: 1600 or 1000 for 800
+        for measured in [1600.0, 1000.0, 400.0] {
+            let summary = summarize(&[measured; 3], Some(800.0), 100.0).unwrap();
+            let (outcome, message) = verdict(&summary);
+            assert_eq!(outcome, TestOutcome::Inconclusive);
+            assert!(message.contains("DPI stage"), "{}", message);
+            assert!(message.contains(&format!("{measured:.0}")), "{}", message);
+        }
+        assert_eq!(
+            outcome(&[1000.0; 3], MM_PER_INCH),
+            TestOutcome::Inconclusive
+        );
     }
 
     #[test]
     fn test_one_lifted_sample_does_not_fail_an_accurate_mouse() {
         // 800 DPI, 10 cm: two good samples and one where the mouse was
-        // lifted near the end. The average (742) reads 7% low - "minor
-        // deviation" - but the median is within 2%.
-        let mut dpis = vec![795.0, 640.0, 790.0];
-        dpis.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        // lifted near the end. The average (742) reads 7% low - "slightly
+        // off" - but the median is within 2%.
+        let dpis = [795.0, 640.0, 790.0];
         let avg = dpis.iter().sum::<f64>() / 3.0;
-        assert_eq!(
-            verdict((avg - 800.0f64).abs() / 8.0, 100.0).0,
-            TestOutcome::PossibleIssue
-        );
-        let typical = median(&dpis);
-        assert_eq!(typical, 790.0);
-        assert_eq!(
-            verdict((typical - 800.0f64).abs() / 8.0, 100.0).0,
-            TestOutcome::NoIssues
-        );
-        assert!(spread_pct(&dpis) > spread_limit_pct(100.0));
+        assert_eq!(outcome(&[avg], 100.0), TestOutcome::PossibleIssue);
+        assert_eq!(outcome(&dpis, 100.0), TestOutcome::NoIssues);
+        let summary = summarize(&dpis, Some(800.0), 100.0).unwrap();
+        assert!(verdict(&summary).1.contains("probably lifted"));
     }
 
     #[test]
     fn test_consistent_samples_do_not_disagree() {
         // 1 mm placement error either way over 10 cm: 2% spread is normal.
-        let dpis = [784.0, 792.0, 800.0];
-        assert!(spread_pct(&dpis) < spread_limit_pct(100.0));
+        let disagree = |dpis: &[f64], mm| summarize(dpis, None, mm).unwrap().disagree;
+        assert!(!disagree(&[784.0, 792.0, 800.0], 100.0));
         // Over one inch, placement alone can spread samples by ~16%.
-        let dpis = [740.0, 800.0, 850.0];
-        assert!(spread_pct(&dpis) < spread_limit_pct(MM_PER_INCH));
+        assert!(!disagree(&[740.0, 800.0, 850.0], MM_PER_INCH));
+        assert!(disagree(&[740.0, 800.0, 850.0], 100.0));
     }
 
     #[test]
-    fn test_sample_needs_movement() {
-        assert!(DpiSample::new(3, 2, 100.0, Some(800.0)).is_none());
-        let s = DpiSample::new(3150, 0, 100.0, Some(800.0)).unwrap();
-        assert!((s.measured_dpi - 800.1).abs() < 0.1);
-        assert!((s.accuracy.unwrap() - 100.0).abs() < 0.1);
-        assert_eq!(DpiSample::new(3150, 0, 100.0, None).unwrap().accuracy, None);
+    fn test_no_dpi_entered_is_measured_only() {
+        let summary = summarize(&[812.0], None, 100.0).unwrap();
+        let (outcome, message) = verdict(&summary);
+        assert_eq!(outcome, TestOutcome::Measured);
+        assert!(message.contains("not judged"), "{}", message);
+    }
+
+    #[test]
+    fn test_sample_lines_are_signed() {
+        let s = DpiSample {
+            counts: 3213.0,
+            measured_dpi: 816.1,
+        };
+        assert_eq!(
+            s.describe(2, 100.0, Some(800.0)),
+            "Sample 2: 3213 counts over 10.0 cm (3.94 in) = 816 DPI, +2.0% (±2.0%)"
+        );
+        assert!(s.describe(1, 100.0, None).ends_with("= 816 DPI"));
     }
 }

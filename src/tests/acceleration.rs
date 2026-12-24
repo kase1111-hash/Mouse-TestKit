@@ -3,13 +3,21 @@
 //!
 //! The raw counts read here come before the OS applies pointer acceleration,
 //! so this test covers sensor/firmware acceleration only and says so.
+//!
+//! A pass is what the mouse reports between two key presses, one on the start
+//! mark and one on the end mark: sliding the mouse back in between, however
+//! slowly or often, is never part of it. The verdict is the GUI's
+//! ([`mouse_testkit::analysis::acceleration`]).
 
+use super::standard::{after_device_lost, TestOutcome, CUT_SHORT_VERDICT};
 use crate::terminal;
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind};
 use mouse_testkit::analysis::acceleration::{
-    ACCEL_TOLERANCE, MIN_SPEED_RATIO, MIN_STROKES_PER_GROUP,
+    compare_passes, stroke_sample, within_percent, AccelAnalysis, AccelVerdict, StrokeSample,
+    MIN_PASS_SHARE, MIN_STROKES_PER_GROUP,
 };
-use mouse_testkit::analysis::polling::median_in_place;
+use mouse_testkit::analysis::strokes::{Stroke, StrokeSegmenter};
+use mouse_testkit::analysis::stutter::ClipCheck;
 use std::io::{self, Write};
 use std::time::{Duration, Instant};
 
@@ -20,22 +28,24 @@ use crate::input_windows::{self as input, MouseEvent};
 
 /// A recorded pass needs at least this many counts to be a deliberate movement.
 const MIN_PASS_COUNTS: f64 = 100.0;
+/// A pause longer than this inside a pass is not part of its duration (same
+/// as the GUI).
+const STROKE_GAP_S: f64 = 0.25;
 
-/// Returns false when no mouse was selected, so the test suite does not
-/// count the test as run.
-pub fn run() -> bool {
+/// Returns what the test found, for the test suite's summary.
+pub fn run() -> TestOutcome {
     println!("\n=== Acceleration Detection ===");
     println!("This test detects acceleration in the mouse's sensor or firmware.");
     println!("It reads raw counts, before the OS applies pointer acceleration, so OS");
     println!("acceleration (Windows 'Enhance pointer precision', libinput) is NOT covered.");
     println!("\nInstructions:");
-    println!("  1. Move mouse SLOWLY across the same distance");
-    println!("  2. Press SPACE to record slow movement");
-    println!("  3. Move mouse QUICKLY across the same distance");
-    println!("  4. Press SPACE to record fast movement");
-    println!("  5. Record at least {} of each", MIN_STROKES_PER_GROUP);
-    println!("Press SPACE as soon as a pass reaches its end mark. Sliding the mouse");
-    println!("back to the start first is fine: only the last movement is recorded.\n");
+    println!("  1. Mark a start and an end on the mousepad, or use a hard stop at each end");
+    println!("  2. Put the mouse on the START mark and press SPACE");
+    println!("  3. Move it to the END mark and press SPACE again: that is one pass");
+    println!("  4. Make about 5 SLOW passes and 5 QUICK ones, in any order (at least");
+    println!("     {MIN_STROKES_PER_GROUP} of each), all over the same distance");
+    println!("Take the mouse back to the start mark any way you like before the first SPACE:");
+    println!("only what happens between the two presses counts.\n");
     println!("With acceleration: fast movement = more counts");
     println!("Without acceleration: same distance = same counts\n");
 
@@ -44,50 +54,61 @@ pub fn run() -> bool {
         None => {
             println!("\nNo mouse selected. Returning to menu...");
             terminal::wait_for_enter();
-            return false;
+            return TestOutcome::NoDevice;
         }
     };
 
-    #[cfg(target_os = "linux")]
-    device.grab().ok();
+    if !terminal::grab_device(&mut device) {
+        return TestOutcome::NoDevice;
+    }
 
-    let mut pass = Pass::default();
-    let mut slow_samples: Vec<AccelSample> = Vec::new();
-    let mut fast_samples: Vec<AccelSample> = Vec::new();
+    let started = Instant::now();
+    let secs = |t: Instant| t.saturating_duration_since(started).as_secs_f64();
+    // The pass being made, between its two key presses
+    let mut pass: Option<PassRecorder> = None;
+    let mut samples: Vec<StrokeSample> = Vec::new();
+    let mut clip = ClipCheck::new();
     let mut last_print = Instant::now();
-    let mut recording_slow = true;
     // Some of the current pass was lost: it will not be recorded
     let mut spoiled = false;
+    let mut outcome = TestOutcome::Inconclusive;
     let mut gaps = 0usize;
     let mut device_lost = false;
 
     let _guard = terminal::TerminalGuard::new();
 
-    println!("Recording SLOW movements first. Press 's' for slow, 'f' for fast mode.");
-    println!("Press SPACE to record, 'r' to reset, 'q' to finish.\n");
+    let say = |msg: &str| {
+        print!("\r\x1B[K{}\r\n", msg);
+        io::stdout().flush().ok();
+    };
+    say("SPACE on the start mark, SPACE on the end mark. 'r' cancels a pass, 'q' finishes.");
+    say("");
 
     loop {
         // One Move per report, stamped when the device sent it, so the pass
-        // duration is first to last movement (not until SPACE is pressed).
+        // duration is first to last movement (not from key to key).
         let Ok(batch) = input::read_events(&mut device, terminal::READ_WAIT) else {
+            if pass.is_some() {
+                say("The mouse stopped responding - this pass was cancelled.");
+            }
             device_lost = true;
             break;
         };
         gaps += usize::from(batch.lost_data);
-        if batch.lost_data && !spoiled {
-            // Dropped reports took their counts with them: reports only flow
-            // while the mouse moves, so this pass lost some of its movement
-            // (even one with no counts yet lost its start). The rest of it
-            // must not be recorded as a pass of its own, so the SPACE that
-            // ends it discards it.
+        if batch.lost_data && pass.is_some() && !spoiled {
+            // Dropped reports took their counts with them. The user is still
+            // moving, so the SPACE that ends the pass discards it (it must
+            // not start a new one on the end mark).
             spoiled = true;
-            println!(
-                "\r\x1B[KSome movement was lost (the computer fell behind) - this pass will not be recorded. Finish it, press SPACE, then repeat it."
-            );
+            say("Some movement was lost (the computer fell behind) - this pass will not be recorded.");
+            say("Finish it and press SPACE, then repeat it.");
         }
-        for timed in batch.events {
-            if let MouseEvent::Move { dx, dy } = timed.event {
-                pass.add(timed.time, dx, dy);
+        if let Some(pass) = pass.as_mut() {
+            for timed in batch.events {
+                if let MouseEvent::Move { dx, dy } = timed.event {
+                    clip.feed(dx, dy);
+                    pass.add(secs(timed.time), dx, dy);
+                }
             }
         }
 
@@ -95,66 +116,50 @@ pub fn run() -> bool {
         // pass it ends, as does a gap found there (the wait is on the mouse)
         if event::poll(Duration::ZERO).unwrap_or(false) {
             if let Some(code) = event::read().ok().and_then(|e| pressed_key(&e)) {
-                match code {
-                    KeyCode::Char('q') => break,
-                    KeyCode::Char('s') => {
-                        recording_slow = true;
-                        pass = Pass::default();
+                match (code, pass.take()) {
+                    (KeyCode::Char('q'), _) => break,
+                    (KeyCode::Char('r'), Some(_)) => {
                         spoiled = false;
-                        println!("\r\x1B[KMode: SLOW - Move slowly and press SPACE");
+                        say("Pass cancelled. Put the mouse on the start mark and press SPACE.");
                     }
-                    KeyCode::Char('f') => {
-                        recording_slow = false;
-                        pass = Pass::default();
+                    (KeyCode::Char(' '), None) => {
+                        pass = Some(PassRecorder::new());
+                        say("Move to the end mark, then press SPACE.");
+                    }
+                    (KeyCode::Char(' '), Some(_)) if spoiled => {
                         spoiled = false;
-                        println!("\r\x1B[KMode: FAST - Move quickly and press SPACE");
+                        say("Pass not recorded. Put the mouse on the start mark and press SPACE.");
                     }
-                    KeyCode::Char('r') => {
-                        pass = Pass::default();
-                        spoiled = false;
-                        println!("\r\x1B[KReset. Move and press SPACE to record.");
-                    }
-                    KeyCode::Char(' ') if spoiled => {
-                        spoiled = false;
-                        pass = Pass::default();
-                        println!("\r\x1B[KPass not recorded. Move and press SPACE to record.");
-                    }
-                    KeyCode::Char(' ') => {
-                        if let Some(sample) = pass.sample() {
-                            let label = if recording_slow { "Slow" } else { "Fast" };
-                            let list = if recording_slow {
-                                &mut slow_samples
-                            } else {
-                                &mut fast_samples
-                            };
-                            list.push(sample);
-                            println!(
-                                "\r\x1B[K{} #{}: {:.0} counts in {:.2}s ({:.0} counts/s)",
-                                label,
-                                list.len(),
+                    (KeyCode::Char(' '), Some(finished)) => match finished.sample() {
+                        Ok(sample) => {
+                            samples.push(sample);
+                            say(&format!(
+                                "Pass {}: {:.0} counts in {:.2} s",
+                                samples.len(),
                                 sample.counts,
-                                sample.secs,
-                                sample.speed
-                            );
-                            pass = Pass::default();
-                        } else {
-                            println!("\r\x1B[KNot enough movement. Try again.");
+                                sample.secs
+                            ));
                         }
-                    }
-                    _ => {}
+                        Err(why) => say(&why.message()),
+                    },
+                    // Any other key changes nothing
+                    (_, unchanged) => pass = unchanged,
                 }
             }
         }
 
         if last_print.elapsed() >= Duration::from_millis(100) {
             print!("\r\x1B[K");
-            print!(
-                "[{}] Counts: {:.0} | Slow: {} | Fast: {} | ",
-                if recording_slow { "SLOW" } else { "FAST" },
-                pass.counts(),
-                slow_samples.len(),
-                fast_samples.len()
-            );
+            match &pass {
+                Some(pass) => print!(
+                    "Moving | {:.0} counts from the start | SPACE on the end mark",
+                    pass.net_counts()
+                ),
+                None => print!(
+                    "Ready - mouse on the start mark, then SPACE | Passes: {} | 'q' to finish",
+                    samples.len()
+                ),
+            }
             io::stdout().flush().ok();
             last_print = Instant::now();
         }
@@ -164,94 +169,84 @@ pub fn run() -> bool {
 
     println!("\n\n=== Acceleration Detection Complete ===\n");
 
-    if !slow_samples.is_empty() && !fast_samples.is_empty() {
-        // Medians, as in the GUI: one pass that went wrong cannot decide it
-        let median = |samples: &[AccelSample], f: fn(&AccelSample) -> f64| {
-            median_in_place(&mut samples.iter().map(f).collect::<Vec<_>>()).unwrap_or(0.0)
-        };
-        let slow_counts = median(&slow_samples, |s| s.counts);
-        let fast_counts = median(&fast_samples, |s| s.counts);
-        let slow_speed = median(&slow_samples, |s| s.speed);
-        let fast_speed = median(&fast_samples, |s| s.speed);
-
-        // If acceleration exists, fast counts will be higher than slow counts
-        // for the same physical distance
-        let count_ratio = fast_counts / slow_counts;
-        let speed_ratio = fast_speed / slow_speed.max(f64::MIN_POSITIVE);
-
-        println!("Slow movements: {} samples", slow_samples.len());
-        println!("  Typical (median) counts: {:.0}", slow_counts);
-        println!("  Typical (median) speed: {:.0} counts/s\n", slow_speed);
-
-        println!("Fast movements: {} samples", fast_samples.len());
-        println!("  Typical (median) counts: {:.0}", fast_counts);
-        println!("  Typical (median) speed: {:.0} counts/s\n", fast_speed);
-
-        println!("Analysis:");
-        println!("  Count ratio (fast/slow): {:.2}", count_ratio);
-        println!("  Speed ratio (fast/slow): {:.2}", speed_ratio);
-
-        match verdict(
-            slow_samples.len(),
-            fast_samples.len(),
-            count_ratio,
-            speed_ratio,
-        ) {
-            Verdict::TooFewPasses => {
-                println!(
-                    "\nInconclusive: record at least {} slow and {} fast passes.",
-                    MIN_STROKES_PER_GROUP, MIN_STROKES_PER_GROUP
-                );
-            }
-            Verdict::SpeedsTooSimilar => {
-                println!(
-                    "\nInconclusive: the fast passes were not at least {:.1}x faster than the slow ones.",
-                    MIN_SPEED_RATIO
-                );
-                println!("  Make the slow passes slower and the fast passes faster.");
-            }
-            Verdict::Acceleration => {
-                println!("\n⚠ SENSOR/FIRMWARE ACCELERATION DETECTED");
-                println!(
-                    "  Fast movements register {:.0}% more counts.",
-                    (count_ratio - 1.0) * 100.0
-                );
-                println!("  Check the mouse's own software or on-board settings.");
-            }
-            Verdict::Deceleration => {
-                println!("\n⚠ Negative acceleration (deceleration) detected");
-                println!(
-                    "  Fast movements register {:.0}% fewer counts.",
-                    (1.0 - count_ratio) * 100.0
-                );
-                println!("  The sensor may be losing tracking at speed (surface, or above its speed limit).");
-            }
-            Verdict::None => {
-                println!("\n✓ No significant sensor/firmware acceleration detected");
-                println!("  The mouse reports the same counts for the same distance at any speed.");
-            }
+    match compare_passes(&samples, clip.clipping()) {
+        Some(result) => {
+            outcome = verdict_outcome(result.verdict);
+            print_result(&result, device_lost && outcome == TestOutcome::NoIssues);
         }
-        println!("\nNote: OS pointer acceleration acts after these raw counts and is not");
-        println!("covered by this result; check that setting separately.");
-    } else {
-        println!("Need both slow and fast samples for comparison.");
-        println!(
-            "Slow samples: {}, Fast samples: {}",
-            slow_samples.len(),
-            fast_samples.len()
-        );
+        None => println!(
+            "? Inconclusive - {} pass(es) recorded. Make at least {} slow and {} fast passes\n  over the same distance.",
+            samples.len(),
+            MIN_STROKES_PER_GROUP,
+            MIN_STROKES_PER_GROUP
+        ),
     }
 
     terminal::print_lost_data_note(gaps);
     if device_lost {
         terminal::print_device_lost();
+        outcome = after_device_lost(outcome);
     }
     terminal::wait_for_enter();
-    true
+    outcome
+}
+
+/// `cut_short`: the mouse disconnected, so a clean result is not claimed.
+fn print_result(result: &AccelAnalysis, cut_short: bool) {
+    for (name, n, counts, secs) in [
+        (
+            "Slow",
+            result.slow_count,
+            result.slow_median_counts,
+            result.slow_median_secs,
+        ),
+        (
+            "Fast",
+            result.fast_count,
+            result.fast_median_counts,
+            result.fast_median_secs,
+        ),
+    ] {
+        println!("{name} passes: {n}, typically {counts:.0} counts in {secs:.2} s (medians)");
+    }
+    println!("Fast / slow counts:   {:.2}", result.factor);
+    println!("Speed difference:     {:.1}x", result.speed_ratio);
+    println!(
+        "Passes of the same speed agree within {:.0}%",
+        within_percent(result.spread_percent)
+    );
+    if cut_short {
+        println!("\n{CUT_SHORT_VERDICT}");
+        return;
+    }
+    let mark = match result.verdict {
+        AccelVerdict::NoAcceleration => "✓",
+        AccelVerdict::Acceleration | AccelVerdict::LosesCounts => "⚠",
+        AccelVerdict::SpeedsTooSimilar
+        | AccelVerdict::PassesDiffer
+        | AccelVerdict::ReportsFull(_) => "?",
+    };
+    println!("\n{mark} {}", result.title(true));
+    println!("{}", terminal::wrapped(&result.advice(true)));
+    println!("\nNote: OS pointer acceleration acts after these raw counts and is not");
+    println!("covered by this result; check that setting separately.");
+}
+
+/// What a verdict means to the test suite's summary. Acceleration can be a
+/// setting the user chose, and an uneven hand can look like it, so it is
+/// never more than a possible problem there.
+fn verdict_outcome(verdict: AccelVerdict) -> TestOutcome {
+    match verdict {
+        AccelVerdict::NoAcceleration => TestOutcome::NoIssues,
+        AccelVerdict::Acceleration | AccelVerdict::LosesCounts => TestOutcome::PossibleIssue,
+        AccelVerdict::SpeedsTooSimilar
+        | AccelVerdict::PassesDiffer
+        | AccelVerdict::ReportsFull(_) => TestOutcome::Inconclusive,
+    }
 }
 
 /// The key of a key press. Windows also reports key releases, and a SPACE
-/// release would record the movement since the press as another pass.
+/// release would end the pass the press started.
 fn pressed_key(event: &Event) -> Option<KeyCode> {
     match event {
         Event::Key(KeyEvent {
@@ -263,102 +258,86 @@ fn pressed_key(event: &Event) -> Option<KeyCode> {
     }
 }
 
-/// Movement since the last SPACE press.
-#[derive(Default)]
-struct Pass {
-    /// Every motion report: (time, dx, dy).
-    reports: Vec<(Instant, i32, i32)>,
+/// Movement between the two key presses of a pass.
+struct PassRecorder {
+    /// Where the mouse is, in counts from the start mark.
+    pos: (i64, i64),
+    segmenter: StrokeSegmenter,
+    strokes: Vec<StrokeSample>,
 }
 
-impl Pass {
-    fn add(&mut self, t: Instant, dx: i32, dy: i32) {
-        if dx != 0 || dy != 0 {
-            self.reports.push((t, dx, dy));
+/// Why a pass is not recorded.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum NotAPass {
+    TooSmall { counts: f64 },
+    TurnedBack,
+}
+
+impl NotAPass {
+    fn message(self) -> String {
+        match self {
+            NotAPass::TooSmall { counts } => format!(
+                "Not recorded: the mouse ended only {counts:.0} counts from where it started. Try again."
+            ),
+            NotAPass::TurnedBack => "Not recorded: the mouse went there and back. SPACE on the start mark, one way, SPACE.".to_string(),
+        }
+    }
+}
+
+impl PassRecorder {
+    fn new() -> Self {
+        Self {
+            pos: (0, 0),
+            segmenter: StrokeSegmenter::new(STROKE_GAP_S),
+            strokes: Vec::new(),
         }
     }
 
-    /// The pass itself: the movement from the point farthest from where the
-    /// mouse ended up. Between passes the mouse has to get back to the start
-    /// mark; when it is slid back rather than lifted, that return trip is
-    /// left out instead of being added to the next pass's counts and time.
-    fn leg(&self) -> &[(Instant, i32, i32)] {
-        let end = self
-            .reports
-            .iter()
-            .fold((0i64, 0i64), |(x, y), &(_, dx, dy)| {
-                (x + dx as i64, y + dy as i64)
-            });
-        let (mut pos, mut start, mut farthest) = ((0i64, 0i64), 0, -1.0);
-        for (i, &(_, dx, dy)) in self.reports.iter().enumerate() {
-            // Distance to the end from where the mouse was before report i
-            let to_end = ((end.0 - pos.0) as f64).hypot((end.1 - pos.1) as f64);
-            if to_end >= farthest {
-                farthest = to_end;
-                start = i;
-            }
-            pos = (pos.0 + dx as i64, pos.1 + dy as i64);
-        }
-        &self.reports[start..]
+    /// Add a motion report at `t` seconds.
+    fn add(&mut self, t: f64, dx: i32, dy: i32) {
+        self.pos.0 += i64::from(dx);
+        self.pos.1 += i64::from(dy);
+        let ended = self.segmenter.feed(t, dx, dy);
+        self.record(ended);
     }
 
-    /// Counts travelled during the pass.
-    fn counts(&self) -> f64 {
-        self.leg()
-            .iter()
-            .map(|&(_, dx, dy)| (dx as f64).hypot(dy as f64))
-            .sum()
+    fn record(&mut self, stroke: Option<Stroke>) {
+        self.strokes.extend(stroke.as_ref().and_then(stroke_sample));
     }
 
-    /// The pass as a sample, or `None` when it is too short to judge.
-    fn sample(&self) -> Option<AccelSample> {
-        let counts = self.counts();
-        if counts < MIN_PASS_COUNTS {
-            return None;
-        }
-        let leg = self.leg();
-        let secs = match (leg.first(), leg.last()) {
-            (Some(first), Some(last)) => last.0.saturating_duration_since(first.0).as_secs_f64(),
-            _ => 0.0,
-        }
-        // A pass shorter than a millisecond counts as one, to avoid dividing by zero
-        .max(0.001);
-        Some(AccelSample {
+    /// Straight-line distance from the start, in counts.
+    fn net_counts(&self) -> f64 {
+        (self.pos.0 as f64).hypot(self.pos.1 as f64)
+    }
+
+    /// The pass as a sample: all of its counts, and the time the mouse was
+    /// under way. Resting on the marks and small corrections there do not
+    /// make a fast pass slow.
+    fn sample(mut self) -> Result<StrokeSample, NotAPass> {
+        let last = self.segmenter.flush();
+        self.record(last);
+        let counts = self.net_counts();
+        let longest = self.strokes.iter().map(|s| s.path).fold(0.0, f64::max);
+        let path: f64 = self.strokes.iter().map(|s| s.path).sum();
+        let whole = StrokeSample {
             counts,
-            secs,
-            speed: counts / secs,
-        })
-    }
-}
-
-#[derive(Clone, Copy)]
-struct AccelSample {
-    counts: f64,
-    secs: f64,
-    speed: f64,
-}
-
-#[derive(Debug, PartialEq)]
-enum Verdict {
-    TooFewPasses,
-    SpeedsTooSimilar,
-    Acceleration,
-    Deceleration,
-    None,
-}
-
-/// Same rules as the GUI (`analysis::acceleration`): enough passes, a real
-/// speed contrast, and a count ratio outside 1 +/- ACCEL_TOLERANCE.
-fn verdict(slow: usize, fast: usize, count_ratio: f64, speed_ratio: f64) -> Verdict {
-    if slow < MIN_STROKES_PER_GROUP || fast < MIN_STROKES_PER_GROUP {
-        Verdict::TooFewPasses
-    } else if speed_ratio < MIN_SPEED_RATIO {
-        Verdict::SpeedsTooSimilar
-    } else if count_ratio > 1.0 + ACCEL_TOLERANCE {
-        Verdict::Acceleration
-    } else if count_ratio < 1.0 - ACCEL_TOLERANCE {
-        Verdict::Deceleration
-    } else {
-        Verdict::None
+            secs: self
+                .strokes
+                .iter()
+                .filter(|s| s.path >= MIN_PASS_SHARE * longest)
+                .map(|s| s.secs)
+                .sum::<f64>()
+                .max(0.001),
+            fastest: self.strokes.iter().map(|s| s.fastest).fold(0.0, f64::max),
+            path,
+        };
+        if path >= MIN_PASS_COUNTS && whole.turns_back() {
+            Err(NotAPass::TurnedBack)
+        } else if counts < MIN_PASS_COUNTS {
+            Err(NotAPass::TooSmall { counts })
+        } else {
+            Ok(whole)
+        }
     }
 }
 
@@ -384,54 +363,90 @@ mod tests {
         assert_eq!(pressed_key(&key(KeyEventKind::Repeat)), None);
     }
 
+    /// A pass of `n` reports of (`dx`, `dy`), `ms` apart, from `t` seconds.
+    fn steady(pass: &mut PassRecorder, t: f64, n: u64, ms: f64, dx: i32, dy: i32) -> f64 {
+        for i in 0..n {
+            pass.add(t + ms / 1000.0 * i as f64, dx, dy);
+        }
+        t + ms / 1000.0 * n as f64
+    }
+
     #[test]
     fn pass_duration_is_first_to_last_movement() {
-        let t0 = Instant::now();
-        let mut pass = Pass::default();
-        for i in 0..100u64 {
-            pass.add(t0 + Duration::from_millis(2 * i), 3, 4);
-        }
+        let mut pass = PassRecorder::new();
+        steady(&mut pass, 1.0, 100, 2.0, 3, 4);
         let s = pass.sample().unwrap();
         assert!((s.counts - 500.0).abs() < 1e-9);
         assert!((s.secs - 0.198).abs() < 1e-6);
-        assert!(Pass::default().sample().is_none());
+        assert_eq!(
+            PassRecorder::new().sample(),
+            Err(NotAPass::TooSmall { counts: 0.0 })
+        );
     }
 
     #[test]
-    fn sliding_back_to_the_start_is_not_part_of_the_pass() {
-        // After the previous pass the mouse is slid back 800 counts quickly,
-        // rests on the start mark, then makes a slow 800-count pass (with a
-        // little wobble) and stops on the end mark.
-        let t0 = Instant::now();
-        let mut pass = Pass::default();
-        for i in 0..40u64 {
-            pass.add(t0 + Duration::from_millis(i), -20, 0);
-        }
-        let start = t0 + Duration::from_millis(600);
-        for i in 0..200u64 {
-            let dy = [1, 0, -1, 0][i as usize % 4];
-            pass.add(start + Duration::from_millis(5 * i), 4, dy);
-        }
+    fn a_pass_is_its_whole_way_and_the_time_under_way() {
+        // Off the mark by a hair, a rest, a fast pass 60 counts too far, a
+        // pause, a slow correction back, and a rest before the key press
+        let mut pass = PassRecorder::new();
+        let t = steady(&mut pass, 0.0, 3, 5.0, 1, 0);
+        let t = steady(&mut pass, t + 0.8, 200, 1.0, 4, 0);
+        let t = steady(&mut pass, t + 0.4, 57, 5.0, -1, 0);
+        steady(&mut pass, t + 0.5, 1, 1.0, 1, 0);
         let s = pass.sample().unwrap();
-        assert!((s.counts - 800.0).abs() < 25.0, "{}", s.counts);
-        assert!((s.secs - 0.995).abs() < 1e-6, "{}", s.secs);
-        // Counting everything would double the counts and add the return
-        // trip and the rest to the time
-        let all: f64 = pass
-            .reports
-            .iter()
-            .map(|&(_, dx, dy)| (dx as f64).hypot(dy as f64))
-            .sum();
-        assert!(all > 1500.0);
+        assert!((s.counts - 747.0).abs() < 1e-9, "{}", s.counts);
+        assert!((s.secs - 0.199).abs() < 1e-6, "{}", s.secs);
+
+        // A pause halfway leaves two halves of one pass
+        let mut pass = PassRecorder::new();
+        let t = steady(&mut pass, 0.0, 100, 10.0, 4, 0);
+        steady(&mut pass, t + 0.5, 100, 10.0, 4, 0);
+        let s = pass.sample().unwrap();
+        assert!((s.counts - 800.0).abs() < 1e-9);
+        assert!((s.secs - 1.98).abs() < 1e-6, "{}", s.secs);
     }
 
     #[test]
-    fn verdict_needs_passes_and_speed_contrast() {
-        assert_eq!(verdict(1, 1, 1.5, 4.0), Verdict::TooFewPasses);
-        // Fast passes no faster than slow ones: equal counts prove nothing
-        assert_eq!(verdict(3, 3, 1.0, 1.1), Verdict::SpeedsTooSimilar);
-        assert_eq!(verdict(3, 3, 1.02, 3.0), Verdict::None);
-        assert_eq!(verdict(3, 3, 1.3, 3.0), Verdict::Acceleration);
-        assert_eq!(verdict(3, 3, 0.7, 3.0), Verdict::Deceleration);
+    fn there_and_back_is_not_a_pass() {
+        // SPACE forgotten on the end mark: back on the start mark
+        let mut pass = PassRecorder::new();
+        let t = steady(&mut pass, 0.0, 200, 1.0, 4, 0);
+        steady(&mut pass, t + 0.3, 195, 1.0, -4, 0);
+        let why = pass.sample().unwrap_err();
+        assert_eq!(why, NotAPass::TurnedBack);
+        assert!(why.message().contains("there and back"));
+    }
+
+    #[test]
+    fn the_verdict_is_the_shared_one() {
+        // 5 slow and 5 fast passes over the same distance, sorted by how
+        // long they took, not by a mode the user has to switch
+        let make = |fast_counts: i32| -> Vec<StrokeSample> {
+            (0..10)
+                .map(|i| {
+                    let mut pass = PassRecorder::new();
+                    if i % 2 == 0 {
+                        steady(&mut pass, 0.0, 400, 5.0, 4, 0);
+                    } else {
+                        steady(&mut pass, 0.0, 100, 4.0, fast_counts / 100, 0);
+                    }
+                    pass.sample().unwrap()
+                })
+                .collect()
+        };
+        for (fast_counts, verdict, outcome) in [
+            (1600, AccelVerdict::NoAcceleration, TestOutcome::NoIssues),
+            (2400, AccelVerdict::Acceleration, TestOutcome::PossibleIssue),
+            (900, AccelVerdict::LosesCounts, TestOutcome::PossibleIssue),
+        ] {
+            let result = compare_passes(&make(fast_counts), None).unwrap();
+            assert_eq!(result.verdict, verdict);
+            assert_eq!(verdict_outcome(result.verdict), outcome);
+        }
+        assert!(compare_passes(&make(1600)[..5], None).is_none());
+        assert_eq!(
+            verdict_outcome(AccelVerdict::PassesDiffer),
+            TestOutcome::Inconclusive
+        );
     }
 }

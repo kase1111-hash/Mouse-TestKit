@@ -2,9 +2,11 @@
 //!
 //! Saves and loads user preferences to a config file
 
+use crate::panels::{DpiSetting, DEFAULT_DISTANCE_INCHES};
 use mouse_testkit::analysis::diagnostics::Config as DiagConfig;
 use mouse_testkit::analysis::stutter::DEFAULT_STUTTER_MULTIPLIER;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fs;
 use std::ops::RangeInclusive;
 use std::path::PathBuf;
@@ -27,13 +29,29 @@ pub const DOUBLE_CLICK_THRESHOLD_RANGE: RangeInclusive<f64> = 10.0..=100.0;
 
 /// Version of the settings' defaults, saved with them. Files written before
 /// it existed read as 0.
-pub const CONFIG_VERSION: u32 = 1;
+pub const CONFIG_VERSION: u32 = 2;
 
 /// The stutter sensitivity every file before [`CONFIG_VERSION`] 1 was saved
 /// with unless it was moved. At 2.0x a single missed poll at 125-500 Hz
 /// (exactly twice the interval) sat on the threshold, so timing noise
 /// decided whether it was a stutter; the CLI and Auto Diagnostics use 2.5x.
 const OLD_DEFAULT_STUTTER_MULTIPLIER: f64 = 2.0;
+
+/// The DPI distance every file before [`CONFIG_VERSION`] 2 was saved with
+/// unless it was changed: so short that placing the mouse by hand decides
+/// whether a DPI reads accurate.
+const OLD_DEFAULT_DPI_DISTANCE: f32 = 2.0;
+
+/// What the settings file calls a mouse, from its `InputDevice::unit`. That
+/// can hold a serial number or a Bluetooth address, so only a hash of it is
+/// written. FNV-1a, as the standard library's hasher may change between
+/// Rust versions.
+pub fn mouse_key(unit: &str) -> String {
+    let hash = unit.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+    });
+    format!("{hash:016x}")
+}
 
 /// User configuration that persists between sessions
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -47,6 +65,26 @@ pub struct Config {
 
     /// DPI test target value
     pub dpi_target: u32,
+
+    /// The user said that `dpi_target` is the mouse's DPI. False in files
+    /// from before it was asked; a value other than the default 800 was
+    /// entered by the user, so it counts as confirmed either way.
+    #[serde(default)]
+    pub dpi_confirmed: bool,
+
+    /// It was taken from a measurement ([`DpiSetting::measured`]).
+    #[serde(default)]
+    pub dpi_measured: bool,
+
+    /// Whose DPI that is ([`mouse_key`]). None in files from before it was
+    /// saved, and for a DPI given before any mouse was seen: it belongs to
+    /// the first mouse measured.
+    #[serde(default)]
+    pub dpi_mouse: Option<String>,
+
+    /// The DPIs the user confirmed for other mice.
+    #[serde(default)]
+    pub other_mice_dpi: BTreeMap<String, DpiSetting>,
 
     /// DPI test movement distance in inches
     pub dpi_distance_inches: f32,
@@ -62,7 +100,11 @@ impl Default for Config {
             // Same multiplier as the CLI Stutter test and Auto Diagnostics
             stutter_threshold_multiplier: DEFAULT_STUTTER_MULTIPLIER,
             dpi_target: 800,
-            dpi_distance_inches: 2.0,
+            dpi_confirmed: false,
+            dpi_measured: false,
+            dpi_mouse: None,
+            other_mice_dpi: BTreeMap::new(),
+            dpi_distance_inches: DEFAULT_DISTANCE_INCHES,
             // Same press-to-press bounce threshold as Auto Diagnostics
             double_click_threshold_ms: DiagConfig::default().bounce_threshold_ms,
         }
@@ -79,7 +121,8 @@ impl Config {
     /// Clamp every value to the range its widget allows. A value that is not
     /// a finite number falls back to the default. A file from before
     /// [`CONFIG_VERSION`] 1 that still holds the old stutter default gets
-    /// the new one; a sensitivity the user moved is kept.
+    /// the new one, and one from before 2 the new DPI distance; settings the
+    /// user changed are kept.
     pub fn sanitized(self) -> Self {
         let defaults = Self::default();
         let stutter_threshold_multiplier = if self.version < 1
@@ -89,6 +132,12 @@ impl Config {
         } else {
             self.stutter_threshold_multiplier
         };
+        let dpi_distance_inches =
+            if self.version < 2 && self.dpi_distance_inches == OLD_DEFAULT_DPI_DISTANCE {
+                defaults.dpi_distance_inches
+            } else {
+                self.dpi_distance_inches
+            };
         let clamp = |v: f64, r: &RangeInclusive<f64>, d: f64| {
             if v.is_finite() {
                 v.clamp(*r.start(), *r.end())
@@ -96,6 +145,11 @@ impl Config {
                 d
             }
         };
+        let clamp_dpi = |dpi: u32| dpi.clamp(*DPI_TARGET_RANGE.start(), *DPI_TARGET_RANGE.end());
+        let mut other_mice_dpi = self.other_mice_dpi;
+        other_mice_dpi
+            .values_mut()
+            .for_each(|dpi| dpi.value = clamp_dpi(dpi.value));
         Self {
             version: CONFIG_VERSION,
             stutter_threshold_multiplier: clamp(
@@ -103,12 +157,13 @@ impl Config {
                 &STUTTER_MULTIPLIER_RANGE,
                 defaults.stutter_threshold_multiplier,
             ),
-            dpi_target: self
-                .dpi_target
-                .clamp(*DPI_TARGET_RANGE.start(), *DPI_TARGET_RANGE.end()),
-            dpi_distance_inches: if self.dpi_distance_inches.is_finite() {
-                self.dpi_distance_inches
-                    .clamp(*DPI_DISTANCE_RANGE.start(), *DPI_DISTANCE_RANGE.end())
+            dpi_target: clamp_dpi(self.dpi_target),
+            dpi_confirmed: self.dpi_confirmed || self.dpi_target != defaults.dpi_target,
+            dpi_measured: self.dpi_measured,
+            dpi_mouse: self.dpi_mouse,
+            other_mice_dpi,
+            dpi_distance_inches: if dpi_distance_inches.is_finite() {
+                dpi_distance_inches.clamp(*DPI_DISTANCE_RANGE.start(), *DPI_DISTANCE_RANGE.end())
             } else {
                 defaults.dpi_distance_inches
             },
@@ -117,6 +172,31 @@ impl Config {
                 &DOUBLE_CLICK_THRESHOLD_RANGE,
                 defaults.double_click_threshold_ms,
             ),
+        }
+    }
+
+    /// The DPI of [`Self::dpi_mouse`].
+    pub fn dpi(&self) -> DpiSetting {
+        DpiSetting {
+            value: self.dpi_target,
+            confirmed: self.dpi_confirmed,
+            measured: self.dpi_measured,
+        }
+    }
+
+    pub fn set_dpi(&mut self, dpi: DpiSetting) {
+        self.dpi_target = dpi.value;
+        self.dpi_confirmed = dpi.confirmed;
+        self.dpi_measured = dpi.measured;
+    }
+
+    /// Keep the DPI of a mouse that is not measured any more. One that was
+    /// only assumed is not kept.
+    pub fn remember_dpi(&mut self, mouse: String, dpi: DpiSetting) {
+        if dpi.confirmed {
+            self.other_mice_dpi.insert(mouse, dpi);
+        } else {
+            self.other_mice_dpi.remove(&mouse);
         }
     }
 
@@ -214,7 +294,7 @@ mod tests {
             DiagConfig::default().stutter_multiplier
         );
         assert_eq!(config.dpi_target, 800);
-        assert_eq!(config.dpi_distance_inches, 2.0);
+        assert_eq!(config.dpi_distance_inches, 4.0);
         assert_eq!(config.double_click_threshold_ms, 50.0);
     }
 
@@ -224,6 +304,10 @@ mod tests {
             version: CONFIG_VERSION,
             stutter_threshold_multiplier: 3.0,
             dpi_target: 1600,
+            dpi_confirmed: true,
+            dpi_measured: true,
+            dpi_mouse: Some(mouse_key("mouse 1")),
+            other_mice_dpi: BTreeMap::from([(mouse_key("mouse 2"), DpiSetting::given(3200))]),
             dpi_distance_inches: 4.0,
             double_click_threshold_ms: 75.0,
         };
@@ -233,8 +317,21 @@ mod tests {
 
         assert_eq!(loaded.stutter_threshold_multiplier, 3.0);
         assert_eq!(loaded.dpi_target, 1600);
+        assert_eq!(loaded.dpi(), config.dpi());
+        assert_eq!(loaded.dpi_mouse, config.dpi_mouse);
+        assert_eq!(loaded.other_mice_dpi, config.other_mice_dpi);
         assert_eq!(loaded.dpi_distance_inches, 4.0);
         assert_eq!(loaded.double_click_threshold_ms, 75.0);
+    }
+
+    #[test]
+    fn test_a_mouse_is_saved_as_a_hash_that_stays_the_same() {
+        // Published FNV-1a values: another result here would forget the DPI
+        // of every mouse
+        assert_eq!(mouse_key(""), "cbf29ce484222325");
+        assert_eq!(mouse_key("a"), "af63dc4c8601ec8c");
+        assert_eq!(mouse_key("foobar"), "85944171f73967e8");
+        assert_ne!(mouse_key("G305 | usb-1 | A"), mouse_key("G305 | usb-1 | B"));
     }
 
     #[test]
@@ -259,6 +356,13 @@ mod tests {
         assert_eq!(loaded.dpi_target, *DPI_TARGET_RANGE.end());
         assert_eq!(loaded.dpi_distance_inches, *DPI_DISTANCE_RANGE.start());
         assert_eq!(loaded.double_click_threshold_ms, 10.0);
+
+        let mut saved = Config::default();
+        saved.remember_dpi(mouse_key("mouse"), DpiSetting::given(1_000_000));
+        assert_eq!(
+            saved.sanitized().other_mice_dpi[&mouse_key("mouse")].value,
+            *DPI_TARGET_RANGE.end()
+        );
     }
 
     #[test]
@@ -274,6 +378,28 @@ mod tests {
             assert_eq!(loaded.dpi_target, dpi);
             assert_eq!(loaded.dpi_distance_inches, inches);
         }
+    }
+
+    #[test]
+    fn test_dpi_counts_as_known_once_confirmed() {
+        // A file from before the flag: 800 may just be the default, any
+        // other value was entered
+        let old = r#"{"stutter_threshold_multiplier": 2.5, "dpi_target": 800,
+            "dpi_distance_inches": 4.0, "double_click_threshold_ms": 50.0}"#;
+        assert!(!Config::parse(old).unwrap().dpi_confirmed);
+        let entered = old.replace("800", "1600");
+        let entered = Config::parse(&entered).unwrap();
+        assert_eq!(entered.dpi(), DpiSetting::given(1600));
+        // Whose it is was not saved then
+        assert_eq!(entered.dpi_mouse, None);
+        assert!(entered.other_mice_dpi.is_empty());
+        // A confirmed 800 is kept
+        let saved = Config {
+            dpi_confirmed: true,
+            ..Config::default()
+        };
+        let loaded = Config::parse(&serde_json::to_string(&saved).unwrap()).unwrap();
+        assert_eq!((loaded.dpi_target, loaded.dpi_confirmed), (800, true));
     }
 
     #[test]
@@ -296,16 +422,30 @@ mod tests {
     #[test]
     fn test_non_finite_values_fall_back_to_defaults() {
         let c = Config {
-            version: CONFIG_VERSION,
             stutter_threshold_multiplier: f64::NAN,
-            dpi_target: 800,
             dpi_distance_inches: f32::INFINITY,
             double_click_threshold_ms: f64::NAN,
+            ..Config::default()
         }
         .sanitized();
         assert_eq!(c.stutter_threshold_multiplier, 2.5);
-        assert_eq!(c.dpi_distance_inches, 2.0);
+        assert_eq!(c.dpi_distance_inches, 4.0);
         assert_eq!(c.double_click_threshold_ms, 50.0);
+    }
+
+    #[test]
+    fn test_old_default_dpi_distance_is_moved_to_the_new_one() {
+        let old = r#"{"version": 1, "stutter_threshold_multiplier": 2.0, "dpi_target": 1600,
+            "dpi_distance_inches": 2.0, "double_click_threshold_ms": 50.0}"#;
+        let loaded = Config::parse(old).unwrap();
+        assert_eq!(loaded.dpi_distance_inches, 4.0);
+        // (this version's stutter sensitivity was a choice)
+        assert_eq!(loaded.stutter_threshold_multiplier, 2.0);
+        // Another distance, or 2 in chosen in this version, is kept
+        let changed = old.replace("inches\": 2.0", "inches\": 3.0");
+        assert_eq!(Config::parse(&changed).unwrap().dpi_distance_inches, 3.0);
+        let chosen = old.replace("\"version\": 1", "\"version\": 2");
+        assert_eq!(Config::parse(&chosen).unwrap().dpi_distance_inches, 2.0);
     }
 
     #[test]

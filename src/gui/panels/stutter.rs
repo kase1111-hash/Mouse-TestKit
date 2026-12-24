@@ -30,6 +30,16 @@ fn secs_since(epoch: Instant, t: Instant) -> f64 {
     }
 }
 
+fn rating_color(rating: StutterRating) -> egui::Color32 {
+    match rating {
+        StutterRating::Inconclusive | StutterRating::Unexplained => egui::Color32::YELLOW,
+        StutterRating::Excellent => egui::Color32::GREEN,
+        StutterRating::Good => egui::Color32::LIGHT_GREEN,
+        StutterRating::Fair | StutterRating::Lossy => egui::Color32::YELLOW,
+        StutterRating::Poor => egui::Color32::RED,
+    }
+}
+
 /// Panel for detecting mouse movement stutters.
 ///
 /// Feeds raw motion reports to a [`StutterDetector`] and shows the judged
@@ -47,6 +57,8 @@ pub struct StutterPanel {
     frame_judged: usize,
     threshold_multiplier: f64,
     last_saved_threshold: f64,
+    /// The mouse's DPI, if the user set it (see `StutterDetector::set_dpi`).
+    dpi: Option<f64>,
     /// The run was ended because raw input stopped (see
     /// [`super::polling::input_lost_notice`]).
     stopped_for_input: bool,
@@ -63,6 +75,7 @@ impl StutterPanel {
             frame_judged: 0,
             threshold_multiplier: DEFAULT_STUTTER_MULTIPLIER,
             last_saved_threshold: DEFAULT_STUTTER_MULTIPLIER,
+            dpi: None,
             stopped_for_input: false,
         }
     }
@@ -72,6 +85,11 @@ impl StutterPanel {
         self.threshold_multiplier = value;
         self.last_saved_threshold = value;
         self.detector.set_multiplier(value);
+    }
+
+    pub fn set_dpi(&mut self, dpi: Option<f64>) {
+        self.dpi = dpi;
+        self.detector.set_dpi(dpi);
     }
 
     /// Get the current threshold multiplier
@@ -150,7 +168,7 @@ impl StutterPanel {
             );
             ui.label(
                 egui::RichText::new(format!(
-                    "x median interval, at least {:.1} ms (lower = more sensitive)",
+                    "the median interval, at least {:.1} ms (lower = more sensitive)",
                     MIN_STUTTER_GAP_MS
                 ))
                 .weak()
@@ -218,13 +236,9 @@ impl StutterPanel {
                     ui.add_space(30.0);
 
                     let count = self.detector.stutter_count();
-                    let color = if count == 0 {
-                        egui::Color32::GREEN
-                    } else if count < 10 {
-                        egui::Color32::YELLOW
-                    } else {
-                        egui::Color32::RED
-                    };
+                    // The rating says what they mean: a dozen barely late
+                    // reports on a wireless link are no fault
+                    let color = rating_color(self.detector.rating());
                     ui.vertical(|ui| {
                         ui.label(egui::RichText::new("Total Stutters").weak().size(12.0));
                         ui.label(
@@ -258,7 +272,7 @@ impl StutterPanel {
             ui.add_space(8.0);
             ui.label(
                 egui::RichText::new(
-                    "Moving too slowly to judge - move faster. Slow movement and direction changes are ignored because the mouse legitimately sends fewer reports then.",
+                    "Moving too slowly to judge - move faster, or raise the DPI to 1600 or more if the mouse runs at 2000 Hz and up. Slow movement and direction changes are ignored because the mouse legitimately sends fewer reports then.",
                 )
                 .color(egui::Color32::YELLOW),
             );
@@ -327,13 +341,7 @@ impl StutterPanel {
         // Rating
         if self.detector.reports() > 0 {
             let rating = self.detector.rating();
-            let color = match rating {
-                StutterRating::Inconclusive => egui::Color32::YELLOW,
-                StutterRating::Excellent => egui::Color32::GREEN,
-                StutterRating::Good => egui::Color32::LIGHT_GREEN,
-                StutterRating::Fair => egui::Color32::YELLOW,
-                StutterRating::Poor => egui::Color32::RED,
-            };
+            let color = rating_color(rating);
 
             egui::Frame::dark_canvas(ui.style())
                 .inner_margin(15.0)
@@ -351,7 +359,7 @@ impl StutterPanel {
                         ui.label(egui::RichText::new(rating.message()).color(egui::Color32::GRAY));
                     });
                     ui.add_space(5.0);
-                    if rating == StutterRating::Inconclusive {
+                    if rating == StutterRating::Inconclusive && self.detector.judged_secs() < MIN_JUDGED_SECS {
                         ui.label(format!(
                             "Fast movement judged so far: {:.1} s of the {:.0} s needed.",
                             self.detector.judged_secs(),
@@ -360,15 +368,28 @@ impl StutterPanel {
                     }
                     let (minor, moderate, severe) = self.detector.severity_counts();
                     ui.label(format!(
-                        "Stutter rate: {:.2}% | Worst gap: {:.1} ms | Minor (<4 ms late): {} | Moderate (4-8 ms): {} | Severe (8+ ms): {} | Freezes (0.1-1 s): {}",
+                        "Stutter rate: {:.2}% | Time lost: {:.2}% | Worst gap: {:.1} ms | Minor (<4 ms late): {} | Moderate (4-8 ms): {} | Severe (8+ ms): {} | Freezes (0.1-1 s): {}",
                         self.detector.stutter_rate_percent(),
+                        self.detector.lost_percent(),
                         self.detector.worst_gap_ms(),
                         minor,
                         moderate,
                         severe,
                         self.detector.freezes()
                     ));
-                    for (note, color) in self.notes() {
+                    let (gaps, longest) = self.detector.gaps();
+                    if gaps > 0 {
+                        ui.label(format!(
+                            "Gaps of 0.1-1 s, stops of your hand included: {}, longest {:.0} ms",
+                            gaps, longest
+                        ));
+                    }
+                    for (note, wrong) in self.detector.notes() {
+                        let color = if wrong {
+                            egui::Color32::YELLOW
+                        } else {
+                            egui::Color32::LIGHT_GRAY
+                        };
                         ui.add_space(5.0);
                         ui.label(egui::RichText::new(note).color(color));
                     }
@@ -384,7 +405,7 @@ impl StutterPanel {
             .corner_radius(8.0)
             .show(ui, |ui| {
                 ui.label(egui::RichText::new("Instructions").strong());
-                ui.label("1. Click 'Start' and move the mouse quickly and continuously in circles, without lifting it");
+                ui.label("1. Click 'Start' and move the mouse quickly and continuously in circles, keeping it on the surface");
                 ui.label(format!(
                     "2. Keep going until at least {:.0} s of fast movement has been judged",
                     MIN_JUDGED_SECS
@@ -398,44 +419,6 @@ impl StutterPanel {
                     .weak(),
                 );
             });
-    }
-
-    /// What the counts above do not say on their own: freezes that lost the
-    /// movement, reports delivered in batches, and clipped reports.
-    fn notes(&self) -> Vec<(String, egui::Color32)> {
-        let d = &self.detector;
-        let mut notes = Vec::new();
-        if d.dropouts() > 0 {
-            notes.push((
-                format!(
-                    "{} of the freezes lost the movement: the reports stopped and went on at full speed, which no hand does. The connection dropped out or the sensor lost track of the surface (a mouse lifted while moving looks the same).",
-                    d.dropouts()
-                ),
-                egui::Color32::YELLOW,
-            ));
-        }
-        if let Some(b) = d.batching() {
-            notes.push((
-                format!(
-                    "Reports arrive in batches, {:.1} per delivery on average, one delivery every {:.1} ms, as a Bluetooth mouse sends the reports it has ready once per connection event. The cursor moves once per delivery, so the rate, median and stutters are per delivery.",
-                    b.reports_per_event, b.event_period_ms
-                ),
-                egui::Color32::LIGHT_GRAY,
-            ));
-        }
-        if let Some(c) = d.clipping() {
-            notes.push((
-                format!(
-                    "Clipped at high speed: {} of {} fast reports ({:.0}%) held exactly {} counts on one axis, the most the mouse's reports can carry. Faster movement is lost or sent late, so fast movements come up short. Lower the DPI or raise the polling rate. This is not counted as stutter.",
-                    c.pinned,
-                    c.fast_reports,
-                    c.percent(),
-                    c.limit
-                ),
-                egui::Color32::YELLOW,
-            ));
-        }
-        notes
     }
 
     /// Feed raw motion reports to the detector. Nothing is timed across
@@ -481,6 +464,7 @@ impl StutterPanel {
 
     fn clear(&mut self) {
         self.detector = StutterDetector::new(self.threshold_multiplier);
+        self.detector.set_dpi(self.dpi);
         self.stopped_for_input = false;
         self.deltas.clear();
         self.epoch = Instant::now();
@@ -497,6 +481,10 @@ impl StutterPanel {
             rating: self.detector.rating().label().to_string(),
             freezes: self.detector.freezes(),
             freezes_movement_lost: self.detector.dropouts(),
+            abrupt_stops: self.detector.abrupt_stops(),
+            gaps: self.detector.gaps().0,
+            longest_gap_ms: self.detector.gaps().1,
+            lost_time_percent: self.detector.lost_percent(),
             batched_delivery: self.detector.batching().is_some(),
             clipped_at_counts: self.detector.clipping().map(|c| c.limit),
             total_stutter_count: self.detector.stutter_count(),
@@ -505,6 +493,7 @@ impl StutterPanel {
             min_delta_ms: self.detector.judged_min_ms().unwrap_or(0.0),
             max_delta_ms: self.detector.judged_max_ms().unwrap_or(0.0),
             polling_rate_hz: self.detector.polling_hz().unwrap_or(0.0),
+            delivered_hz: self.detector.delivered().avg_hz(),
             threshold_multiplier: self.threshold_multiplier,
             stutter_rate_percent: self.detector.stutter_rate_percent(),
             deltas: self.deltas.iter().cloned().collect(),

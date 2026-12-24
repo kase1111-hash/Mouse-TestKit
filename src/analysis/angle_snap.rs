@@ -1,15 +1,16 @@
 //! Angle snapping analysis
 //!
 //! Angle snapping ("prediction") firmware straightens near-horizontal or
-//! near-vertical hand movements into perfectly axis-aligned lines. A human
-//! hand cannot draw a perfectly straight line: a freehand stroke of a hundred
-//! or more counts always wanders off its fitted line by at least a count or
-//! two. A snapped stroke, by contrast, lies *exactly* on the axis.
+//! near-vertical hand movements onto the axis. It acts only while the hand
+//! moves within a few degrees of the axis, and a hand's line bends in and
+//! out of that range, so whole lines rarely come out perfectly straight.
 //!
-//! The analysis therefore looks at whole strokes (see
-//! [`crate::analysis::strokes`]), fits a straight line to each one, and
-//! measures how far the path wanders from that line. Near-axis strokes that
-//! are perfectly straight are the signature of snapping.
+//! The analysis therefore cuts each stroke (see
+//! [`crate::analysis::strokes`]) into short stretches along its axis. A free
+//! hand passes through every slight angle all the time; under snapping, a
+//! stretch is either exactly on the axis or beyond the snap angle, with
+//! hardly anything in between. Lines tilted 1-3 degrees show the difference
+//! best; steeper ones are out of the firmware's reach and prove nothing.
 
 /// Geometry of one stroke.
 #[derive(Debug, Clone, PartialEq)]
@@ -26,21 +27,82 @@ pub struct StrokeShape {
     /// Largest perpendicular distance of any point from the fitted line.
     pub max_residual: f64,
     pub events: usize,
+    /// Stretches without a single count across the axis...
+    pub flat_stretches: usize,
+    /// ... and stretches at more than 0 but under [`SLIGHT_DEG`] degrees to
+    /// it. Steeper ones say nothing about snapping.
+    pub slight_stretches: usize,
+}
+
+impl StrokeShape {
+    /// Stretches that snapping firmware would have acted on.
+    pub fn judged_stretches(&self) -> usize {
+        self.flat_stretches + self.slight_stretches
+    }
+
+    /// Whether the line ran close enough to an axis for long enough to show
+    /// snapping.
+    pub fn is_usable(&self) -> bool {
+        self.judged_stretches() >= MIN_STRETCHES_PER_LINE
+    }
+
+    /// Whether most of a usable line lies exactly on the axis.
+    pub fn is_straightened(&self) -> bool {
+        self.is_usable()
+            && self.flat_stretches as f64 >= SNAPPED_SHARE * self.judged_stretches() as f64
+    }
+
+    /// Whether the line as a whole is within [`NEAR_AXIS_DEG`] of an axis.
+    pub fn is_near_axis(&self) -> bool {
+        self.axis_deviation_deg < NEAR_AXIS_DEG
+    }
+
+    /// The nearest axis: 0 = horizontal, 90 = vertical.
+    pub fn nearest_axis(&self) -> f64 {
+        let a = self.angle_deg.abs() % 180.0;
+        if !(45.0..=135.0).contains(&a) {
+            0.0
+        } else {
+            90.0
+        }
+    }
+}
+
+/// What a set of strokes shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SnapVerdict {
+    /// The lines were straightened onto the axis.
+    Snapping,
+    /// The lines crossed the axis at slight angles, as a free hand does.
+    NoneSeen,
+    /// Inconclusive: more flat stretches than a hand usually draws, fewer
+    /// than snapping leaves.
+    Unclear,
+    /// Inconclusive: the lines were too steep for snapping to act on.
+    TooTilted,
+    /// Inconclusive: too few or too short lines.
+    TooFewLines,
 }
 
 /// Verdict for a set of strokes.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AngleSnapAnalysis {
-    pub has_snapping: bool,
-    /// False when too few near-axis strokes were drawn to judge.
-    pub conclusive: bool,
+    pub verdict: SnapVerdict,
     pub total_strokes: usize,
     /// Strokes within [`NEAR_AXIS_DEG`] of horizontal or vertical.
     pub near_axis_strokes: usize,
-    /// Near-axis strokes that were perfectly straight.
+    /// Strokes tilted little enough to be judged (see
+    /// [`StrokeShape::is_usable`]).
+    pub usable_strokes: usize,
+    /// Near-axis strokes that were straightened onto the axis.
     pub snapped_strokes: usize,
     /// Fraction of near-axis strokes that were snapped (0..1).
     pub snap_strength: f64,
+    /// Stretches of the usable strokes at under [`SLIGHT_DEG`] to the axis.
+    pub judged_stretches: usize,
+    /// Fraction of them without any sideways count (0..1): what the verdict
+    /// rests on.
+    pub flat_share: f64,
     /// Axes (0 = horizontal, 90 = vertical) on which snapping was seen.
     pub dominant_angles: Vec<f64>,
 }
@@ -49,16 +111,58 @@ pub struct AngleSnapAnalysis {
 pub const MIN_STROKE_LENGTH: f64 = 100.0;
 /// Strokes need at least this many reports to be judged.
 pub const MIN_STROKE_EVENTS: usize = 20;
-/// A stroke this close to an axis is one that snapping firmware would act on.
+/// Lines this close to an axis count as near it in the results.
 pub const NEAR_AXIS_DEG: f64 = 15.0;
-/// A near-axis stroke this close to the axis and this straight is "snapped".
-pub const SNAPPED_AXIS_DEG: f64 = 1.0;
-pub const SNAPPED_RMS_RESIDUAL: f64 = 0.3;
-pub const SNAPPED_MAX_RESIDUAL: f64 = 1.5;
-/// Minimum near-axis strokes before a verdict is given.
+/// A stretch is this many counts long along the axis, or this fraction of
+/// the line if that is longer. Shorter ones would be flat by rounding: at 60
+/// counts, one count of sideways movement is one degree.
+const MIN_STRETCH_COUNTS: f64 = 60.0;
+const STRETCHES_PER_LINE: f64 = 40.0;
+/// Stretches steeper than this may lie beyond the snap angle.
+pub const SLIGHT_DEG: f64 = 3.0;
+/// Flat or slight stretches a line needs to be judged.
+pub const MIN_STRETCHES_PER_LINE: usize = 3;
+/// Lines and stretches needed for a verdict.
 pub const MIN_NEAR_AXIS_STROKES: usize = 3;
-/// Fraction of near-axis strokes that must be snapped to report snapping.
-pub const SNAP_FRACTION_THRESHOLD: f64 = 0.5;
+pub const MIN_STRETCHES: usize = 20;
+/// Share of flat stretches from which the lines were snapped. On simulated
+/// mice from 400 to 30000 DPI, freehand lines at 1-3 degrees reach 20%;
+/// snapping within 5 degrees or more leaves 80% and more. A very steady hand
+/// within 0.3 degrees of the axis can reach 70%, but not on every line.
+pub const SNAPPED_SHARE: f64 = 0.7;
+/// ... and the share of the usable lines that must each reach it.
+const SNAPPED_LINES_SHARE: f64 = 0.75;
+/// From here to [`SNAPPED_SHARE`] it could be either.
+pub const UNCLEAR_SHARE: f64 = 0.6;
+/// How to draw the lines, for the instructions of both programs.
+pub const TILT_ADVICE: &str = "barely tilted, 1-3 degrees: about 2-5 mm over 10 cm";
+
+/// Cut a line into stretches along its axis; returns how many are flat and
+/// how many slight (see [`StrokeShape`]).
+fn count_stretches(deltas: &[(i32, i32)]) -> (usize, usize) {
+    let (sx, sy) = deltas.iter().fold((0i64, 0i64), |(x, y), &(dx, dy)| {
+        (x + dx as i64, y + dy as i64)
+    });
+    let horizontal = sx.abs() >= sy.abs();
+    let need = (sx.abs().max(sy.abs()) as f64 / STRETCHES_PER_LINE).max(MIN_STRETCH_COUNTS);
+    let slight = SLIGHT_DEG.to_radians().tan();
+    let (mut flat, mut slightly) = (0, 0);
+    let (mut along, mut across) = (0i64, 0i64);
+    for &(dx, dy) in deltas {
+        let (a, b) = if horizontal { (dx, dy) } else { (dy, dx) };
+        along += a as i64;
+        across += b as i64;
+        if along.abs() as f64 >= need {
+            if across == 0 {
+                flat += 1;
+            } else if (across.abs() as f64) < slight * along.abs() as f64 {
+                slightly += 1;
+            }
+            (along, across) = (0, 0);
+        }
+    }
+    (flat, slightly)
+}
 
 /// Fit a line to the cumulative path of a stroke and measure its shape.
 ///
@@ -114,6 +218,7 @@ pub fn stroke_shape(deltas: &[(i32, i32)]) -> Option<StrokeShape> {
         max_residual = max_residual.max(perp);
     }
     let rms_residual = (sum_sq / n).sqrt();
+    let (flat_stretches, slight_stretches) = count_stretches(deltas);
 
     Some(StrokeShape {
         length,
@@ -122,64 +227,120 @@ pub fn stroke_shape(deltas: &[(i32, i32)]) -> Option<StrokeShape> {
         rms_residual,
         max_residual,
         events: deltas.len(),
+        flat_stretches,
+        slight_stretches,
     })
-}
-
-fn is_snapped(shape: &StrokeShape) -> bool {
-    shape.axis_deviation_deg < SNAPPED_AXIS_DEG
-        && shape.rms_residual < SNAPPED_RMS_RESIDUAL
-        && shape.max_residual < SNAPPED_MAX_RESIDUAL
-}
-
-fn is_near_axis(shape: &StrokeShape) -> bool {
-    shape.axis_deviation_deg < NEAR_AXIS_DEG
-}
-
-fn nearest_axis(shape: &StrokeShape) -> f64 {
-    let a = shape.angle_deg.abs() % 180.0;
-    if !(45.0..=135.0).contains(&a) {
-        0.0
-    } else {
-        90.0
-    }
 }
 
 /// Judge a set of stroke shapes.
 pub fn analyze_shapes(shapes: &[StrokeShape]) -> AngleSnapAnalysis {
-    let near_axis: Vec<&StrokeShape> = shapes.iter().filter(|s| is_near_axis(s)).collect();
-    let snapped: Vec<&StrokeShape> = near_axis
+    let near_axis = shapes.iter().filter(|s| s.is_near_axis()).count();
+    let usable: Vec<&StrokeShape> = shapes.iter().filter(|s| s.is_usable()).collect();
+    let snapped: Vec<&StrokeShape> = usable
         .iter()
         .copied()
-        .filter(|s| is_snapped(s))
+        .filter(|s| s.is_straightened() && s.is_near_axis())
         .collect();
+    let judged_stretches: usize = usable.iter().map(|s| s.judged_stretches()).sum();
+    let flat: usize = usable.iter().map(|s| s.flat_stretches).sum();
+    let flat_share = flat as f64 / judged_stretches.max(1) as f64;
 
-    let conclusive = near_axis.len() >= MIN_NEAR_AXIS_STROKES;
-    let snap_strength = if near_axis.is_empty() {
-        0.0
+    let verdict = if usable.len() >= MIN_NEAR_AXIS_STROKES && judged_stretches >= MIN_STRETCHES {
+        // Firmware straightens every line; a very steady hand only some
+        let most_lines = snapped.len() as f64 >= SNAPPED_LINES_SHARE * usable.len() as f64;
+        if flat_share >= SNAPPED_SHARE && most_lines {
+            SnapVerdict::Snapping
+        } else if flat_share >= UNCLEAR_SHARE {
+            SnapVerdict::Unclear
+        } else {
+            SnapVerdict::NoneSeen
+        }
     } else {
-        snapped.len() as f64 / near_axis.len() as f64
+        let steep = shapes
+            .iter()
+            .filter(|s| !s.is_usable() && s.axis_deviation_deg > SLIGHT_DEG)
+            .count();
+        if steep > 0 && steep * 2 >= shapes.len() {
+            SnapVerdict::TooTilted
+        } else {
+            SnapVerdict::TooFewLines
+        }
     };
-    let has_snapping = conclusive && snap_strength >= SNAP_FRACTION_THRESHOLD;
 
     let mut dominant_angles: Vec<f64> = Vec::new();
-    if has_snapping {
+    if verdict == SnapVerdict::Snapping {
         for s in &snapped {
-            let axis = nearest_axis(s);
+            let axis = s.nearest_axis();
             if !dominant_angles.contains(&axis) {
                 dominant_angles.push(axis);
             }
         }
-        dominant_angles.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        dominant_angles.sort_by(f64::total_cmp);
     }
 
     AngleSnapAnalysis {
-        has_snapping,
-        conclusive,
+        verdict,
         total_strokes: shapes.len(),
-        near_axis_strokes: near_axis.len(),
+        near_axis_strokes: near_axis,
+        usable_strokes: usable.len(),
         snapped_strokes: snapped.len(),
-        snap_strength,
+        snap_strength: snapped.len() as f64 / near_axis.max(1) as f64,
+        judged_stretches,
+        flat_share,
         dominant_angles,
+    }
+}
+
+impl AngleSnapAnalysis {
+    pub fn has_snapping(&self) -> bool {
+        self.verdict == SnapVerdict::Snapping
+    }
+
+    /// Whether the lines allowed a judgement at all.
+    pub fn is_conclusive(&self) -> bool {
+        matches!(self.verdict, SnapVerdict::Snapping | SnapVerdict::NoneSeen)
+    }
+
+    /// Headline of the result.
+    pub fn title(&self) -> &'static str {
+        match self.verdict {
+            SnapVerdict::Snapping => "Angle Snapping DETECTED",
+            SnapVerdict::NoneSeen => "No hard angle snapping seen",
+            SnapVerdict::Unclear => "Inconclusive - unusually straight lines",
+            SnapVerdict::TooTilted => "Inconclusive - your lines were too tilted",
+            SnapVerdict::TooFewLines => "Inconclusive - draw more or longer lines",
+        }
+    }
+
+    /// The numbers behind the verdict.
+    pub fn summary(&self) -> String {
+        let mut text = format!(
+            "Lines: {}, of which {} close enough to an axis to judge and {} straightened onto it.",
+            self.total_strokes, self.usable_strokes, self.snapped_strokes
+        );
+        if self.judged_stretches > 0 {
+            text += &format!(
+                " {:.0}% of their nearly straight stretches had no sideways movement at all ({:.0}% or more, on nearly every line, means snapping).",
+                self.flat_share * 100.0,
+                SNAPPED_SHARE * 100.0
+            );
+        }
+        text
+    }
+
+    /// What the result means and what to do about it.
+    pub fn advice(&self) -> String {
+        match self.verdict {
+            SnapVerdict::Snapping => "If you drew freehand, turn off angle snapping / prediction in the mouse software. Lines along a ruler or a pad edge look the same: repeat freehand if you used one.".to_string(),
+            SnapVerdict::NoneSeen => "Your lines kept their natural wobble. A correction that only softens the wobble, or acts within less than about 5 degrees of the axis, can go unnoticed here.".to_string(),
+            SnapVerdict::Unclear => "A very steady hand and weak snapping look the same here. Repeat with longer freehand lines tilted 1-3 degrees, without a ruler or pad edge.".to_string(),
+            SnapVerdict::TooTilted => format!(
+                "Snapping acts only within a few degrees of an axis, so steeper lines cannot show it. Draw them {TILT_ADVICE}."
+            ),
+            SnapVerdict::TooFewLines => format!(
+                "Draw 5 or more freehand lines of 5-10 cm, {TILT_ADVICE}."
+            ),
+        }
     }
 }
 
@@ -220,7 +381,8 @@ mod tests {
         assert!(shape.rms_residual < 1e-9);
         assert!(shape.max_residual < 1e-9);
         assert!((shape.length - 200.0).abs() < 1e-9);
-        assert!(is_snapped(&shape));
+        assert_eq!((shape.flat_stretches, shape.slight_stretches), (3, 0));
+        assert!(shape.is_straightened());
     }
 
     #[test]
@@ -229,20 +391,17 @@ mod tests {
         let shape = stroke_shape(&deltas).unwrap();
         assert!((shape.angle_deg - -90.0).abs() < 1e-9);
         assert!(shape.axis_deviation_deg < 1e-9);
-        assert!(is_snapped(&shape));
+        assert!(shape.is_straightened());
+        assert_eq!(shape.nearest_axis(), 90.0);
     }
 
     #[test]
     fn test_human_near_axis_stroke_is_not_snapped() {
         let shape = stroke_shape(&human_stroke(42, 150)).unwrap();
-        assert!(shape.axis_deviation_deg < NEAR_AXIS_DEG);
-        assert!(
-            shape.rms_residual > SNAPPED_RMS_RESIDUAL || shape.max_residual > SNAPPED_MAX_RESIDUAL,
-            "freehand wobble must register as residual: rms={} max={}",
-            shape.rms_residual,
-            shape.max_residual
-        );
-        assert!(!is_snapped(&shape));
+        assert!(shape.is_near_axis());
+        assert!(shape.is_usable());
+        assert!(shape.rms_residual > 0.3, "{}", shape.rms_residual);
+        assert!(!shape.is_straightened(), "{:?}", shape);
     }
 
     #[test]
@@ -251,7 +410,8 @@ mod tests {
         let shape = stroke_shape(&deltas).unwrap();
         assert!((shape.angle_deg - 45.0).abs() < 1e-9);
         assert!((shape.axis_deviation_deg - 45.0).abs() < 1e-9);
-        assert!(!is_near_axis(&shape));
+        assert!(!shape.is_near_axis());
+        assert!(!shape.is_usable());
     }
 
     #[test]
@@ -274,16 +434,71 @@ mod tests {
     #[test]
     fn test_analyze_detects_snapping_on_axis_strokes() {
         let shapes: Vec<StrokeShape> = (0..4)
-            .map(|_| stroke_shape(&vec![(2, 0); 100]).unwrap())
+            .map(|_| stroke_shape(&vec![(2, 0); 200]).unwrap())
             .chain((0..2).map(|_| stroke_shape(&vec![(2, 2); 100]).unwrap()))
             .collect();
         let a = analyze_shapes(&shapes);
-        assert!(a.conclusive);
-        assert!(a.has_snapping);
+        assert!(a.has_snapping());
         assert_eq!(a.near_axis_strokes, 4);
         assert_eq!(a.snapped_strokes, 4);
         assert_eq!(a.dominant_angles, vec![0.0]);
         assert!((a.snap_strength - 1.0).abs() < 1e-9);
+        assert!((a.flat_share - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn test_lines_snapped_for_part_of_their_length_are_detected() {
+        // A hand's line bends past the snap angle now and then: exactly flat
+        // for 400 counts, then steep for 100, and so on. It ends up tilted
+        // and off its fitted line by many counts.
+        let line: Vec<(i32, i32)> = (0..500)
+            .map(|i| if i % 250 < 200 { (2, 0) } else { (4, 1) })
+            .collect();
+        let shape = stroke_shape(&line).unwrap();
+        assert!(shape.axis_deviation_deg > 1.0 && shape.max_residual > 5.0);
+        let a = analyze_shapes(&vec![shape; 4]);
+        assert_eq!(a.verdict, SnapVerdict::Snapping, "{:?}", a);
+        // Snapping is not claimed for certain: a ruler does the same
+        assert!(a.advice().contains("ruler"));
+    }
+
+    #[test]
+    fn test_steep_lines_prove_nothing() {
+        // Lines at 7 degrees, as a mouse with a 5 degree snap reports them
+        // too: not a clean result but a hint to tilt them less
+        let line: Vec<(i32, i32)> = (0..400).map(|i| (2, i32::from(i % 4 == 0))).collect();
+        let shape = stroke_shape(&line).unwrap();
+        assert!(shape.is_near_axis() && !shape.is_usable());
+        let a = analyze_shapes(&vec![shape; 6]);
+        assert_eq!(a.verdict, SnapVerdict::TooTilted);
+        assert!(!a.is_conclusive());
+        assert!(a.advice().contains("1-3 degrees"), "{}", a.advice());
+        assert!(!a.has_snapping());
+    }
+
+    #[test]
+    fn test_unusually_straight_lines_are_not_judged() {
+        // Two of three stretches flat: a very steady hand comes close
+        let line: Vec<(i32, i32)> = (0..360).map(|i| (2, i32::from(i % 90 == 0))).collect();
+        let a = analyze_shapes(&vec![stroke_shape(&line).unwrap(); 4]);
+        assert!((a.flat_share - 2.0 / 3.0).abs() < 0.01, "{}", a.flat_share);
+        assert_eq!(a.verdict, SnapVerdict::Unclear);
+        assert!(!a.is_conclusive());
+
+        // Nor when half of the lines came out flat and the others did not
+        let flat = stroke_shape(&vec![(2, 0); 600]).unwrap();
+        let shapes: Vec<StrokeShape> = (0..8)
+            .map(|i| {
+                if i % 2 == 0 {
+                    flat.clone()
+                } else {
+                    stroke_shape(&line).unwrap()
+                }
+            })
+            .collect();
+        let a = analyze_shapes(&shapes);
+        assert!(a.flat_share > SNAPPED_SHARE, "{}", a.flat_share);
+        assert_eq!(a.verdict, SnapVerdict::Unclear);
     }
 
     #[test]
@@ -292,8 +507,12 @@ mod tests {
             .map(|seed| stroke_shape(&human_stroke(seed * 7919, 150)).unwrap())
             .collect();
         let a = analyze_shapes(&shapes);
-        assert!(a.conclusive, "six near-axis strokes should be conclusive");
-        assert!(!a.has_snapping);
+        assert_eq!(
+            a.verdict,
+            SnapVerdict::NoneSeen,
+            "six near-axis strokes should be conclusive"
+        );
+        assert_eq!(a.title(), "No hard angle snapping seen");
         assert_eq!(a.snapped_strokes, 0);
         assert!(a.dominant_angles.is_empty());
     }
@@ -304,8 +523,8 @@ mod tests {
             .map(|_| stroke_shape(&vec![(2, 2); 100]).unwrap())
             .collect();
         let a = analyze_shapes(&shapes);
-        assert!(!a.conclusive);
-        assert!(!a.has_snapping);
+        assert!(!a.is_conclusive());
+        assert!(!a.has_snapping());
         assert_eq!(a.total_strokes, 5);
         assert_eq!(a.near_axis_strokes, 0);
     }
@@ -313,11 +532,11 @@ mod tests {
     #[test]
     fn test_analyze_reports_both_axes() {
         let shapes: Vec<StrokeShape> = (0..2)
-            .map(|_| stroke_shape(&vec![(2, 0); 100]).unwrap())
-            .chain((0..2).map(|_| stroke_shape(&vec![(0, 2); 100]).unwrap()))
+            .map(|_| stroke_shape(&vec![(2, 0); 200]).unwrap())
+            .chain((0..2).map(|_| stroke_shape(&vec![(0, 2); 200]).unwrap()))
             .collect();
         let a = analyze_shapes(&shapes);
-        assert!(a.has_snapping);
+        assert!(a.has_snapping());
         assert_eq!(a.dominant_angles, vec![0.0, 90.0]);
     }
 }
