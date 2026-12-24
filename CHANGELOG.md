@@ -111,6 +111,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   below the edge of the window, and in a somewhat higher one they were drawn
   over each other. The export now always stays in view, the list of tests above
   it scrolls, and a finished Auto Diagnostics run can be saved from its own page
+- A test page opened as far scrolled down as the one before had been left, with its
+  Start button out of view
+- The Stutter and Click pages and a finished Auto Diagnostics report were a little
+  wider than the window as it opens, and the box to click in during the check-up was
+  partly below its edge
 - The Dashboard's third column of tests was cut off in that window: the cards
   now take as many columns as fit, and pages too wide for the window scroll
   sideways

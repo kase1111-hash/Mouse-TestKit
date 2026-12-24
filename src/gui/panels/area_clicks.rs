@@ -122,7 +122,7 @@ impl AreaClicks {
     /// A row of buttons to choose from: the usual ones, and any other that
     /// was clicked.
     pub fn button_selector(&self, ui: &mut egui::Ui, selected: &mut MouseButton) {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label("Test Button:");
             let others = self.log.buttons().filter(|b| !BUTTONS.contains(b));
             for button in BUTTONS.into_iter().chain(others) {

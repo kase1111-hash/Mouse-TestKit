@@ -22,6 +22,8 @@ use mouse_testkit::analysis::stutter::{
 
 /// Judged intervals kept for the graph and the export.
 const GRAPH_SAMPLES: usize = 200;
+/// Between the numbers: all five fit in the window as it opens.
+const STAT_GAP: f32 = 4.0;
 
 /// Seconds from `epoch` to `t`, negative when `t` is earlier.
 fn secs_since(epoch: Instant, t: Instant) -> f64 {
@@ -155,7 +157,7 @@ impl StutterPanel {
         ui.add_space(15.0);
 
         // Controls
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             if self.is_running {
                 if ui.button("Stop").clicked() {
                     self.is_running = false;
@@ -220,7 +222,7 @@ impl StutterPanel {
                             .strong(),
                         );
                     });
-                    ui.add_space(30.0);
+                    ui.add_space(STAT_GAP);
 
                     ui.vertical(|ui| {
                         ui.label(egui::RichText::new("Typical Interval").weak().size(12.0));
@@ -233,7 +235,7 @@ impl StutterPanel {
                             .strong(),
                         );
                     });
-                    ui.add_space(30.0);
+                    ui.add_space(STAT_GAP);
 
                     ui.vertical(|ui| {
                         ui.label(egui::RichText::new("Threshold").weak().size(12.0));
@@ -245,7 +247,7 @@ impl StutterPanel {
                             .size(16.0),
                         );
                     });
-                    ui.add_space(30.0);
+                    ui.add_space(STAT_GAP);
 
                     let count = self.detector.stutter_count();
                     // The rating says what they mean: a dozen barely late
@@ -260,7 +262,7 @@ impl StutterPanel {
                                 .strong(),
                         );
                     });
-                    ui.add_space(30.0);
+                    ui.add_space(STAT_GAP);
 
                     ui.vertical(|ui| {
                         ui.label(

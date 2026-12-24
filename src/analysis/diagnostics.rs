@@ -88,7 +88,7 @@ impl Phase {
                 "Move the mouse in brisk, wide circles. Keep it on the surface and moving until this step ends: do not lift it or stop."
             }
             Phase::Clicks => {
-                "Click the left button about 20 times, then the right button about 10 times. Keep a steady beat, one or two clicks a second, like a slow clock: a missing beat shows a lost click. Do not hold them. Left and right mean the buttons themselves, even if you swapped them in the system settings. Other buttons can be checked too: click each a few times before the right one."
+                "Click the left button about 20 times, then the right one about 10 times, in a steady beat like a slow clock, one or two a second: a missing beat shows a lost click."
             }
             Phase::Scroll => {
                 "Scroll the wheel down about 10 notches, then up about 10 notches. If you have to turn it clearly further than the counter shows, notches are being lost."
@@ -97,6 +97,11 @@ impl Phase {
                 "Lift the mouse straight up about 1 cm and set it straight back down without sliding it. Keep it still for a second, then move it in a small circle and stop. Repeat 3 times."
             }
         }
+    }
+
+    /// The finer points of the instruction, if there are any.
+    pub fn details(self) -> Option<&'static str> {
+        (self == Phase::Clicks).then_some("Do not hold the buttons. Left and right mean the buttons themselves, even if you swapped them in the system settings. Other buttons can be checked too: click each a few times before the right one.")
     }
 }
 
@@ -748,7 +753,16 @@ pub struct Config {
 impl Config {
     /// What to do in `phase`, for this device: a trackball or pointing stick
     /// (`include_lift` off) is not moved about to move the cursor.
-    pub fn instruction(&self, phase: Phase) -> &'static str {
+    pub fn instruction(&self, phase: Phase) -> String {
+        let mut text = self.short_instruction(phase).to_string();
+        if let Some(details) = phase.details() {
+            text = text + " " + details;
+        }
+        text
+    }
+
+    /// The same without the finer points (`Phase::details`).
+    pub fn short_instruction(&self, phase: Phase) -> &'static str {
         match phase {
             Phase::Rest if !self.include_lift => {
                 "Take your hand off the device and do not touch it or the desk."

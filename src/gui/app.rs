@@ -99,9 +99,7 @@ pub struct MouseTestKitApp {
 
 impl MouseTestKitApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        // Always dark, styled once (the style persists across frames)
-        cc.egui_ctx.set_theme(egui::Theme::Dark);
-        theme::setup_custom_style(&cc.egui_ctx);
+        Self::set_style(&cc.egui_ctx);
 
         // Start background raw input thread
         match InputBridge::start() {
@@ -114,6 +112,12 @@ impl MouseTestKitApp {
                 app
             }
         }
+    }
+
+    /// Always dark, styled once (the style persists across frames).
+    fn set_style(ctx: &egui::Context) {
+        ctx.set_theme(egui::Theme::Dark);
+        theme::setup_custom_style(ctx);
     }
 
     /// Build the app from a loaded configuration and an (optional) raw input
@@ -802,7 +806,7 @@ impl MouseTestKitApp {
                     );
                     ui.label(
                         egui::RichText::new(
-                            "One-minute guided check-up that looks for faults by itself: phantom input, stutters, switch bounce, sticky buttons, scroll skips and lift-off jumps.",
+                            "One-minute guided check-up that looks for faults by itself: phantom input, stutters, switch bounce, lost clicks, sticky buttons, scroll skips and lift-off jumps.",
                         )
                         .size(12.0)
                         .color(ThemeColors::text_muted()),
@@ -1556,7 +1560,10 @@ impl eframe::App for MouseTestKitApp {
                     });
                     ui.add_space(4.0);
                 }
-                egui::ScrollArea::both().show(ui, |ui| match self.active_test {
+                // Each page is scrolled by itself: it must not open where the one
+                // before was left, with its Start button out of view
+                let pages = egui::ScrollArea::both().id_salt(self.active_test as u8);
+                pages.show(ui, |ui| match self.active_test {
                     ActiveTest::Dashboard => self.render_dashboard(ui),
                     ActiveTest::AutoTest => {
                         self.auto_test_panel.set_dpi(dpi);
@@ -2005,8 +2012,10 @@ mod tests {
     impl Window {
         fn new(config: Config) -> Self {
             let (bridge, sender) = InputBridge::for_test();
+            let ctx = egui::Context::default();
+            MouseTestKitApp::set_style(&ctx);
             Self {
-                ctx: egui::Context::default(),
+                ctx,
                 app: MouseTestKitApp::with_parts(config, Some(bridge)),
                 sender,
                 // High enough to draw every page in full
@@ -2481,6 +2490,13 @@ mod tests {
                 let cut = w.cut_off.iter().find(|(t, ..)| t == text);
                 assert!(cut.is_none(), "{size:?}: {cut:?}");
             }
+            // The report is as wide as the window, except in the smallest
+            if size != crate::MIN_WINDOW_SIZE {
+                for (text, rect, seen) in &w.cut_off {
+                    let fits = rect.right() <= seen.right() + 1.0;
+                    assert!(fits, "{size:?}: {text:?} {rect:?} {seen:?}");
+                }
+            }
             // The list of tests ends above them, and its last one can be
             // scrolled to
             let export = w.texts.iter().find(|(t, _)| t == "EXPORT RESULTS");
@@ -2537,6 +2553,173 @@ mod tests {
             w.texts.iter().any(there)
         };
         assert!(in_view("Longest Spin") && in_view("2.7 s"), "{:?}", w.texts);
+    }
+
+    #[test]
+    fn a_page_does_not_open_where_the_last_one_was_scrolled_to() {
+        let mut w = Window::with_two_mice(Config::default());
+        w.size = crate::WINDOW_SIZE.into();
+        w.use_mouse(1, ActiveTest::ClickResponse);
+        let start_in_view = |w: &Window| {
+            w.texts.iter().any(|(t, _)| t == "Start")
+                && !w.cut_off.iter().any(|(t, ..)| t == "Start")
+        };
+        assert!(start_in_view(&w));
+        let wheel = egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, -2000.0),
+            phase: egui::TouchPhase::Move,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let over = egui::Event::PointerMoved(egui::pos2(500.0, 400.0));
+        w.frame(ActiveTest::ClickResponse, vec![over, wheel]);
+        for _ in 0..60 {
+            w.frame(ActiveTest::ClickResponse, Vec::new());
+        }
+        assert!(!start_in_view(&w));
+        w.frame(ActiveTest::ScrollWheel, Vec::new());
+        w.frame(ActiveTest::ScrollWheel, Vec::new());
+        assert!(start_in_view(&w), "{:?}", w.cut_off);
+        // The page left is found again as it was
+        w.frame(ActiveTest::ClickResponse, Vec::new());
+        assert!(!start_in_view(&w));
+    }
+
+    #[test]
+    fn the_click_page_fits_while_clicks_are_counted() {
+        let mut w = Window::with_two_mice(Config::default());
+        w.size = crate::WINDOW_SIZE.into();
+        w.use_mouse(1, ActiveTest::ClickResponse);
+        // Nothing clicked, nothing said about lost clicks
+        assert!(!w.texts.iter().any(|(t, _)| t.contains("Cannot tell")));
+        // 60 beats, of which two make no click; then long presses, whose
+        // times take more room
+        let lost: &[u64] = &[14, 32];
+        let gaps = "2 clicks may be missing, after click 14 and 31";
+        for (lost, beat, hold, shown) in [
+            (lost, 450, 123, ["58", "123.0 ms", gaps]),
+            (&[], 1900, 1234, ["60", "1234.0 ms", "Lost clicks:"]),
+        ] {
+            w.app.click_panel.start_response_for_test();
+            w.frame(ActiveTest::ClickResponse, Vec::new());
+            let area = w.texts.iter().find(|(t, _)| t == "Left click here!");
+            let over = egui::Event::PointerMoved(area.expect("click area").1);
+            w.frame(ActiveTest::ClickResponse, vec![over]);
+            let start = Instant::now();
+            for i in (0..60_u64).filter(|i| !lost.contains(i)) {
+                for (kind, after) in [
+                    (RawInputKind::ButtonPress(RawButton::Left), 0),
+                    (RawInputKind::ButtonRelease(RawButton::Left), hold),
+                ] {
+                    w.send(BridgeMessage::Event(
+                        1,
+                        RawInputEvent {
+                            kind,
+                            timestamp: start + Duration::from_millis(beat * i + after),
+                            lost_before: false,
+                        },
+                    ));
+                }
+            }
+            w.frame(ActiveTest::ClickResponse, Vec::new());
+            w.frame(ActiveTest::ClickResponse, Vec::new());
+            for text in shown {
+                assert!(w.texts.iter().any(|(t, _)| t == text), "{:?}", w.texts);
+            }
+            for (text, rect, seen) in &w.cut_off {
+                assert!(rect.right() <= seen.right() + 1.0, "{text:?} {rect:?}");
+            }
+            // Nor is the last of the three hold times broken into two lines
+            let holds = w.texts.iter().filter(|(t, _)| *t == shown[1]);
+            let lines: Vec<f32> = holds.map(|(_, center)| center.y).collect();
+            assert!(lines.len() == 3 && lines.iter().all(|y| *y == lines[0]));
+        }
+    }
+
+    #[test]
+    fn the_place_to_click_is_in_view_during_the_check_up() {
+        // The wheel is tested next: it cannot be used to scroll there
+        let mut w = Window::with_two_mice(Config::default());
+        w.size = crate::WINDOW_SIZE.into();
+        w.use_mouse(1, ActiveTest::AutoTest);
+        w.app.auto_test_panel.start_for_test(true);
+        for secs in 1..=22 {
+            w.app.auto_test_panel.tick_for_test(f64::from(secs));
+        }
+        w.frame(ActiveTest::AutoTest, Vec::new());
+        let at = |text: &str| w.texts.iter().find(|(t, _)| t.starts_with(text));
+        let center = at("Point here and click").expect("place to click").1;
+        // Half its height, and the margin of the window
+        assert!(center.y + 70.0 + 20.0 <= w.size.y, "{center:?}");
+        assert!(at("Click the left button about 20 times").is_some());
+    }
+
+    /// Something of everything a mouse sends, for `secs` seconds from `start`:
+    /// fast circles, slow clicks and notches both ways.
+    fn busy_mouse(w: &mut Window, page: ActiveTest, start: Instant, secs: u64) {
+        let mut events = Vec::new();
+        for ms in 0..secs * 1000 {
+            let angle = ms as f64 / 1000.0 * 2.0 * std::f64::consts::PI;
+            let (dx, dy) = ((30.0 * angle.cos()) as i32, (30.0 * angle.sin()) as i32);
+            events.push((ms, RawInputKind::Move { dx, dy }));
+            match ms % 500 {
+                100 => events.push((ms, RawInputKind::ButtonPress(RawButton::Left))),
+                210 => events.push((ms, RawInputKind::ButtonRelease(RawButton::Left))),
+                300 => {
+                    let delta = if ms < secs * 500 { 1 } else { -1 };
+                    events.push((ms, RawInputKind::Scroll { delta }));
+                }
+                _ => {}
+            }
+        }
+        for chunk in events.chunks(500) {
+            for (ms, kind) in chunk {
+                w.send(BridgeMessage::Event(
+                    1,
+                    RawInputEvent {
+                        kind: kind.clone(),
+                        timestamp: start + Duration::from_millis(*ms),
+                        lost_before: false,
+                    },
+                ));
+            }
+            w.frame(page, Vec::new());
+        }
+    }
+
+    #[test]
+    fn no_page_is_cut_off_during_a_run() {
+        for (page, _) in TEST_PAGES {
+            let mut w = Window::with_two_mice(Config::default());
+            w.size = crate::WINDOW_SIZE.into();
+            w.use_mouse(1, page);
+            match page {
+                ActiveTest::AutoTest => w.app.auto_test_panel.start_for_test(true),
+                ActiveTest::PollingRate => w.app.polling_panel.start_for_test(),
+                ActiveTest::Stutter => w.app.stutter_panel.start_for_test(),
+                ActiveTest::ClickResponse => w.app.click_panel.start_response_for_test(),
+                ActiveTest::ClickSticky => w.app.click_panel.start_sticky_for_test(),
+                ActiveTest::LiftOff => w.app.click_panel.start_liftoff_for_test(),
+                ActiveTest::ScrollWheel => w.app.scroll_panel.start_for_test(),
+                ActiveTest::AngleSnap => w.app.accel_panel.start_angle_for_test(),
+                ActiveTest::Acceleration => w.app.accel_panel.start_accel_for_test(),
+                ActiveTest::DoubleClick => w.app.double_click_panel.start_for_test(),
+                ActiveTest::Jitter => w.app.jitter_panel.start_for_test(Duration::from_secs(3)),
+                ActiveTest::Dashboard | ActiveTest::Dpi => {}
+            }
+            w.frame(page, Vec::new());
+            // The middle of the box to click in
+            let over = egui::Event::PointerMoved(egui::pos2(550.0, 340.0));
+            w.frame(page, vec![over]);
+            busy_mouse(&mut w, page, Instant::now(), 12);
+            let mut wide = Vec::new();
+            for (text, rect, seen) in &w.cut_off {
+                if rect.right() > seen.right() + 1.0 {
+                    wide.push((text.as_str(), rect.right() - seen.right()));
+                }
+            }
+            assert!(wide.is_empty(), "{page:?}: {wide:?}");
+        }
     }
 
     #[test]

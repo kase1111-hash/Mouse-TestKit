@@ -388,7 +388,11 @@ impl AutoTestPanel {
     pub fn ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, has_bridge: bool) {
         ui.heading("Auto Diagnostics");
         ui.add_space(5.0);
-        ui.label("Runs a short guided check-up and looks for faults by itself: phantom input, stutters, switch bounce, sticky buttons, scroll skips and lift-off jumps.");
+        // Not during a run: what to do, and the place to click, must be in view
+        // in the window as it opens
+        if !self.engine.is_running() {
+            ui.label("Runs a short guided check-up and looks for faults by itself: phantom input, stutters, switch bounce, lost clicks, sticky buttons, scroll skips and lift-off jumps.");
+        }
         if !has_bridge {
             ui.label(
                 egui::RichText::new(
@@ -443,15 +447,17 @@ impl AutoTestPanel {
                             self.export = Some(format);
                         }
                     }
+                } else {
+                    // Beside the buttons above there is no room for it
+                    ui.add_space(10.0);
+                    ui.label(
+                        egui::RichText::new(
+                            "Takes about one minute. Follow the instruction shown for each step.",
+                        )
+                        .weak()
+                        .size(11.0),
+                    );
                 }
-                ui.add_space(10.0);
-                ui.label(
-                    egui::RichText::new(
-                        "Takes about one minute. Follow the instruction shown for each step.",
-                    )
-                    .weak()
-                    .size(11.0),
-                );
             }
         });
 
@@ -564,9 +570,8 @@ impl AutoTestPanel {
                     .color(egui::Color32::GREEN),
                 );
                 ui.add_space(8.0);
-                ui.label(
-                    egui::RichText::new(self.engine.config().instruction(status.phase)).size(18.0),
-                );
+                let instruction = self.engine.config().short_instruction(status.phase);
+                ui.label(egui::RichText::new(instruction).size(18.0));
                 ui.add_space(12.0);
                 ui.add(
                     egui::ProgressBar::new(status.progress as f32)
@@ -606,6 +611,10 @@ impl AutoTestPanel {
                 egui::FontId::proportional(22.0),
                 egui::Color32::WHITE,
             );
+        }
+        if let Some(details) = status.phase.details() {
+            ui.add_space(8.0);
+            ui.label(egui::RichText::new(details).weak());
         }
 
         // Findings so far

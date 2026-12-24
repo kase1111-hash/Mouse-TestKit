@@ -398,7 +398,8 @@ impl ClickPanel {
                             ui.label(label);
                             ui.label(egui::RichText::new(value).size(22.0).color(color));
                         });
-                        ui.add_space(16.0);
+                        // Seven of them fit in the window as it opens
+                        ui.add_space(2.0);
                     };
                     let white = egui::Color32::WHITE;
                     stat(
@@ -494,8 +495,15 @@ impl ClickPanel {
             .show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.label("Lost clicks:");
+                    // Nothing to tell before the first click, as above
+                    let nothing_yet = self.response.log.clicks(button) == 0;
+                    let summary = if nothing_yet {
+                        "-".into()
+                    } else {
+                        rhythm.summary()
+                    };
                     ui.label(
-                        egui::RichText::new(rhythm.summary())
+                        egui::RichText::new(summary)
                             .size(18.0)
                             .strong()
                             .color(color),
