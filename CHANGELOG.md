@@ -31,8 +31,93 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   wheel faults (`analysis::scroll`)
 - `input::fetch_timed_events`: CLI tests get one event per hardware report with
   its device timestamp (kernel time on Linux, raw-input thread time on Windows)
+- **Tests on a simulated fleet of mice** (`tests/fleet*.rs`): 33 healthy mice
+  from a 100 Hz PS/2 mouse to 8 kHz, wired, with a receiver and over Bluetooth,
+  400 to 30,000 DPI, 8- to 16-bit reports, in gentle, brisk and vigorous hands.
+  A healthy one must come out healthy with its real report rate; each fault put
+  into them must be named, or the step left open, and nothing else blamed
+- **Your mouse's DPI** can be confirmed (or taken over from a measurement) on
+  the DPI Accuracy, Lift-Off, Jitter and Auto Diagnostics pages. It is
+  remembered for each mouse, so another one is never judged with it; the CLI
+  asks for it. With it, distances are judged in mm
+- **Trackballs, pointing sticks and mice without a wheel** can leave out the
+  Auto Diagnostics steps they cannot do and still pass
+- **Middle, side and further buttons** are tested and named on the Click, Click
+  Stickiness and Double-Click pages, in the CLI and in Auto Diagnostics (Linux
+  reads up to 16 buttons, Windows 5)
+- **How many reports really arrive** is shown when it differs from the polling
+  rate, and whether the mouse keeps its own slower pace (harmless) or reports
+  are being lost
+- **The Auto Diagnostics report** says under the verdict which steps gave no
+  result and why, names the mouse it was made for and what it does not cover
+- **A cursor that jumps by itself** while the mouse lies still is named, in Auto
+  Diagnostics and both Jitter tests, instead of being put down to a late hand
+- Every test page names the mouse its results come from, says why no mouse can
+  be read directly, and says when a run stopped because the mouse went away
+- JSON and CSV exports list the mouse and start time of each test and the tests
+  not run; serial numbers, Bluetooth addresses and system paths are left out
+- The USB scanner shows how often a mouse asks to be polled, and always says
+  which mice it cannot list
 
 ### Fixed
+- **Healthy mice were warned about**:
+  - a mouse whose own clock is slower than its port (750 Hz on a 1 kHz port)
+    was "unstable", and Bluetooth mice on slow connections stuttered
+  - one brief hiccup could throw away all the movement before it, on mice at
+    1 kHz and more
+  - 4 and 8 kHz mice read by a busy computer were shown rates such as 10438 Hz
+    and told that reports are lost
+  - one late report ended a check-up in "Needs attention", and a good wireless
+    mouse with a few barely late reports was rated Poor: stutters are now
+    judged by the time lost to them, over 10 s of fast movement instead of 3
+  - a sensor flickering by a count on the spot was drifting; a click made while
+    the hand was still leaving was a phantom click
+  - fast clicking was a worn switch: a quick second press now counts only when
+    it splits one click in two. People who hold clicks longer, or for uneven
+    times, had sticky buttons
+  - a wheel that springs back a notch as it stops was skipping
+  - corrections at the mark, overshooting and a trembling hand were strong
+    acceleration
+  - a mouse set to another DPI stage was badly calibrated
+  - small report formats, as in most office mice, are now a note about the
+    mouse's limit; a warning only when the DPI is set so high for them that
+    everyday movement (30 cm/s) is cut short
+- **Faults that were missed**:
+  - freezes at report rates below 1 kHz, with the movement arriving a report
+    late, and up to 3 s long. One that cannot be told from a hard stop of the
+    hand leaves the step undecided instead of passing, and stops that may have
+    been the hand are told, with what to do if you did not stop
+  - reports lost on the way: from a fifth missing, Auto Diagnostics, the Stutter
+    page and the CLI all say so, with the rate the port really has
+  - slow drift at rest, shown with its speed
+  - angle snapping: the test asked for lines too steep to show it. It now asks
+    for barely tilted ones (1-3 degrees) and calls steeper ones inconclusive
+  - wrong-way wheel notches at a slow pace (a re-test is asked for)
+  - a sensor losing track on fast passes, which the acceleration test now
+    reports as losing counts
+  - movement cut off by the report size on PS/2 ports
+- **An 8 kHz mouse moved at moderate speed** was shown as 4000 Hz; the program
+  now asks for faster movement or 1600 DPI. A USB rate is only named when the
+  measurement is close to it
+- **DPI test**: results say whether the DPI is too high or too low, how much
+  placing the mouse by hand explains, and one result from the median of the
+  samples. Without a DPI from you, a reading is not judged. Numbers can be typed
+  as you write them (1,600, 1.6k, 12,5 cm); text that cannot be used changes
+  nothing and is pointed out. The export names the DPI the samples were compared
+  with, and samples of two mice are not mixed
+- **Jitter test**: a bumped sample is set aside with the reason instead of being
+  rated, and results are in mm as well as counts
+- **Lift-off**: hand movements over slow Bluetooth links are no longer called
+  jumps, and a cursor that moves during most lifts is no longer a clean result
+- **Unplugging the mouse with a button held down** was a stuck button
+- The CLI test suite no longer gives "too little data" as the reason for every
+  inconclusive test
+- **A selected mouse that sends nothing** gets one clear message instead of a
+  suspicion against each part, and the CLI checks it before starting. On Linux
+  a CLI test stops with an explanation when another program has taken the mouse
+- **When no mouse can be read**, the help fits the cause (permissions, no input
+  devices, no mouse connected) instead of always naming the `input` group
+- Pages show a dash instead of a made-up 0 ms or 50% before anything is measured
 - **A lost mouse went unnoticed in the CLI**: unplugging the mouse or its
   receiver (or a Windows device removal) left tests judging the silence. Every
   CLI test now stops, keeps what it measured before, and reports a clean result
@@ -196,6 +281,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Documented Rust requirement corrected to 1.92 (required by eframe 0.35)
 
 ### Changed
+- Without raw input a check-up with no problems reads "No fault found (limited
+  check)" instead of "Healthy"
+- The click step of Auto Diagnostics asks for 10 right clicks and waits for slow
+  clickers (up to 45 s); the scroll step needs 5 notches each way
+- The CLI acceleration test takes SPACE on the start mark and again on the end
+  mark; there are no slow and fast modes any more
+- Exports: ratings can have the new values "Not judged" (DPI), "Cursor jumps" and
+  "Possible jumps" (jitter); the DPI target is the one the samples were compared
+  with, and `target_assumed` says whether you gave it
+- The default DPI distance is 4 in (10 cm) instead of 2 in; a saved 2 in from an
+  earlier version is changed once
+- The Double-Click page no longer counts quick normal clicking as
+  "Double-Clicks". The CSV rows `CPS` and `Double-Clicks` are now `Best CPS`,
+  `Average CPS` and `Intervals up to 500 ms`; JSON keys are kept. Click counts
+  in the Auto Diagnostics metrics no longer include bounces
 - The GUI stutter threshold defaults to 2.5x the median interval, like the CLI
   and Auto Diagnostics (a saved old default of 2.0x is updated)
 - A measured polling rate of 60-110 Hz is noted as normal for Bluetooth

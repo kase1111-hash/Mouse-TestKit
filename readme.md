@@ -12,7 +12,7 @@ Mouse TRAP is a cross-platform mouse testing utility designed to analyze and dia
 
 ## Features
 
-- **Auto Diagnostics** - One-minute guided check-up that looks for faults by itself: phantom input at rest, stutters and unstable polling, switch bounce (accidental double clicks), sticky or stuck buttons, scroll-wheel skips and lift-off jumps. Produces a Healthy / Needs attention / Fault detected verdict with explanations
+- **Auto Diagnostics** - One-minute guided check-up that looks for faults by itself: phantom input at rest, stutters and unstable polling, switch bounce (accidental double clicks), sticky or stuck buttons, scroll-wheel skips and lift-off jumps. Produces a Healthy / Needs attention / Fault detected / Inconclusive verdict with explanations, and says what it could not judge and what to do about it
 - **Polling Rate Monitor** - Real-time Hz measurement (125Hz to 8000Hz+)
 - **Stutter Detection & Graphing** - Visual detection of movement irregularities
 - **USB Conflict Detection** - Shows how each mouse is connected (bus, hubs, link speed) and what shares its bus
@@ -25,6 +25,8 @@ Mouse TRAP is a cross-platform mouse testing utility designed to analyze and dia
 - **Double-Click Test** - Detects switch failures causing unintended double-clicks
 - **Jitter Test** - Measures sensor noise when stationary
 - **Scroll Wheel Test** - Scroll functionality validation (GUI only)
+
+Every test takes wired, wireless (receiver or Bluetooth) and PS/2 mice, trackballs and pointing sticks, at any DPI and at report rates up to 8000 Hz. The rules are checked against [simulated mice](tests/support/sim.rs) of all these kinds, healthy and faulty; if a result does not fit your real one, please open an issue with the JSON export.
 
 ## Installation
 

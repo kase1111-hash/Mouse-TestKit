@@ -46,7 +46,8 @@ that render every GUI panel with synthetic input (no display needed).
 ```
 src/
 ├── main.rs                   # CLI entry point (Linux/Windows)
-├── lib.rs                    # Library re-exports (types, analysis)
+├── lib.rs                    # Library re-exports (types, analysis, device)
+├── device.rs                 # Names a mouse and its connection; why none can be read
 ├── types.rs                  # Shared MouseEvent and MouseButton types
 ├── evdev_input.rs            # Linux evdev reader shared by CLI and GUI (drops, resync)
 ├── input.rs                  # Linux input via evdev
@@ -56,11 +57,13 @@ src/
 │   ├── mod.rs
 │   ├── acceleration.rs       # Slow-vs-fast stroke comparison
 │   ├── angle_snap.rs         # Stroke straightness / snapping detection
+│   ├── clicks.rs             # Clicks, bounces and holds per button (ClickLog)
 │   ├── coalesce.rs           # Merges evdev REL_X/REL_Y into one report
 │   ├── diagnostics.rs        # Auto Diagnostics engine (phases, findings, report)
-│   ├── dpi.rs                # DPI accuracy rules shared by GUI and CLI
+│   ├── dpi.rs                # DPI verdict and the parsers for typed DPIs and distances
 │   ├── liftoff.rs            # Lift-off jump detection
 │   ├── polling.rs            # Polling rate statistics and median-based Hz estimate
+│   ├── rest.rs               # Judges a mouse at rest: noise, drift, phantom input
 │   ├── scroll.rs             # Scroll wheel skip and dead-direction checks (WheelCheck)
 │   ├── strokes.rs            # Splits motion into strokes separated by pauses
 │   └── stutter.rs            # Stutter detection algorithm
@@ -72,11 +75,13 @@ src/
 │   ├── input_bridge.rs       # Raw input bridge for GUI
 │   ├── panels/               # Individual test UI panels
 │   │   ├── mod.rs            # Panel exports + headless egui smoke tests
+│   │   ├── area_clicks.rs    # Clicks inside a page's test area
 │   │   ├── auto_test.rs      # Auto Diagnostics panel (drives analysis::diagnostics)
 │   │   ├── polling.rs        # Polling rate monitor
 │   │   ├── stutter.rs        # Movement irregularity detection
 │   │   ├── click.rs          # Click response, stickiness, and lift-off tests
 │   │   ├── dpi.rs            # DPI verification
+│   │   ├── dpi_setting.rs    # The mouse's DPI and whether the user confirmed it
 │   │   ├── accel.rs          # Acceleration and angle snapping detection
 │   │   ├── double_click.rs   # Double-click detection
 │   │   ├── jitter.rs         # Sensor noise measurement
@@ -103,6 +108,15 @@ src/
 └── display/
     ├── mod.rs
     └── graph.rs              # ASCII graph rendering
+
+tests/                        # Whole-program tests on simulated mice
+├── support/sim.rs            # The simulator: mice, links, hands, faults
+├── fleet.rs                  # The whole check-up on every mouse, healthy and faulty
+├── fleet_links.rs            # Report rate, stutters, freezes, clipping
+├── fleet_rest_lift.rs        # Rest and lift steps
+├── fleet_buttons_wheel.rs    # Clicks and wheel
+├── fleet_precision.rs        # DPI, acceleration, angle snapping
+└── fleet_reports.rs          # What the report says around the findings
 ```
 
 ## Coding Conventions
@@ -144,6 +158,13 @@ GUI panels and CLI tests only collect input, call into `analysis`, and display
 the result. The Auto Diagnostics engine (`analysis::diagnostics::AutoTest`) is
 the reference example: both `gui/panels/auto_test.rs` and `tests/auto_test.rs`
 are thin front-ends over it.
+
+A rule or threshold must hold for every mouse in `tests/support/sim.rs`
+(`fleet()`), not only the one at hand: a change there is not done until the
+`fleet*` tests pass. A result must be a finding, a clean result, or
+inconclusive with the reason and what to do next. In `AutoTest`, push the phase
+to `untested` first and the `Info` finding that explains it right after: the
+report takes the reason from there.
 
 ### Timing Uses Device Timestamps
 
@@ -195,6 +216,9 @@ Config is stored as JSON at platform-specific locations:
 - **Windows**: `%APPDATA%/mouse-trap/config.json`
 - **macOS**: `~/Library/Application Support/mouse-trap/config.json`
 - **Linux**: `~/.config/mouse-trap/config.json`
+
+The DPI is kept per mouse. `InputDevice::unit` can hold a serial number or a
+Bluetooth address: only its hash (`config::mouse_key`) may be written to a file.
 
 ## Key Files
 
